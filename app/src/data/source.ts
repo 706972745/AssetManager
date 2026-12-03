@@ -4,10 +4,12 @@ import type {
   AutoTag,
   BoardAnnRow,
   BoardItemDto,
+  BoardMounted,
   BoardNote,
   BoardPastedItem,
   CollRow,
   DataRootInfo,
+  DeliverTargets,
   DirNode,
   DirProbe,
   DupGroup,
@@ -187,13 +189,19 @@ export const tauriSource: Source = {
   snipStart: () => invoke!<void>("am_snip_start"),
   snipCrop: (x, y, w, h, scale) =>
     invoke!<[string, number, number]>("am_snip_crop", { x, y, w, h, scale }),
-  /** `place` = 选区在虚拟桌面上的物理 `[x, y, w, h]`；贴图靠它"摆在截图那个位置"。 */
-  snipFinish: (png, action, from, place) =>
+  /**
+   * `place` = 选区在虚拟桌面上的物理 `[x, y, w, h]`；贴图靠它"摆在截图那个位置"。
+   * `target` = 只有 `board` 用（板 key）。**一律显式传 `null`**：后端那个参数是
+   * `Option<String>`，不传也能反序列化成 None，但显式写出来才能让"老 WebView 路径
+   * 也经过这里"这件事在代码上一眼可见（`Snip.tsx` 自己一个字符都不改，见 AC-14）。
+   */
+  snipFinish: (png, action, from, place, target) =>
     invoke!<string | null>("am_snip_finish", {
       png,
       action,
       from: from ?? "btn",
       place: place ?? null,
+      target: target ?? null,
     }),
   snipCancel: () => invoke!<void>("am_snip_cancel"),
   snipReady: () => invoke!<void>("am_snip_ready"),
@@ -208,6 +216,9 @@ export const tauriSource: Source = {
   hotkeysSet: (list) => invoke!<string[]>("am_hotkeys_set", { list }),
   peekZoom: (step) => invoke!<void>("am_peek_zoom", { step }),
   peekRatio: (w, h) => invoke!<void>("am_peek_ratio", { w, h }),
+  /* 贴图**自己拖**：系统拖动会在屏幕顶边被 Aero Snap 吸住，拖不出去（后端注释有实测）。 */
+  peekPos: () => invoke!<[number, number] | null>("am_peek_pos"),
+  peekMove: (x: number, y: number) => invoke!<void>("am_peek_move", { x, y }),
   peekClose: () => invoke!<void>("am_peek_close"),
   boardOpen: (tag, title) => invoke!<number>("am_board_open", { tag, title: title ?? null }),
   boardClose: () => invoke!<void>("am_board_close"),
@@ -215,6 +226,10 @@ export const tauriSource: Source = {
   boardTop: (on) => invoke!<boolean>("am_board_top", { on }),
   boardIsTop: () => invoke!<boolean>("am_board_is_top"),
   boardPaste: (tag) => invoke!<BoardPastedItem>("am_board_paste", { tag }),
+  /* 截图交付的「加到灵感板」：这两个 key **只有贴图窗用**（原生覆盖层直接读 Rust 里的
+     `board_tags()`）。两条命令都已登记进 `ipc_guard.rs` 的 PEEK 白名单。 */
+  deliverTargets: () => invoke!<DeliverTargets>("am_deliver_targets"),
+  boardMount: (board, path) => invoke!<BoardMounted>("am_board_mount", { board, path }),
 
   /* ---------------- 分组（0.2.x） ---------------- */
   collList: () => invoke!<CollRow[]>("am_coll_list"),

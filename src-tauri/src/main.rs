@@ -2813,6 +2813,129 @@ fn peek_size_for(w: u32, h: u32, long_edge: f64) -> (f64, f64) {
     }
 }
 
+/// 把一个**物理像素**的「图」矩形夹进它所在显示器的可见区：**只缩不放**，位置也拉回屏内。
+///
+/// ## 为什么必须有这一条（2026-12-03 owner 报「拖动长图移开一点又弹回原位」）
+///
+/// 长截图贴图走的是 `place = [x, y, 宽, 长图高]` 这条 1:1 原位分支。长图能有几千像素高，
+/// 于是我们**建了一张比屏幕还高的窗口**。这种窗口 Windows 是拖不动的：窗口绝大部分在
+/// 屏幕外，鼠标按下的抓取点相对于窗口只有很浅的一段，每移动一点系统就按
+/// "可见部分必须留在屏内"重新排一次 —— 用户看到的就是「拖开一点，松手又弹回去」。
+/// 更别提那种窗口连标题栏都摸不到，除了撕掉没别的办法。
+///
+/// 规则：**放得下就一个像素都不动**（"截图贴图 1:1 摆回原位"这条卖点不能丢），
+/// 放不下才等比缩到屏内，并留 12px 边 —— 贴满整屏的贴图，边缘阴影会被屏幕切掉，
+/// 而且鼠标没有任何空位可以抓。
+fn peek_fit_box(
+    mons: &[tauri::Monitor],
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> (f64, f64, f64, f64) {
+    if w <= 2.0 || h <= 2.0 {
+        return (x, y, w, h);
+    }
+    let Some(m) = peek_monitor_at(mons, x + w / 2.0, y + h / 2.0) else {
+        return (x, y, w, h);
+    };
+    peek_fit_in((x, y, w, h), peek_monitor_rect(&m))
+}
+
+/// 只夹位置：保证 (x, y, w, h) 这扇窗整体落在它所在显示器里（放不下就贴左上角）。
+fn peek_clamp_pos(mons: &[tauri::Monitor], x: f64, y: f64, w: f64, h: f64) -> (f64, f64) {
+    let Some(m) = peek_monitor_at(mons, x + w / 2.0, y + h / 2.0) else {
+        return (x.round(), y.round());
+    };
+    peek_clamp_in((x, y, w, h), peek_monitor_rect(&m))
+}
+
+/// 拖动时的位置约束：**允许出屏，但必须留 `keep` 像素在里面**。
+///
+/// 与 `peek_clamp_pos`（开局摆放，整窗必须在屏内）刻意不同：拖动是用户主动摆位置，
+/// 贴图"跨在屏幕边上"是常态；但整块拖丢就等于图没了（连 Esc 都找不着窗口），
+/// 所以留一条边可抓。
+fn peek_keep_visible(
+    mons: &[tauri::Monitor],
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    keep: f64,
+) -> (f64, f64) {
+    let keep = keep.max(24.0);
+    let Some(m) = peek_monitor_at(mons, x + w / 2.0, y + h / 2.0) else {
+        return (x.round(), y.round());
+    };
+    let (mx, my, mw, mh) = peek_monitor_rect(&m);
+    let nx = x.min(mx + mw - keep).max(mx - w + keep);
+    let ny = y.min(my + mh - keep).max(my - h + keep);
+    (nx.round(), ny.round())
+}
+
+/// 点 (x, y) 落在哪块显示器上；都不在（虚拟桌面缝隙 / 空列表）就退到第一块。
+fn peek_monitor_at(mons: &[tauri::Monitor], x: f64, y: f64) -> Option<tauri::Monitor> {
+    mons.iter()
+        .find(|m| {
+            let p = m.position();
+            let s = m.size();
+            x >= p.x as f64
+                && x < (p.x + s.width as i32) as f64
+                && y >= p.y as f64
+                && y < (p.y + s.height as i32) as f64
+        })
+        .or_else(|| mons.first())
+        .cloned()
+}
+
+fn peek_monitor_rect(m: &tauri::Monitor) -> (f64, f64, f64, f64) {
+    /* ★ **必须用工作区（扣掉任务栏），不能用整块屏幕**（0.6.18 真机定案）。
+       owner 报「贴图往上拖有问题」：窗口高度按屏幕算，1440p 上得到 1584px，
+       而工作区只有 ~1552 —— 窗口**比工作区还高**的那一刻，Windows 会限制它的
+       位置（系统不允许"装不下"的窗口被随便摆），表现就是往上一拖就被顶回边界。
+       换成工作区之后窗口永远装得下，四个方向都能拖着走。 */
+    let wa = m.work_area();
+    (
+        wa.position.x as f64,
+        wa.position.y as f64,
+        wa.size.width as f64,
+        wa.size.height as f64,
+    )
+}
+
+/// `peek_fit_box` 的**纯几何核心**（不碰 Tauri 类型，所以能单测）。
+///
+/// `screen` = (x, y, w, h) 物理像素。返回的 (x, y, w, h) 保证：
+/// ① 宽高**只缩不放**（放得下时逐值相同）；② 整块落在屏幕内（留 12px 边）。
+fn peek_fit_in(
+    (x, y, w, h): (f64, f64, f64, f64),
+    screen: (f64, f64, f64, f64),
+) -> (f64, f64, f64, f64) {
+    let (_, _, mw, mh) = screen;
+    if w <= 2.0 || h <= 2.0 || mw <= 0.0 || mh <= 0.0 {
+        return (x, y, w, h);
+    }
+    let maxw = (mw - 24.0).max(64.0);
+    let maxh = (mh - 24.0).max(64.0);
+    let k = (maxw / w).min(maxh / h).min(1.0);
+    let (nw, nh) = (w * k, h * k);
+    let (nx, ny) = peek_clamp_in((x, y, nw, nh), screen);
+    (nx, ny, nw.round(), nh.round())
+}
+
+/// `peek_clamp_pos` 的纯几何核心。
+fn peek_clamp_in(
+    (x, y, w, h): (f64, f64, f64, f64),
+    (mx, my, mw, mh): (f64, f64, f64, f64),
+) -> (f64, f64) {
+    /* 上限 = 屏幕右下角减去窗口尺寸；下限 = 屏幕左上角。
+       上限小于下限（窗口比屏幕还大）时 `min` 之后再 `max` 会退到下限 ——
+       那种情况"左上角可见"比"对得齐"重要。 */
+    let nx = x.min(mx + mw - w - 12.0).max(mx);
+    let ny = y.min(my + mh - h - 12.0).max(my);
+    (nx.round(), ny.round())
+}
+
 fn peek_center_on_cursor(win: &tauri::WebviewWindow) {
     let Ok(cur) = win.cursor_position() else { return };
     let Ok(size) = win.outer_size() else { return };
@@ -3418,12 +3541,16 @@ fn place_peek_window(win: &tauri::WebviewWindow, rec: &PeekRecall, restore: bool
            顺序不能反 —— 先定位后改尺寸的话某些 DPI 下 set_size 会顺带挪一次。 */
         let sc = win.scale_factor().unwrap_or(1.0);
         let g = (PEEK_GLOW * sc).round();
+        /* ★ 与 `spawn_peek` 同一条纪律：**绝不按"几万像素高"的原尺寸建窗**。
+           两处都要夹 —— `spawn_peek` 管"新建"，这里管"复用热备窗 / 开机还原"，
+           漏一处就会从另一条路把超大窗口放出来。 */
+        let mons = win.available_monitors().unwrap_or_default();
+        let (px, py, pw, ph) = peek_fit_box(&mons, px, py, pw, ph);
         let ww = (pw + 2.0 * g).round().max(1.0);
         let wh = (ph + 2.0 * g).round().max(1.0);
-        let wx = (px - g).round() as i32;
-        let wy = (py - g).round() as i32;
+        let (wx, wy) = peek_clamp_pos(&mons, px - g, py - g, ww, wh);
         let _ = win.set_size(tauri::PhysicalSize::new(ww as u32, wh as u32));
-        let _ = win.set_position(tauri::PhysicalPosition::new(wx, wy));
+        let _ = win.set_position(tauri::PhysicalPosition::new(wx as i32, wy as i32));
         /* 存档里的 `place` 保持**图 rect**口径（窗口 rect 再内缩 g）——
            拖动/缩放事件回写的也是图 rect，两边一致，重启时不会一次次把边距叠上去。
            （0.6.x 起 `PEEK_GLOW` 非 0，这条口径是硬要求。） */
@@ -3548,6 +3675,38 @@ async fn spawn_peek(
     /* 逻辑尺寸 = 图的尺寸 + 两侧发光边。`inner_size` 收的是逻辑像素，
        所以这里用的是 CSS px 的 PEEK_GLOW（不乘 scale）。 */
     let pad = PEEK_GLOW * 2.0;
+    /* ★ **贴图窗口绝不允许大于屏幕**（0.6.18）：长截图交付带的是
+       `place = [x, y, 宽, 长图高]`，长图能有几万像素高 —— 照它 1:1 建窗，
+       得到的就是一张两万像素高的窗口，Windows 对这种窗口的拖动会"弹回"，
+       用户根本挪不动它（`peek_fit_box` 的注释里有完整推导）。
+       小图（放得下）走这条**完全无感**：`k` 恒为 1，位置也不变。 */
+    let mut rec = rec;
+    if let Some([px, py, pw, ph]) = rec.place {
+        /* 显示器列表从**任意一扇活窗口**上拿：主窗在托盘里、被隐藏、或者这次是
+           开机还原（主窗还没建好）时都有可能出现 `get_webview_window("main")` 为空。
+           拿不到列表就等于"不夹"—— 那正是这条修复要防的故障，所以必须兜到底。 */
+        let mons = app
+            .get_webview_window("main")
+            .or_else(|| app.webview_windows().into_values().next())
+            .and_then(|w| w.available_monitors().ok())
+            .unwrap_or_default();
+        let (fx, fy, fw, fh) = peek_fit_box(&mons, px, py, pw, ph);
+        if (fw - pw).abs() > 1.0 || (fh - ph).abs() > 1.0 {
+            if let Some(d) = LOG_DIR.get() {
+                log_runtime(
+                    d,
+                    &format!(
+                        "peek fit place {}x{} -> {}x{}",
+                        pw.round(),
+                        ph.round(),
+                        fw,
+                        fh
+                    ),
+                );
+            }
+            rec.place = Some([fx, fy, fw, fh]);
+        }
+    }
     let (lw, lh) = {
         let (iw, ih) = match rec.place {
             Some([_, _, w, h]) if w > 2.0 && h > 2.0 => (w / app_scale, h / app_scale),
@@ -3766,13 +3925,46 @@ async fn am_peek_ratio(win: tauri::Window, w: u32, h: u32) -> Result<(), String>
     let (nw, nh) = (nw * scale + 2.0 * g, nh * scale + 2.0 * g);
     let nx = (pos.x as f64 + (size.width as f64 - nw) / 2.0).round();
     let ny = (pos.y as f64 + (size.height as f64 - nh) / 2.0).round();
+    /* ★ 比例校正也是"改几何"的一条路：**长图 onLoad 就会走到这里**。
+       不夹位置的话，窗口按中心缩放之后可能有一半滑到屏幕外（长图本来就高），
+       用户接着拖它就会遇到和超大窗口一样的"弹回"。 */
+    let mons = win.available_monitors().unwrap_or_default();
+    let (nx, ny) = peek_clamp_pos(&mons, nx, ny, nw, nh);
     win.set_size(tauri::PhysicalSize::new(nw.round(), nh.round())).map_err(|e| e.to_string())?;
-    win.set_position(tauri::PhysicalPosition::new(nx, ny)).map_err(|e| e.to_string())?;
+    win.set_position(tauri::PhysicalPosition::new(nx as i32, ny as i32))
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-/// 关掉这扇贴图（用户主动关 = 从存档里删掉，下次开机不再回来）
+/// 贴图窗**自己拖**（位置由前端算，这里只负责设）。
 ///
+/// 为什么弃用 `data-tauri-drag-region`：系统拖动走 `WM_NCLBUTTONDOWN(HTCAPTION)`，
+/// Windows 会顺手做 Aero Snap —— 拖到屏幕顶边就吸附在 `y=0`，再往上一点都动不了。
+/// 真机实测（`tools/_peek_move_probe.py`，同一扇窗两种姿势）：
+/// `SetWindowPos` 能把它放到 `y=-300`，而用鼠标往上拖只能停在 `y=0` ——
+/// 窗口本身没问题，是系统拖动按住了它。贴图是"随手一放"的东西，必须能拖出屏幕边缘。
+///
+/// 但**不允许整块拖丢**：至少留 `keep` 像素在屏内，否则用户连 Esc 都找不到它。
+#[tauri::command]
+async fn am_peek_move(win: tauri::Window, x: i32, y: i32) -> Result<(), String> {
+    let mons = win.available_monitors().unwrap_or_default();
+    let sc = win.scale_factor().unwrap_or(1.0);
+    let (w, h) = win
+        .outer_size()
+        .map(|s| (s.width as f64, s.height as f64))
+        .unwrap_or((0.0, 0.0));
+    let (nx, ny) = peek_keep_visible(&mons, x as f64, y as f64, w, h, 80.0 * sc);
+    win.set_position(tauri::PhysicalPosition::new(nx as i32, ny as i32))
+        .map_err(|e| e.to_string())
+}
+
+/// 当前窗口位置（物理像素）—— 前端拖动要拿它当基准。
+#[tauri::command]
+fn am_peek_pos(win: tauri::Window) -> Option<(i32, i32)> {
+    win.outer_position().ok().map(|p| (p.x, p.y))
+}
+
+/// 关掉这扇贴图（用户主动关 = 从存档里删掉，下次开机不再回来）
 /// **销毁 ≠ 撕掉**：窗口留着藏起来当热备，下一次贴图直接复用（省掉建窗 + 加载前端的
 /// 200ms+，见 `PEEK_SPARE` 的注释）。已经有热备 / 正在退出 / 窗口已经没了才真销毁。
 #[tauri::command]
@@ -4152,6 +4344,11 @@ fn spawn_board(
                 _ => "dark",
             }),
         );
+        /* AM-0003：**这扇窗自己的 label**。板窗要按它过滤 `board://added`（D-6）：
+           Tauri 2 的 emit 是广播口径，不按 label 过滤的话"加到板 A"会让板 B 也变。
+           为什么放进 boot 而不是让前端去问：板窗是独立 webview，boot 是它唯一
+           一定会先拿到的东西（`window.__AM_BOARD__`），问后端要多一次 IPC 且可能晚于事件。 */
+        obj.insert("label".into(), serde_json::json!(label));
     }
     let script = format!("window.__AM_BOARD__ = {boot};");
     let bb = tauri::WebviewWindowBuilder::new(
@@ -4743,6 +4940,341 @@ async fn paste_into(
         asset.name.clone(),
         asset.path.clone(),
     ))
+}
+
+/* ---------------- 截图交付到灵感板（AM-0003） ----------------
+
+   ⚠️ **本分节是新写的一份，`paste_into` 一个字节都不许改。**
+   为什么要新写而不复用：`paste_into` 的第一步写死"读剪贴板"（`save_clip_png`），
+   而截图这条路手里已经有 PNG 字节了。改它就要动三条既有入口
+   （`am_board_paste` / `am_coll_paste` / `am_snapshot_paste`），而它坏掉时**不报错**
+   （症状是"粘进去了、重开板没了"），所以宁可让"入库 + 绑定"这两段存在第二份实现
+   （差异清单见 `docs/architecture/design-snip-ux.md` §3.3），也不碰老路径。
+
+   两份实现的漂移是本变更的第一号风险 → 下面每一段都标了「与 paste_into 的 ④/⑤ 段同源」，
+   **改这里必须同时看 `paste_into`，并回答那份差异清单有没有变。**
+
+   为什么切成"前台落盘" + "后台挂载"两半（设计 D-1 / §6.2）：
+   `am_snip_finish` 是在 `snip_native_busy` 还占着的时候被等待的。把"索引一个库目录 +
+   写集合成员"塞进去，就等于把"能不能再按 F1"绑在一次索引的耗时上 ——
+   用户看到的就是"F1 坏了"（坑 #92 的翻版）。所以：
+     · `snip_write_png` = ②③，毫秒级，**在忙窗口内**（两次前台落盘因此不重叠，
+       `shot_target` 的"绝不覆盖"才成立）；
+     · `paste_bytes_into` = ④⑤⑥，`spawn_blocking` 里跑，**不在忙窗口内**。 */
+
+/// 板 key（`tag:x` / `coll:N` / `snap:N`）→ 既有的 `PasteSink`。
+///
+/// **不新增枚举**（设计 §3.3）：唯一的目标就是"一块板"，而"一块板"在既有代码里
+/// 已经有准确的类型了。`PasteSink` 的三个分支正好就是三种板。
+fn board_sink_of_key(key: &str) -> Option<PasteSink> {
+    let key = key.trim();
+    if let Some(t) = key.strip_prefix("tag:") {
+        if t.is_empty() {
+            return None;
+        }
+        return Some(PasteSink::Tag(t.to_string()));
+    }
+    if let Some(n) = key.strip_prefix("coll:") {
+        return n.trim().parse::<i64>().ok().map(PasteSink::Coll);
+    }
+    if let Some(n) = key.strip_prefix("snap:") {
+        return n.trim().parse::<i64>().ok().map(PasteSink::Snapshot);
+    }
+    None
+}
+
+/// 截图交付的**前台**一半：定落点 + 落一次真盘。
+///
+/// 返回 `(落盘路径, 所在目录)`。失败 = 什么都没发生（调用方据此给失败回执）。
+/// 与 `paste_into` 的差异清单（设计 §3.3）：取材来源改为入参字节、文件名用 `shot_target`
+/// （截图命名口径 `截图 YYYY-MM-DD.png`，同日 `(2)(3)`）。落点目录仍然**只由 `paste_dir` 决定**
+/// —— 那个函数一行没改，tag/分组板落库根、快照板落截图目录的老纪律原样延续。
+fn snip_write_png(
+    state: &State<'_, AppState>,
+    sink: &PasteSink,
+    png: &[u8],
+) -> Result<(String, PathBuf), String> {
+    /* 与 paste_into 的第一段同源：自动标签（`fmt:` / `kind:`…）是只读的，
+       而且必须**在落盘之前**拦住 —— 否则图已经写进用户库了才失败，白留一个文件。 */
+    if let PasteSink::Tag(t) = sink {
+        if am_core::autotag::is_reserved_name(t) {
+            return Err("自动标签是只读的：不能往里面粘新图".to_string());
+        }
+    }
+    let dir = {
+        let a = lock(state);
+        paste_dir(&a, sink)
+    }
+    .unwrap_or_else(shot_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建不了目录 {}：{e}", dir.display()))?;
+    let target = shot_target(&dir, &today_day());
+    std::fs::write(&target, png).map_err(|e| format!("写图片失败 {}：{e}", target.display()))?;
+    Ok((target.to_string_lossy().to_string(), dir))
+}
+
+/// 截图交付的**后台**一半（④入库 + ⑤绑定 + ⑥返回条目）。
+///
+/// 必须在 `spawn_blocking` 里跑（D-1）。若改成直接调，这一整段就会落进
+/// `snip_native_busy` 的持有窗口里（症状 = "F1 从此坏了"）。
+///
+/// 签名与设计 §3.3 的那份**有意不同**：设计写的是"入参 png 字节、函数内部自己落盘"，
+/// 但设计 §5.1 / §6.2 又把落盘画在前台、只把"入库+绑定段"交给后台。
+/// 两处冲突时取 D-1（承重墙）+ §5.1 的时序：所以落盘拆到 `snip_write_png`，
+/// 这里只收"已经落盘的那个路径"。逐维度差异清单不受影响（那一列比较的是"入库/绑定/gid/
+/// bound 判定/emit/日志"这几段，全部照抄）。
+fn paste_bytes_into(
+    app: &AppHandle,
+    sink: &PasteSink,
+    saved: &str,
+    dir: &Path,
+    w: u32,
+    h: u32,
+) -> Result<BoardItem, String> {
+    let st = app.state::<AppState>();
+    let state = &st;
+    /* 与 paste_into 的 ④ 段同源：新文件进库。
+       - 目录已经是某个库的根（分组 / 标签板）→ 只刷这一个目录，别重扫整个库；
+       - 还不是库（快照板落的是截图目录，第一次）→ `remember_shot_dir` 登记内置库
+         （内置库不占用户那 3 个名额）。 */
+    {
+        let mut a = lock(state);
+        if a.lib_for_path(&dir.to_string_lossy()).is_some() {
+            let mut set = std::collections::HashSet::new();
+            set.insert(dir.to_path_buf());
+            refresh_dirs(&mut a, &set);
+        } else {
+            drop(a);
+            remember_shot_dir(app);
+        }
+    }
+
+    let (lib_id, local) = {
+        let a = lock(state);
+        let lib_id = a.lib_for_path(saved).ok_or_else(|| {
+            format!(
+                "图片已存到 {saved}，但它所在的目录没能加入素材库，所以这次{}",
+                sink.describe()
+            )
+        })?;
+        let local = db::asset_id_by_path(a.conn_for_path(saved)?, saved)?.ok_or_else(|| {
+            format!("图片已存到 {saved}，但索引里还没找到它 —— 稍等一下再试一次")
+        })?;
+        (lib_id, local)
+    };
+    let g = am_core::gid(lib_id, local);
+    /* 与 paste_into 的 ⑤ 段同源。挂载结果记一笔：分组那边**跨库会被静默丢掉并返回 0**
+       （`coll_add` 的既有口径），日志里有这个数就能直接看出"存成功但一条没挂上"。 */
+    let bound = {
+        let mut a = lock(state);
+        match sink {
+            PasteSink::Tag(t) => a.tag_assets(&[g], t)?,
+            PasteSink::Snapshot(id) => a.snapshot_add_assets(*id, &[g])?.added as i64,
+            PasteSink::Coll(id) => a.coll_add(*id, &[g])? as i64,
+        }
+    };
+    /* 同 paste_into：刚入库的素材**不可能"本来就在集合里"**，返回 0 只可能是被静默丢了。
+       快照例外（按内容哈希去重，重复加返回 0 是正常结果）。 */
+    if bound == 0 && !matches!(sink, PasteSink::Snapshot(_)) {
+        return Err(format!(
+            "图片已存到 {saved}，但这次{} —— 它和这块板可能不在同一个素材库里",
+            sink.describe()
+        ));
+    }
+    let asset = {
+        let a = lock(state);
+        a.asset(g)?
+    }
+    .ok_or_else(|| format!("图片已存到 {saved}，但素材刚入库就又找不到了，请重试"))?;
+
+    // 主窗的列表要立刻能看到这张新图（「外部变更」那条刷新链路，400ms 去抖）
+    let _ = app.emit("fs://changed", vec![dir.to_string_lossy().to_string()]);
+    /* 日志前缀与粘贴那条**故意不同**：`grep "snip deliver"` 能一次捞出截图这条来源，
+       出问题时要分清"是粘的"还是"截的"（差异清单里"日志"那一行）。 */
+    log_runtime_opt(&format!(
+        "snip deliver {} -> {saved}（新增关联 {bound} 条）",
+        sink.log_key()
+    ));
+
+    Ok(board_item(
+        g,
+        asset.mtime,
+        // 扫描没填上宽高时用交付时那份 PNG 的尺寸，别让板上出现一张 0×0 的方块
+        asset.width.unwrap_or(w as i64).max(0) as u32,
+        asset.height.unwrap_or(h as i64).max(0) as u32,
+        asset.name.clone(),
+        asset.path.clone(),
+    ))
+}
+
+/// 板 key 的打开序号（`board-3` → 3）。`board_tags()` 的 key 就是 label，
+/// 而 label 是自增发的 —— 序号大的就是**后开的那块**，二级菜单要按它倒序排。
+fn board_label_seq(label: &str) -> u64 {
+    label
+        .strip_prefix("board-")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// 一块板的**显示名**（设计 §3.4，owner 裁决 4：查不到名字就如实显示编号，**不编名字**）。
+fn board_display_name(a: &mut App, key: &str) -> String {
+    if let Some(t) = key.strip_prefix("tag:") {
+        return t.to_string();
+    }
+    if let Some(n) = key.strip_prefix("coll:") {
+        let id = n.trim().parse::<i64>().unwrap_or(0);
+        return a
+            .coll_list()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.id == id)
+            .map(|c| c.name)
+            .unwrap_or_else(|| format!("分组 #{id}"));
+    }
+    if let Some(n) = key.strip_prefix("snap:") {
+        let id = n.trim().parse::<i64>().unwrap_or(0);
+        return a
+            .snapshot_list()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|s| s.id == id)
+            .map(|s| s.name)
+            .unwrap_or_else(|| format!("快照 #{id}"));
+    }
+    key.to_string()
+}
+
+/// 「加到灵感板」的候选：**只列当前还开着的板窗**，按打开顺序倒序取最多 3 块。
+///
+/// 为什么只列活着的板：`board_tags()` 的映射在 `Destroyed` 时会被删掉，所以它就是
+/// "当前有哪些板"的唯一事实来源。跨重启记住"最近用过的板"要新增一张运行数据表
+/// （INV-03 / INV-07 需 owner 裁决），本轮明确不做（ready §3.0）。
+fn deliver_targets(a: &mut App) -> snip_native::SnipTargets {
+    let mut alive: Vec<(u64, String)> = board_tags()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(label, key)| (board_label_seq(label), key.clone()))
+        .collect();
+    /* 倒序 = 最近打开的那块排第一（用户刚开的板最可能是他要交付的那块） */
+    alive.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| y.1.cmp(&x.1)));
+    alive.truncate(3);
+    let boards = alive
+        .into_iter()
+        .map(|(_, key)| {
+            let label = board_display_name(a, &key);
+            snip_native::SnipTarget { key, label }
+        })
+        .collect();
+    snip_native::SnipTargets { boards }
+}
+
+/// 板 key → 它那块窗的 label（`board-3`）。没开就 None。
+fn board_label_of_key(key: &str) -> Option<String> {
+    board_tags()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(_, k)| k.as_str() == key)
+        .map(|(label, _)| label.clone())
+}
+
+/// `am_board_mount` 的回执（贴图窗 → 板）
+#[derive(Serialize)]
+struct BoardMounted {
+    ok: bool,
+    /// 板 key
+    key: String,
+    /// 板显示名
+    label: String,
+    path: String,
+    gid: i64,
+}
+
+/// 「加到灵感板」的候选列表（贴图窗读；原生覆盖层直接在 Rust 里取，不走 IPC）。
+///
+/// 必须登记进 `ipc_guard.rs` 的 `PEEK` 白名单 —— 否则 ENFORCE 模式下贴图窗调它
+/// 会被拦，且**只记一行日志**，用户看到的就是"右键里那个二级永远空着"。
+#[tauri::command]
+fn am_deliver_targets(state: State<'_, AppState>) -> Result<snip_native::SnipTargets, String> {
+    let mut a = lock(&state);
+    Ok(deliver_targets(&mut a))
+}
+
+/// 贴图窗 → 板：把一个**已经在素材库里**的文件挂到某块板上（只建成员关系，不搬文件，D-5）。
+///
+/// 三类失败都给出能照做的话（AC-12 / AC-15）：
+/// 1. 板已经不在了 → 让用户先重新打开一块；
+/// 2. 这个文件还不在任何素材库里（截图临时图常见）→ 让用户先右键「存到素材库」；
+/// 3. 跨库（分组/标签只认本库素材，`coll_add` 会静默丢）→ 说清"它和这块板不在同一个素材库"。
+#[tauri::command]
+async fn am_board_mount(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    board: String,
+    path: String,
+) -> Result<BoardMounted, String> {
+    let key = board.trim().to_string();
+    let sink = board_sink_of_key(&key).ok_or_else(|| {
+        format!("没能认出这块板（{key}）：先在主窗右键标签 / 分组 / 快照，把板重新打开一次")
+    })?;
+    /* 这块板窗自己的 label（`board-N`）—— 事件要按它投递（D-6）。
+       注意与"板显示名"是**两个不同的东西**：window label 是收件地址，
+       显示名是给人看的标签名/分组名。混用会让板窗收不到自己的事件。 */
+    let Some(win_label) = board_label_of_key(&key) else {
+        return Err(format!(
+            "「{}」这块板已经不在了：先在主窗右键标签 / 分组 / 快照重新打开它",
+            board_display_name(&mut lock(&state), &key)
+        ));
+    };
+    if let PasteSink::Tag(t) = &sink {
+        if am_core::autotag::is_reserved_name(t) {
+            return Err("自动标签是只读的：不能往里面粘新图".to_string());
+        }
+    }
+    let saved = path;
+    let (lib_id, local) = {
+        let a = lock(&state);
+        let lib_id = a.lib_for_path(&saved).ok_or_else(|| {
+            format!("这张图还不在素材库里（{saved}）：先右键「存到素材库」，再加到板上")
+        })?;
+        let local = db::asset_id_by_path(a.conn_for_path(&saved)?, &saved)?.ok_or_else(|| {
+            format!("这张图还不在素材库里（{saved}）：先右键「存到素材库」，再加到板上")
+        })?;
+        (lib_id, local)
+    };
+    let g = am_core::gid(lib_id, local);
+    let bound = {
+        let mut a = lock(&state);
+        match &sink {
+            PasteSink::Tag(t) => a.tag_assets(&[g], t)?,
+            PasteSink::Snapshot(id) => a.snapshot_add_assets(*id, &[g])?.added as i64,
+            PasteSink::Coll(id) => a.coll_add(*id, &[g])? as i64,
+        }
+    };
+    if bound == 0 && !matches!(&sink, PasteSink::Snapshot(_)) {
+        return Err(format!(
+            "这张图这次{} —— 它和这块板可能不在同一个素材库里",
+            sink.describe()
+        ));
+    }
+    let label = board_display_name(&mut lock(&state), &key);
+    log_runtime_opt(&format!(
+        "peek mount {} -> {saved}（新增关联 {bound} 条）",
+        sink.log_key()
+    ));
+    /* 板窗要立刻把这张图摆上来。载荷带**收件板的 window label**：Tauri 2 的 emit 是广播
+       口径，JS 侧默认监听一律收到（坑 #91），所以过滤必须在载荷里做（D-6 / INV-12）。 */
+    let _ = app.emit(
+        "board://added",
+        serde_json::json!({ "target": win_label, "path": saved }),
+    );
+    Ok(BoardMounted {
+        ok: true,
+        key,
+        label,
+        path: saved,
+        gid: g,
+    })
 }
 
 /// 标签板里的 Ctrl+V：存盘入库后**打上这个标签**，再贴到板上。
@@ -7543,6 +8075,17 @@ async fn snip_begin(app: AppHandle) -> Result<(), String> {
        （冻结图 / 拖框 / 工具栏 / 标注 / 撤销全在里面），交付仍复用 `am_snip_finish`。
        老路径留在后面，`AM_SNIP_WEBVIEW=1` 可以切回去对照。 */
     if std::env::var("AM_SNIP_WEBVIEW").map(|v| v == "1").unwrap_or(false) == false {
+        /* AM-0003：覆盖层要拿到「加到灵感板」的候选列表。**在抢互斥之前采集**（与设计 §5.1
+           的时序一致：deliver_targets → 然后才 busy=true）：
+           ① 覆盖层是纯 Win32 消息循环，中途没法再问后端，所以必须开窗前拿到；
+           ② 放在忙窗口**之外**：读板注册表 + 两次小表查询虽快，但它不属于"这次截图"的
+              必要步骤，不该算进"F1 → 能框选"那段延迟里（D-1 / INV-06）。
+           一次 F1 期间板子不会变（开板也得等这次会话结束才能操作），采集一次就够。 */
+        let targets = {
+            let st = app.state::<AppState>();
+            let mut a = lock(&st);
+            deliver_targets(&mut a)
+        };
         /* **原生会话互斥**（0.4.24）：上一个原生会话没结束就不许再开新的。
            见 `snip_native_busy` 的注释 —— 并发会话是"取消后遮罩残留"的根因。
 
@@ -7586,7 +8129,7 @@ async fn snip_begin(app: AppHandle) -> Result<(), String> {
             let _busy = SnipBusyGuard;
             let t0 = std::time::Instant::now();
             let theme = ui_theme();
-            let out = snip_native::run(&shot, theme, &keep);
+            let out = snip_native::run(&shot, theme, &keep, &targets);
             match out {
                 Some(d) => {
                     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -7596,8 +8139,9 @@ async fn snip_begin(app: AppHandle) -> Result<(), String> {
                         app2.clone(),
                         b64,
                         d.action.clone(),
-                        Some("native".to_string()),
+                        Some(d.from.unwrap_or_else(|| "native".to_string())),
                         Some(place),
+                        d.target.clone(),
                     ));
                     if let Err(e) = r {
                         if let Some(dir) = LOG_DIR.get() {
@@ -7891,6 +8435,20 @@ fn remember_shot_dir(app: &AppHandle) {
     }
 }
 
+/// 从 PNG 头里读 `IHDR` 的宽高（签名 8B + 长度 4B + `IHDR` 4B + 宽 4B + 高 4B，大端）。
+///
+/// 为什么要它：`board` 这条交付拿到的只有 PNG 字节，没有"剪贴板给的宽高"。
+/// 这两个数**只用于兜底**（索引里已经有宽高时以索引为准），所以读不出来就返回 `(0, 0)`，
+/// 绝不让"读不到尺寸"变成一次交付失败。
+fn png_size(bytes: &[u8]) -> (u32, u32) {
+    if bytes.len() >= 24 && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (w, h);
+    }
+    (0, 0)
+}
+
 /// 解 base64 并确认它真是 PNG（前端 canvas 的 `toDataURL` 一定给 PNG）。
 fn png_from_b64(data: &str) -> Result<Vec<u8>, String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -8144,7 +8702,8 @@ async fn am_snip_window_at(
 }
 
 /// 收下前端合成好的整张图（含标注），按 `action` 处理：
-/// `copy` 进剪贴板 / `save` 存到截图目录 / `saveas` 让用户选位置 / `peek` 直接贴到屏幕上。
+/// `copy` 进剪贴板 / `save` 存到截图目录 / `saveas` 让用户选位置 / `peek` 直接贴到屏幕上 /
+/// `board` 落一次盘再后台挂到一块灵感板上（AM-0003，唯一的新去向）。
 ///
 /// 顺序很重要：**先落盘/进剪贴板，成功了才关窗**。反过来的话任何一步失败都表现为
 /// "窗口一闪就没了、什么都没留下"，用户完全无从判断（0.9.x 就是这么被坑的）。
@@ -8155,6 +8714,9 @@ async fn am_snip_finish(
     action: String,
     from: Option<String>,
     place: Option<Vec<f64>>,
+    /* 只表示板 key（`tag:x` / `coll:N` / `snap:N`），只有 `board` 用。
+       必须是可选：老 WebView 路径（`Snip.tsx`）只传 4 个参数（AC-14）。 */
+    target: Option<String>,
 ) -> Result<Option<String>, String> {
     let t_snip_in = perf_now_ms();
     /* 闸门（只拦 `ctrl+c` / `ctrl+s` 这两条快捷键）：
@@ -8294,6 +8856,130 @@ async fn am_snip_finish(
             /* 这里**也不碰剪贴板**：贴图是"把它放到屏幕上"，不是"把它复制下来"。
                想复制有明确的「复制」按钮 / Enter / C。 */
             spawn_peek(&app, item, rec, false, reuse).await?;
+            Ok(None)
+        }
+        /* AM-0003：唯一的新去向 —— 落一次真盘 → 后台挂到板上 → 回执（D-1 / D-2 / §3.6）。
+
+           这个臂**必须排在 `_ =>` 之前**，且 action 用共享常量（`snip_native::ACTION_TO_BOARD`）：
+           排到后面、或者字符串与覆盖层那边不一致，用户选了「加到灵感板」就会静默走下面那条
+           "保存到截图库" —— 图确实存下来了、也不报错，但**没进板**。
+           这是整个变更里唯一一种"改错也像成功"的失败。
+
+           时序（D-1）：前台只做 ①校验 ②定落点 ③写一次 PNG，然后立刻 return；入库 + 绑定
+           交给 `spawn_blocking`。挂载再慢也按不住 `snip_native_busy`（按住了 = "F1 从此坏了"）。 */
+        snip_native::ACTION_TO_BOARD => {
+            let key = target.as_deref().unwrap_or("").trim().to_string();
+            let st = app.state::<AppState>();
+            /* ① 校验。解析不出一块板也要**关覆盖层**（§6.2 硬规则 4）：绝不能让用户卡在
+               一块点不动的覆盖层里，错误走回执。 */
+            let sink = if key.is_empty() {
+                None
+            } else {
+                board_sink_of_key(&key)
+            };
+            let Some(sink) = sink else {
+                let msg = if key.is_empty() {
+                    "没指定要加到哪块板：先在主窗右键标签 / 分组 / 快照打开一块灵感板，再试一次"
+                        .to_string()
+                } else {
+                    format!("没能认出这块板（{key}）：先在主窗右键标签 / 分组 / 快照重新打开它")
+                };
+                if let Some(d) = LOG_DIR.get() {
+                    log_runtime(d, &format!("snip deliver FAIL target={key} {msg}"));
+                }
+                close_snip();
+                let _ = app.emit(
+                    "snip://delivered",
+                    serde_json::json!({
+                        "target": "main",
+                        "ok": false,
+                        "action": snip_native::ACTION_TO_BOARD,
+                        "path": "",
+                        "where": "",
+                        "board": key,
+                        "message": msg,
+                    }),
+                );
+                return Ok(None);
+            };
+            let where_label = board_display_name(&mut lock(&st), &key);
+            /* ②③ 前台：定落点 + 写一次真盘。**全程唯一一次落盘**（INV-01 / D-4）：
+               板上/库里那一项引用的就是这个文件，不产生第二份副本。 */
+            let written = snip_write_png(&st, &sink, &bytes);
+            /* 覆盖层无论成败都要关：失败靠回执说清楚，不靠"窗还开着"表达 */
+            close_snip();
+            let (saved, dir) = match written {
+                Ok(v) => v,
+                Err(msg) => {
+                    if let Some(d) = LOG_DIR.get() {
+                        log_runtime(d, &format!("snip deliver FAIL write {msg}"));
+                    }
+                    let _ = app.emit(
+                        "snip://delivered",
+                        serde_json::json!({
+                            "target": "main",
+                            "ok": false,
+                            "action": snip_native::ACTION_TO_BOARD,
+                            "path": "",
+                            "where": where_label,
+                            "board": key,
+                            "message": msg,
+                        }),
+                    );
+                    return Ok(None);
+                }
+            };
+            /* ④⑤ 后台：入库 + 绑定（**不持有忙标志**）。成功/失败都发一条回执。 */
+            let board_label = board_label_of_key(&key);
+            let (pw, ph) = png_size(&bytes);
+            let app2 = app.clone();
+            let key2 = key.clone();
+            let saved2 = saved.clone();
+            let where2 = where_label.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                match paste_bytes_into(&app2, &sink, &saved2, &dir, pw, ph) {
+                    Ok(item) => {
+                        let _ = app2.emit(
+                            "snip://delivered",
+                            serde_json::json!({
+                                "target": "main",
+                                "ok": true,
+                                "action": snip_native::ACTION_TO_BOARD,
+                                "path": saved2.clone(),
+                                "where": where2,
+                                "board": key2,
+                                "gid": item.id,
+                            }),
+                        );
+                        /* 板窗自己按 label 过滤（D-6）。板窗已经关了就没有收件人，不发。 */
+                        if let Some(l) = board_label {
+                            let _ = app2.emit(
+                                "board://added",
+                                serde_json::json!({ "target": l, "path": saved2 }),
+                            );
+                        }
+                    }
+                    Err(msg) => {
+                        /* 只记日志 + 一条失败回执，**绝不重试**：文件已经在盘上，
+                           重试会把"一次失败"放大成一串写盘（§6.2 硬规则 2）。 */
+                        if let Some(d) = LOG_DIR.get() {
+                            log_runtime(d, &format!("snip deliver mount FAIL {saved2}：{msg}"));
+                        }
+                        let _ = app2.emit(
+                            "snip://delivered",
+                            serde_json::json!({
+                                "target": "main",
+                                "ok": false,
+                                "action": snip_native::ACTION_TO_BOARD,
+                                "path": saved2,
+                                "where": where2,
+                                "board": key2,
+                                "message": msg,
+                            }),
+                        );
+                    }
+                }
+            });
             Ok(None)
         }
         _ => {
@@ -9726,6 +10412,8 @@ fn main() {
             am_peek_opacity,
             am_peek_set_frame,
             am_peek_track,
+            am_peek_move,
+            am_peek_pos,
             am_peek_copy_file,
             am_peek_save_lib,
             am_ui_theme,
@@ -9762,6 +10450,9 @@ fn main() {
             am_system_fonts,
             am_board_add_paths,
             am_board_paste,
+            /* AM-0003：截图「加到灵感板」的两条命令（只有贴图窗走 IPC，原生覆盖层在 Rust 里直接取） */
+            am_deliver_targets,
+            am_board_mount,
             am_coll_list,
             am_coll_create,
             am_coll_rename,
@@ -9958,5 +10649,38 @@ mod tests {
             iw / ih > 100.0 / 20000.0,
             "兜底只会让盒子更宽（左右留透明缝），绝不会比图更窄"
         );
+    }
+
+    /// 长截图贴图**绝不许**按原尺寸建窗（owner 2026-12-03：拖长图会"弹回原位"）。
+    ///
+    /// 根因不是拖动逻辑，而是窗口本身：`place = [x, y, 907, 5000]` 照抄就是一张
+    /// 5000px 高的窗口（1440p 屏上比屏幕高 3 倍多），Windows 对"比屏幕还大"的窗口
+    /// 每挪一点就重排一次，鼠标一松就弹回。四档：
+    /// ① 超长图 → 等比缩到屏内；② 小图 → **一个像素都不改**（1:1 原位卖点）；
+    /// ③ 靠近屏幕右下角 → 位置被拉回屏内；④ 屏幕比窗还小 → 左上角贴住即可。
+    #[test]
+    fn peek_fit_keeps_window_on_screen() {
+        let screen = (0.0, 0.0, 2560.0, 1440.0);
+
+        // ① 907×5000 的长图：高缩到 1416（1440-24），宽等比 → 约 257
+        let (x, y, w, h) = super::peek_fit_in((885.0, 285.0, 907.0, 5000.0), screen);
+        assert!(h <= 1416.0, "高度必须缩到屏内，实际 {h}");
+        assert!((w / h - 907.0 / 5000.0).abs() < 1e-3, "必须等比，实际 {w}×{h}");
+        assert!(x >= 0.0 && x + w <= 2560.0 && y >= 0.0 && y + h <= 1440.0, "整窗在屏内");
+
+        // ② 放得下的小图：逐值不变（这是"截图贴图 1:1 原位"的硬要求）
+        assert_eq!(
+            super::peek_fit_in((100.0, 120.0, 640.0, 480.0), screen),
+            (100.0, 120.0, 640.0, 480.0)
+        );
+
+        // ③ 落点在屏幕右下角 → 位置被拉回屏内，尺寸不动
+        let (x, y, w, h) = super::peek_fit_in((2400.0, 1300.0, 640.0, 480.0), screen);
+        assert_eq!((w, h), (640.0, 480.0), "放得下就不许改尺寸");
+        assert!(x + w <= 2560.0 && y + h <= 1440.0, "整窗在屏内，实际 {x},{y}");
+
+        // ④ 屏幕比窗口还小（极端）：至少左上角在屏内，不许出负坐标
+        let (x, y, _, _) = super::peek_fit_in((-200.0, -300.0, 6000.0, 6000.0), screen);
+        assert!(x >= 0.0 && y >= 0.0, "极端情形下左上角也要贴住屏幕，实际 {x},{y}");
     }
 }

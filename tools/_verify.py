@@ -21,8 +21,11 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e_snip as E  # noqa: E402
 
-EXE = r"E:/Users/87557/文档/wordbuddy/软件迭代/AssetManager/src-tauri/target/release/assetmanager.exe"
-SHOTS = r"E:/Users/87557/文档/wordbuddy/软件迭代/AssetManager/src-tauri/target/release/screenshots"
+# 路径从**本文件位置**推出来，不写本机绝对路径（仓里不留机器名/用户名）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXE = os.path.join(ROOT, "src-tauri", "target", "release", "assetmanager.exe")
+SHOTS = os.path.join(ROOT, "src-tauri", "target", "release", "screenshots")
+
 
 
 def main():

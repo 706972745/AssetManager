@@ -85,11 +85,22 @@ const MAIN_ONLY: &[&str] = &[
 
 /// 贴图窗（label `peek-N`）
 const PEEK: &[&str] = &[
+    /* AM-0003：贴图右键「加到灵感板 ▸」的两条命令。
+       为什么必须在这里：贴图窗是 WebView，二级列表和挂板都只能走 IPC；
+       漏登记的话 ENFORCE 模式下**只记一行拒绝日志**，用户看到的是
+       "右键里那个二级永远是空的"（静默失效，最难查的那种）。
+       原生截图覆盖层不用这两条 —— 它直接在 Rust 里读 `board_tags()`。 */
+    "am_board_mount",
     "am_clip_text",
+    "am_deliver_targets",
     "am_ui_prefs_get",
     "am_peek_boot",
     "am_peek_close",
     "am_peek_copy_file",
+    /* 贴图**自己拖动**（0.6.18）：系统拖动碰到屏幕顶边会被 Aero Snap 吸住，
+       贴图必须能拖出屏幕边缘，所以位置由前端算、后端设（见 `am_peek_move`）。 */
+    "am_peek_move",
+    "am_peek_pos",
     "am_peek_opacity",
     "am_peek_perf",
     "am_peek_ratio",

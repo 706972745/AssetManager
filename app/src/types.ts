@@ -335,6 +335,70 @@ export interface BoardPastedItem {  id: number;
   raw: string;
 }
 
+/* ---------------- 截图交付（AM-0003：唯一新去向 = 「加到灵感板」） ----------------
+
+   口径（设计 §3.3.1 与 tasks §0.1）：**只剩一条新去向 `board`**。「存到素材库」整条砍掉，
+   所以这里**没有**素材库去向相关的任何类型。改这里之前先确认：
+   1. 那个被砍掉的去向名（`library`）在前端**别作为 action 取值出现**；
+   2. `snipFinish` 的 action 联合只比改动前多 `board` 一个成员。 */
+
+/** 「加到灵感板」二级列表的一项 = 一块**当前开着**的灵感板（设计 §3.4） */
+export interface SnipTarget {
+  /** 板 key：`tag:<标签>` / `coll:<id>` / `snap:<id>`（与后端 `board_tags()` 的值同源） */
+  key: string;
+  /** 给人看的名：标签名 / 分组名 / 快照名；查不到时是「分组 #N」「快照 #N」这种如实编号 */
+  label: string;
+}
+
+/** `am_deliver_targets` 的返回：**只有板**（库列表随 `library` 去向一起删除） */
+export interface DeliverTargets {
+  boards: SnipTarget[];
+}
+
+/** `am_board_mount` 的返回（贴图窗 → 板） */
+export interface BoardMounted {
+  ok: boolean;
+  /** 板 key */
+  key: string;
+  /** 板显示名（回执/提示里直接用） */
+  label: string;
+  /** 挂上去的那个文件（已在库里） */
+  path: string;
+  /** 全局素材 id */
+  gid: number;
+}
+
+/**
+ * `snip://delivered` 的载荷：**只有 `board` 这一条新去向会发**（四条老去向的反馈一字不改）。
+ *
+ * `target` 是"这条事件给谁"（D-6，防串窗）：主窗只认 `"main"`。Tauri 2 的 `emit` 是广播，
+ * `emit_to` 也挡不住 JS 侧默认 `{kind:'Any'}` 的监听（坑 #91 实测），所以过滤必须在载荷里做。
+ */
+export interface SnipDelivered {
+  /** 收件窗口 label —— 主窗只认 `"main"` */
+  target: string;
+  ok: boolean;
+  action: "board";
+  /** 落盘路径。**失败时也有**：文件已经在盘上了，文案里必须说清在哪 */
+  path: string;
+  /** 板显示名（如 `参考` / `分组 #12`） */
+  where: string;
+  /** 板 key（`tag:x` / `coll:N` / `snap:N`）：回执的「在板中查看」要用它把板重新亮出来 */
+  board?: string;
+  /** 全局素材 id（成功时才有；回执拿它取缩略图走 `thumb://`，INV-02） */
+  gid?: number;
+  /** 失败原因（ok=false 时一定有，且必须带路径/下一步 —— AC-15） */
+  message?: string;
+}
+
+/** `board://added` 的载荷：板窗收到后把这张图摆进来（复用板里已有的 `addPaths`） */
+export interface BoardAdded {
+  /** 收件板的 label（`board-N`）；每块板只认自己那一个（D-6） */
+  target: string;
+  /** 新图文件的绝对路径（已经在库里） */
+  path: string;
+}
+
 /** 标签 + 使用数（侧栏用） */
 export interface TagCount {
   name: string;
@@ -598,14 +662,20 @@ export interface Source {
     h: number,
     scale: number,
   ): Promise<[string, number, number]>;
-  /** 交付合成好的整张图（含标注）。action: copy | save | saveas | peek */
+  /** 交付合成好的整张图（含标注）。action: copy | save | saveas | peek | board */
   /** `from` 只进日志（哪个入口触发的交付），用来追"自动复制"这类问题 */
   snipFinish(
     png: string,
-    action: "copy" | "save" | "saveas" | "peek",
+    action: "copy" | "save" | "saveas" | "peek" | "board",
     from?: string,
     /** 贴图落点：选区在虚拟桌面上的物理 `[x, y, w, h]`（同尺寸同位置） */
     place?: [number, number, number, number] | null,
+    /**
+     * 只有 `board` 用：目标板 key（`tag:x` / `coll:N` / `snap:N`）。
+     * **必须可选**：老 WebView 路径（`Snip.tsx`）只传 4 个参数，且它一个字符都不改（AC-14）。
+     * `source.ts` 统一把它写成 `target ?? null`，两条路径都满足。
+     */
+    target?: string | null,
   ): Promise<string | null>;
   snipCancel(): Promise<void>;
   /** 覆盖层底图上屏后调它，窗口这时才显示（先显示会黑闪一下） */
@@ -630,6 +700,10 @@ export interface Source {
   peekZoom(step: number): Promise<void>;
   /** 按新图比例改窗口尺寸（长边不变） */
   peekRatio(w: number, h: number): Promise<void>;
+  /** 当前窗口位置（物理像素）—— 贴图自己拖动时要用它当基准 */
+  peekPos(): Promise<[number, number] | null>;
+  /** 把窗口挪到 (x, y)（物理像素）。系统拖动会被 Aero Snap 吸在屏幕边，所以自己拖 */
+  peekMove(x: number, y: number): Promise<void>;
   peekClose(): Promise<void>;
   /** 开一块灵感板：该标签下所有素材铺到无限画布上。返回张数（0 = 已有那块被聚焦） */
   boardOpen(tag: string, title?: string): Promise<number>;
@@ -645,6 +719,22 @@ export interface Source {
    * 返回刚入库的那张（前端直接贴到视口中心）。
    */
   boardPaste(tag: string): Promise<BoardPastedItem>;
+  /**
+   * 「加到灵感板」的候选列表：**只列当前开着**的板（≤3，最近打开的那块在前）。
+   *
+   * 为什么单开一条命令：贴图窗和原生覆盖层都要这份列表。原生覆盖层直接在 Rust 里取
+   * （`snip_begin` 采集一次塞进 `snip_native::SnipTargets`，不走 IPC）；贴图窗是 WebView，
+   * 只能走这条命令 —— 所以它必须登记进 `ipc_guard.rs` 的 `PEEK` 白名单，否则进 ENFORCE
+   * 模式就是"静默失效"（点了没反应、日志里只有一行拒绝）。
+   */
+  deliverTargets(): Promise<DeliverTargets>;
+  /**
+   * 贴图窗 → 板：把一个**已经在素材库里**的文件挂到某块板上（只建成员关系，不搬文件）。
+   *
+   * 失败语义（设计 §5.2）：文件不在任何库里 → 抛一句能照做的话
+   * （"这张图还不在素材库里：先右键『存到素材库』再挂板"），**不许静默**。
+   */
+  boardMount(board: string, path: string): Promise<BoardMounted>;
 
   /* ---------------- 分组（0.2.x） ----------------
      分组 = 用户点名要看的那一批素材（跨库）。存的是素材 id，**不搬文件**；

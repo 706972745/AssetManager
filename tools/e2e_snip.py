@@ -6,6 +6,7 @@
 """
 
 import ctypes
+import os
 import subprocess
 import sys
 import time
@@ -93,11 +94,14 @@ def click(x, y, origin=(0, 0)):
     user32.mouse_event(0x0004, 0, 0, 0, 0)
 
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
 def shot(title, out):
     subprocess.run(
-        [sys.executable, "tools/shot.py", title, out],
+        [sys.executable, os.path.join(ROOT, "tools", "shot.py"), title, out],
         check=False,
-        cwd="E:/Users/87557/文档/wordbuddy/软件迭代/AssetManager",
+        cwd=ROOT,
     )
 
 

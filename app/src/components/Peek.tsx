@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as RPointerEvent } from "react";
 import { onAppEvent, source } from "../data/source";
-import { loadPrefs } from "../types";
+import { loadPrefs, type SnipTarget } from "../types";
 import { ContextMenu, type CtxItem } from "./ContextMenu";
 import { useT } from "../lib/i18n";
 
@@ -282,6 +282,9 @@ export function Peek() {
   const [rot, setRot] = useState(0);
   const [flip, setFlip] = useState({ h: false, v: false });
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  /* 「加到灵感板」的候选板（AM-0003）。菜单打开时才拉一次：
+     板窗可能刚开/刚关，缓存一份会列出已经不存在的板（AC-03 的失败判据）。 */
+  const [boards, setBoards] = useState<SnipTarget[]>([]);
   /* 贴图窗没有主窗那套 toast，用一条自己会消失的提示（存库/存库失败都要有反馈） */
   const [flashMsg, setFlashMsg] = useState("");
   const flash = useCallback((m: string) => {
@@ -319,6 +322,12 @@ export function Peek() {
   const busy = useRef(false);
   /* 拖图会话：`id` 是 pointerId，抓不到指针对应关系就不知道该不该跟手 */
   const pan = useRef<{ id: number; x: number; y: number; ox: number; oy: number } | null>(null);
+  /* 窗口拖动会话（见 `onWinDown`）：`ox/oy` 是按下那一刻的窗口物理位置 */
+  const winDrag = useRef<{ id: number; sx: number; sy: number; ox: number; oy: number } | null>(
+    null
+  );
+  /* 上一次发给后端的位置（去重，别为 1px 的抖动重复 IPC） */
+  const lastWinPos = useRef<[number, number] | null>(null);
   /* `rot` 的镜像 ref：滚轮 / resize 那些只挂一次的监听里要读旋转（不能进依赖，
      否则每转一次就要重挂一遍监听）。 */
   const rotRef = useRef(rot);
@@ -630,6 +639,49 @@ export function Peek() {
     setView((v) => (v.s > 1 ? clampView(v, rot, b.w, b.h) : v));
   }, [rot]);
 
+  /* ---------------- 加到灵感板（AM-0003 / P0-5） ----------------
+
+     现在只能"存到素材库"→ 切到主窗 → 右键标签开板 → 把图拖上去，四步。
+     这里补的是同一条去向在贴图窗里的入口：右键 → 加到灵感板 → 选一块板。
+
+     两件事必须写清：
+     1. **只建成员关系，不搬文件、不复制**（INV-03 / D-5）：板引用的是这个文件的路径，
+        所以把贴图窗关掉之后，板上那一项**仍在且能打开**（AC-12 ③）。
+     2. 文件必须**已经在素材库里**。截图贴图这类临时图常常不在，`am_board_mount`
+        会给一句能照做的话（"先右键『存到素材库』"）—— 这里只管把它显示出来，
+        **不许静默**（AC-12 边界 / L-08）。 */
+  const boardsRef = useRef<SnipTarget[]>([]);
+  boardsRef.current = boards;
+
+  const mountToBoard = useCallback(
+    (key: string, label: string) => {
+      if (!cur?.path) return;
+      void source
+        .boardMount(key, cur.path)
+        .then((r) => flash(t("peek.mounted", { where: r.label || label })))
+        .catch((e: unknown) => flash(String((e as Error)?.message ?? e)));
+    },
+    [cur?.path, flash, t]
+  );
+
+  /* 菜单一打开就拉一次候选（不在组件挂载时拉：板子随时会开/关，
+     缓存一份就会列出已经不存在的板 —— AC-03 的失败判据）。 */
+  useEffect(() => {
+    if (!menu) return;
+    let alive = true;
+    void source
+      .deliverTargets()
+      .then((r) => {
+        if (alive) setBoards(r.boards ?? []);
+      })
+      .catch(() => {
+        if (alive) setBoards([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [menu]);
+
   /* 右键菜单 */
   const menuItems: CtxItem[] = [
     {
@@ -664,6 +716,24 @@ export function Peek() {
       icon: "reveal",
       shortcut: "Ctrl+S",
       action: () => cur && void source.saveAs(cur.path).catch(() => {}),
+    },
+    /* 加到灵感板 ▸（AM-0003）：二级复用 `ContextMenu` 已有的 `sub` 支持（悬停展开）。
+       ⚠️ 候选为空时**故意不设 `disabled`**：`ContextMenu.pick()` 对 disabled 的行是
+       直接 return 的 —— 那样点下去**什么都不会发生**，正是 AC-15 ② 禁止的"静默"。
+       所以这里不置灰，而是让它走 `action` 给一句能照做的话（比灰掉但不解释有用）。 */
+    {
+      label: t("peek.toBoard"),
+      icon: "grid",
+      sub: boards.length
+        ? boards.map((b) => ({
+            label: b.label,
+            icon: "grid",
+            action: () => mountToBoard(b.key, b.label),
+          }))
+        : undefined,
+      action: () => {
+        if (!boardsRef.current.length) flash(t("peek.noBoard"));
+      },
     },
     { kind: "separator" },
     {
@@ -719,6 +789,54 @@ export function Peek() {
 
   const px = cur?.src ?? "";
 
+  /* ---------- 窗口拖动（0.6.18 起自己实现） ----------
+
+     为什么不用 `data-tauri-drag-region`：它走的是系统拖动（`WM_NCLBUTTONDOWN` +
+     `HTCAPTION`），Windows 会顺手做 Aero Snap —— **拖到屏幕顶边就吸附在 y=0**，
+     再往上一点都动不了。真机实测（`tools/_peek_move_probe.py`）：同一扇窗
+     `SetWindowPos` 能放到 y=-300，鼠标拖只能停在 0。贴图是"随手一放"的东西，
+     必须能拖出屏幕边缘，所以位置改由这里算、后端 `am_peek_move` 只负责设。
+
+     两个必须记住的点：
+     ① 基准用 **screenX/screenY**（屏幕绝对坐标）而不是 clientX/Y —— 窗口自己在动，
+        client 坐标会被"窗口移动"抵消掉，算出来永远不动；
+     ② 乘 DPR 才是物理像素（后端 set_position 收物理）。 */
+  const onWinDown = (e: RPointerEvent<HTMLDivElement>) => {
+    /* s>1 时左键归 `onPanDown`（图内平移）；右键留给菜单；菜单开着时别拖 */
+    if (e.button !== 0 || view.s > 1 || menu) return;
+    const base = { id: e.pointerId, sx: e.screenX, sy: e.screenY, ox: NaN, oy: NaN };
+    winDrag.current = base;
+    lastWinPos.current = null;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    /* 位置要异步问后端 —— 先记下屏幕坐标，位置回来再补上（这几毫秒内的移动会被忽略） */
+    void source.peekPos().then((p) => {
+      if (p && winDrag.current === base) {
+        base.ox = p[0];
+        base.oy = p[1];
+      }
+    });
+  };
+
+  const onWinMove = (e: RPointerEvent<HTMLDivElement>) => {
+    const d = winDrag.current;
+    if (!d || d.id !== e.pointerId || Number.isNaN(d.ox)) return;
+    const dpr = window.devicePixelRatio || 1;
+    const nx = Math.round(d.ox + (e.screenX - d.sx) * dpr);
+    const ny = Math.round(d.oy + (e.screenY - d.sy) * dpr);
+    /* 同一点不重复发（pointermove 会为一两个像素狂发，白扔 IPC） */
+    const last = lastWinPos.current;
+    if (last && last[0] === nx && last[1] === ny) return;
+    lastWinPos.current = [nx, ny];
+    void source.peekMove(nx, ny);
+  };
+
+  const onWinUp = (e: RPointerEvent<HTMLDivElement>) => {
+    if (winDrag.current?.id === e.pointerId) winDrag.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
   /* 图内平移（`view.s > 1`）。左键 + 中键都走这一套 ——
      左键为什么得抢回来：`img` 上有 `data-tauri-drag-region`，Tauri 是**在 document 上**
      听 `mousedown`（tauri `window/scripts/drag.js`），按下去就把整扇窗拖走了。图跟着窗一起动，
@@ -736,7 +854,7 @@ export function Peek() {
   };
 
   const onPanDown = (e: RPointerEvent<HTMLImageElement>) => {
-    /* s === 1：一个字节都不拦，原样交给 drag region 拖窗口（老手感不能变） */
+    /* s === 1：一个字节都不拦，交给 root 的窗口拖动（`onWinDown`） */
     if (view.s <= 1) return;
     if (e.button !== 0 && e.button !== 1) return; // 右键留给菜单
     e.preventDefault();
@@ -759,7 +877,13 @@ export function Peek() {
     <div
       ref={root}
       className={frame ? "peek-root peek-framed" : "peek-root"}
-      data-tauri-drag-region
+      onPointerDown={onWinDown}
+      onPointerMove={onWinMove}
+      onPointerUp={onWinUp}
+      onPointerCancel={onWinUp}
+      onLostPointerCapture={() => {
+        winDrag.current = null;
+      }}
       onDoubleClick={close}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -773,9 +897,8 @@ export function Peek() {
           src={px}
           alt=""
           draggable={false}
-          /* 放大后要自己接管左键 → 显式 `false`（Tauri 认这个值，且否决祖先的 drag region）；
-             没放大时保持老行为：按在图上就是拖窗口。 */
-          data-tauri-drag-region={view.s > 1 ? "false" : ""}
+          /* 放大后左键归本组件（图内平移）；没放大时事件冒泡到 root 由 `onWinDown` 拖窗口。
+             这里**不再挂** `data-tauri-drag-region` —— 系统拖动会被 Aero Snap 吸住。 */
           onPointerDown={onPanDown}
           onPointerMove={onPanMove}
           onPointerUp={endPan}

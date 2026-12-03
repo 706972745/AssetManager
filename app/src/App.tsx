@@ -58,6 +58,8 @@ import { TagDock } from "./components/TagDock";
 import { CollDock } from "./components/CollDock";
 import { SnapshotDock } from "./components/SnapshotDock";
 import { SnapshotPrompt } from "./components/SnapshotPrompt";
+/* AM-0003：截图「加到灵感板」的非模态回执条（只响应 board 这一条新去向） */
+import { SnipReceipt } from "./components/SnipReceipt";
 import { TagEdit } from "./components/TagEdit";
 import { COLOR_LABEL, autoTagLabel, isAutoTag, loadDenied, saveDenied } from "./lib/tags";
 import { activeLocale, t, useT } from "./lib/i18n";
@@ -5618,6 +5620,10 @@ export default function App() {
           )}
         </div>
       )}
+      {/* 截图「加到灵感板」的回执条（AM-0003）：非模态、不抢焦点、无操作自动淡出。
+          它自己订阅 `snip://delivered` 并按 `target === "main"` 过滤，
+          所以主窗这里**一行事件代码都不加** —— 老四条去向的 toast 链路完全不受影响。 */}
+      <SnipReceipt />
       <Toaster items={toasts} />
       <HoverHintHost />
 

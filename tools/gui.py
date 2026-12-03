@@ -151,7 +151,8 @@ def main():
     if cmd == "shot":
         title, out = args[1], args[2]
         hwnd = find_hwnd(title)
-        os.system(f'python "E:/Users/87557/文档/wordbuddy/软件迭代/AssetManager/tools/shot.py" "{title}" "{out}"')
+        shot_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shot.py")
+        os.system(f'python "{shot_py}" "{title}" "{out}"')
         print("shot ->", out)
     elif cmd == "screen":
         screen_shot(find_hwnd(args[1]), args[2])

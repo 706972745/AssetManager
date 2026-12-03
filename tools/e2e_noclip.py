@@ -102,6 +102,26 @@ def find(title: str) -> int:
     return found[0] if found else 0
 
 
+def snip_hwnd() -> int:
+    """截图覆盖层句柄：**标题恒为空**，只能按类名认（`AMSnipNative`）。
+
+    0.4.x 时代那个「截图」标题早就没了；只按标题找的脚本会一律报
+    「按 F1 后没等到覆盖层」，那是脚本过期，不是功能坏了。
+    """
+    found = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def cb(hwnd, _):
+        cls = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls, 128)
+        if cls.value == "AMSnipNative" and user32.IsWindowVisible(hwnd):
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(cb, 0)
+    return found[0] if found else 0
+
+
 def tap(vk: int):
     user32.keybd_event(vk, 0, 0, 0)
     time.sleep(0.05)
@@ -153,7 +173,7 @@ def snip_open(hwnd) -> bool:
     tap(VK_F1)
     for _ in range(20):
         time.sleep(0.25)
-        if find("截图"):
+        if find("截图") or snip_hwnd():
             return True
     return False
 

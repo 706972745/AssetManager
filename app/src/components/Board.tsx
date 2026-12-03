@@ -18,6 +18,13 @@ import {
 } from "lucide-react";
 import { boardAnnApi, source } from "../data/source";
 import type { BoardAnnRow, BoardNote } from "../types";
+/* AM-0003：本板要收 `board://added`（截图/贴图交付到这块板 → 立刻摆进来）。
+   为什么单起一行、而不是把 `onAppEvent` / `BoardAdded` 挤进上面那两条 import：
+   T03 判据 ⑥ 要求 `Board.tsx` 的改动**只有新增行**（不改任何既有渲染/手势/层级代码）。
+   扩写既有 import 会留下"被改过的既有行"，判据就没法用 `git diff` 一眼判了。
+   同一模块具名 import 两次是合法的（TS/ESM 合并），零运行时成本。 */
+import { onAppEvent } from "../data/source";
+import type { BoardAdded } from "../types";
 import { ContextMenu, type CtxItem } from "./ContextMenu";
 import { createShiftWheelPan } from "../lib/windowShiftPan";
 import { isOwnDrag } from "../lib/ownDrag";
@@ -2029,6 +2036,25 @@ export function Board() {
       un?.();
     };
   }, [addPaths]);
+
+  /* ---------------- 截图 / 贴图交付到本板（AM-0003） ----------------
+
+     板窗以前**没有任何后端事件订阅**（条目来自 boot 的一次性注入），所以"交付到一块
+     已经开着的板"原本会让用户看到一个不动的画面 —— 得关板重开才见到新图。
+
+     这里**只新增一个 effect**，摆位完全复用 `addPaths`（拖文件进来那条路：视口中心
+     落位 + `remember` 记位置 + 一句提示），不新写任何摆位/手势/层级代码。
+
+     必须按 `boot.label` 过滤：Tauri 2 的 `emit` 是广播口径，JS 侧默认监听一律收到
+     （坑 #91 实测）—— 不过滤的话"加到板 A"会让板 B 也长出一张图（AC-11）。 */
+  useEffect(() => {
+    const label = boot?.label;
+    if (!label) return;
+    return onAppEvent<BoardAdded>("board://added", (e) => {
+      if (!e || e.target !== label || !e.path) return;
+      void addPaths([e.path]);
+    });
+  }, [boot?.label, addPaths]);
 
   /* ---------------- 键盘 ---------------- */
 

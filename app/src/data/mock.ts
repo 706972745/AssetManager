@@ -497,6 +497,10 @@ export const mockSource: Source = {
   },
   async peekZoom() {},
   async peekRatio() {},
+  async peekPos() {
+    return null;
+  },
+  async peekMove() {},
   async peekClose() {},
   async boardOpen() {
     throw new Error(t("mock.board"));
@@ -513,6 +517,22 @@ export const mockSource: Source = {
   },
   async boardPaste() {
     throw new Error(t("mock.board"));
+  },
+  /* 浏览器预览没有原生覆盖层、也没有真板窗：给两块假板，让贴图右键的二级菜单
+     能点开、能演示"选了一块板"。**不抛错** —— 抛错的话二级会整块置灰，
+     预览里就看不出"有板时是什么样"（L-04：预览是唯一不装 Rust 也能看的反馈环）。
+     名字故意不查语言包：这里只是假数据，用真实 key 才需要翻译（见 mock.board 那种"预览不支持"）。 */
+  async deliverTargets() {
+    return {
+      boards: [
+        { key: "tag:参考", label: "参考" },
+        { key: "coll:1", label: "精选" },
+      ],
+    };
+  },
+  /* 假成功：预览只演示交互，不落任何东西 */
+  async boardMount(board: string, path: string) {
+    return { ok: true, key: board, label: "参考", path, gid: 1 };
   },
   async collList() {
     return [

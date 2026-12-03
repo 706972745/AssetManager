@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "assetmanager"
-version = "0.6.8"
+version = "0.6.18"
 dependencies = [
  "am-core",
  "base64 0.22.1",

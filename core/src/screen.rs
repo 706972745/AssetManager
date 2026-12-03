@@ -125,6 +125,18 @@ pub fn capture_virtual() -> Result<Shot, String> {
     imp::capture_virtual()
 }
 
+/// 只抓**一块矩形**（屏幕坐标，物理像素）。
+///
+/// 用途：长截图手动滚动时每 40ms 抓一次采样区 —— 整屏 2560×1600 是 16MB、
+/// 单次 `BitBlt` 要十几毫秒；只抓那块选区（常见 700×800）是 2MB、几毫秒，
+/// 才可能把周期压下去（周期一长，手滚一次就跨过一屏，重叠断掉 = 丢内容）。
+///
+/// 越界由系统裁剪（`BitBlt` 落在屏幕外的部分给黑），所以调用方不必自己 clamp；
+/// 但 `w` / `h` 必须为正 —— 非正直接报错，别造一张 0 宽图让上层去判空。
+pub fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Result<Shot, String> {
+    imp::capture_rect(x, y, w, h)
+}
+
 #[cfg(windows)]
 mod imp {
     use super::Shot;
@@ -207,6 +219,15 @@ mod imp {
         if w <= 0 || h <= 0 {
             return Err("拿不到屏幕尺寸".into());
         }
+        capture_rect(x, y, w, h)
+    }
+
+    /// `capture_virtual` 的矩形版（两者共用同一段抓屏代码，别写第二份 ——
+    /// 两份的差距只会在"有一份忘了 `CAPTUREBLT` / 忘了补 alpha"上体现）。 */
+    pub fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Result<Shot, String> {
+        if w <= 0 || h <= 0 {
+            return Err("抓帧矩形为空".into());
+        }
         unsafe {
             let screen = GetDC(0);
             if screen == 0 {
@@ -283,6 +304,9 @@ mod imp {
 mod imp {
     use super::Shot;
     pub fn capture_virtual() -> Result<Shot, String> {
+        Err("截图只支持 Windows".into())
+    }
+    pub fn capture_rect(_x: i32, _y: i32, _w: i32, _h: i32) -> Result<Shot, String> {
         Err("截图只支持 Windows".into())
     }
 }

@@ -9925,3 +9925,109 @@ body.am-dragging * {
     grid-template-columns: 1fr;
   }
 }
+
+/* ================================================================
+   截图交付回执条（AM-0003）：只服务「加到灵感板」这一条新去向
+   ================================================================
+   层级口径（#96/#99/#102 的教训，一条一条对过）：
+   · `z-index: 19` —— **低于**批量条（`.batch-bar` 的 20）。两者都可能出现在底部中间，
+     同时显示时批量条在上：用户刚多选完正在批量操作，它不该被一条回执挡住。
+   · 位置比批量条**再高一层**（`bottom` 多算 44 + 8）：不是靠 z-index 抢，而是靠
+     根本不重叠 —— 这样即使将来批量条的层级被改，也不会互相压。
+   · `inset` 相关偏移一律加 `var(--frame-inset)`：主窗里它是 0（`.app-frame` 局部归零），
+     但贴图窗/板窗有自己的 3px，同一套规则换到那两边也不会顶出边框。
+   · 圆角 + `.app-frame` 的 `overflow: hidden` 共同保证**露不出直角**（最大化也一样）。
+   · `pointer-events` 只给自己那块，不铺满整行 —— 回执是"通知"，不该拦内容区的点击。 */
+.snip-receipt {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--frame-inset) + 78px);
+  transform: translateX(-50%);
+  z-index: 19;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: min(560px, calc(100% - 32px));
+  pointer-events: none;
+}
+.snip-receipt-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 8px 7px 9px;
+  border: 1px solid var(--ui-line);
+  border-radius: var(--r-pill);
+  background: var(--ui-menu);
+  box-shadow: var(--shadow-mass);
+  pointer-events: auto;
+  animation: snip-receipt-in 180ms ease-out;
+}
+/* 失败那条换个描边色（不换底色）：它是"已经出了一半事"的通知，
+   既不该红得像崩溃，也不能和成功那条长得一样。 */
+.snip-receipt-row.bad {
+  border-color: color-mix(in srgb, var(--danger, #d9534f) 45%, var(--ui-line));
+}
+.snip-receipt-thumb {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  object-fit: cover;
+  border-radius: 5px;
+  border: 1px solid var(--hairline);
+  background: rgba(var(--ink-rgb), 0.04);
+}
+.snip-receipt-thumb.ph {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+}
+.snip-receipt-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.snip-receipt-text b {
+  font-size: var(--fs-11);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+/* 路径/原因那一行：可能很长（用户目录 + 中文文件名），一律省略号 ——
+   完整内容在 `title` 上，鼠标停一下能看全。 */
+.snip-receipt-text span {
+  font-size: var(--fs-10);
+  color: var(--text-3);
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.snip-receipt-x {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 5px;
+  color: var(--text-3);
+  background: transparent;
+  cursor: pointer;
+}
+.snip-receipt-x:hover {
+  color: var(--text);
+  background: rgba(var(--ink-rgb), 0.06);
+}
+@keyframes snip-receipt-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
