@@ -2246,6 +2246,19 @@ fn am_toggle_max(window: Window) {
     }
 }
 
+/// 当前窗口是否已最大化。给板窗的标题栏按钮用（图标要跟着 最大化 / 还原 切换）。
+///
+/// 为什么不做成前端直接 `getCurrentWindow().isMaximized()`：`capabilities/aux-windows.json`
+/// 刻意**没有**下发 `core:window:allow-is-maximized`（附属窗的所有窗口操作都走自定义命令，
+/// 不经过 ACL —— 那是这张表的设计前提，不能为了一个图标破例）。
+/// 命令层用 Rust 侧的 `Window` 拿状态，同样不经过 ACL。
+///
+/// 读不到状态时返回 `false`：宁可把图标显示成"可最大化"，也不要让按钮在异常状态下变成灰的。
+#[tauri::command]
+fn am_win_maxed(window: Window) -> bool {
+    window.is_maximized().unwrap_or(false)
+}
+
 fn parse_query(q: Option<&str>) -> u32 {
     let Some(q) = q else { return 256 };
     for part in q.split('&') {
@@ -4618,6 +4631,41 @@ fn am_board_group(
     lock(&state).board_group_set(&board, &keys, grp)
 }
 
+/// 灵感板关联线：读这块板上的所有线（按 lid 升序）。
+/// 只回端点 key 与侧向 —— 曲线控制点由前端按两端盒子现算，后端不存几何。
+#[tauri::command]
+fn am_board_links(
+    state: State<'_, AppState>,
+    board: String,
+) -> Result<Vec<am_core::reg::BoardLinkRow>, String> {
+    lock(&state).board_links(&board)
+}
+
+/// 灵感板关联线：落一条（`lid = null` 新建并返回新号，给 lid 则改挂同一行）。
+/// 侧向（`l/r/t/b`）的解析在 core 里，命令层一个判断都不做。
+/// `a_t / b_t` 是锚点沿边位置：`null` = 自动（前端每帧按最短点对现算），`0..1` = 手动钉死。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn am_board_link_put(
+    state: State<'_, AppState>,
+    board: String,
+    lid: Option<i64>,
+    a_key: i64,
+    a_side: String,
+    a_t: Option<f64>,
+    b_key: i64,
+    b_side: String,
+    b_t: Option<f64>,
+) -> Result<i64, String> {
+    lock(&state).board_link_put(&board, lid, a_key, &a_side, a_t, b_key, &b_side, b_t)
+}
+
+/// 灵感板关联线：删一条（点选中 + Delete / 右键删除）
+#[tauri::command]
+fn am_board_link_del(state: State<'_, AppState>, board: String, lid: i64) -> Result<usize, String> {
+    lock(&state).board_link_del(&board, lid)
+}
+
 /// 灵感板标注：读这块板上所有标注图层（按 z 升序 = 绘制顺序）
 #[tauri::command]
 fn am_board_ann(
@@ -5436,6 +5484,19 @@ fn am_snapshot_remove(
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
     lock(&state).snapshot_remove(snapshot, &hashes)
+}
+
+/// 灵感板 Delete：按**素材 id** 从快照移除。
+///
+/// 板窗手里只有 gid（`data-img` 就是 `assets.id`），而快照条目的身份是内容哈希 ——
+/// 换算落在 core（`App::snapshot_remove_assets`），别让板窗为了删一张图先 resolve 整份快照。
+#[tauri::command]
+fn am_snapshot_remove_assets(
+    snapshot: i64,
+    ids: Vec<i64>,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    lock(&state).snapshot_remove_assets(snapshot, &ids)
 }
 
 /// 导出快照（json 清单）。返回最终路径，取消 = None
@@ -10442,6 +10503,10 @@ fn main() {
             am_board_note_put,
             am_board_note_del,
             am_board_group,
+            /* AM-0008：灵感板节点关联线（读 / 落 / 删） */
+            am_board_links,
+            am_board_link_put,
+            am_board_link_del,
             am_board_ann,
             am_board_ann_add,
             am_board_ann_update,
@@ -10473,6 +10538,7 @@ fn main() {
             am_snapshot_combine,
             am_snapshot_resolve,
             am_snapshot_remove,
+            am_snapshot_remove_assets,
             am_snapshot_export,
             am_snapshot_import,
             am_snapshot_export_zip,
@@ -10516,7 +10582,8 @@ fn main() {
             am_relaunch,
             am_close,
             am_minimize,
-            am_toggle_max
+            am_toggle_max,
+            am_win_maxed
         ]))
         .build(context)
         .expect("AssetManager 启动失败")

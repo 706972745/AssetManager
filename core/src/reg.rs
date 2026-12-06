@@ -169,6 +169,33 @@ CREATE TABLE IF NOT EXISTS board_notes (
   PRIMARY KEY (board, nid)
 ) WITHOUT ROWID;
 
+/* 灵感板上的**关联线**（AM-0008）：从图片 / 文字框拉出来的曲线，两端都绑在节点上。
+   和 board_items / board_notes / board_ann 同性质：**视图记忆**，删掉不丢任何素材。
+   端点用**有符号 key**（和 `board_group_set` 的 key 编码完全一致）：图片 = `gid`（恒正），
+   文字框 = `-nid`（≤ -1）；两个 id 空间天然不相交，所以一列就够，不要再加 a_kind / b_kind。
+   `a_side / b_side` 必须落库（l / r / t / b）：用户手拖过端点后，"挂在哪条边"是**意图**，
+   重算不出来（自动模式会自己挑，见 `a_t / b_t`）。
+   `a_t / b_t`（0.6.x）是**沿边的归一化位置**：0 = 该边起点端、1 = 终点端、0.5 = 中点。
+   语义是"这一端是否被用户钉住"：
+     · **NULL = 自动** —— 这一端的边与位置每帧按「两盒最近点对」现算（默认，最短连线）；
+     · **非 NULL = 手动** —— 位置锁死在这个值上，`a_side` 同时锁定（两者必须一起看）。
+   为什么不加 `a_auto INTEGER` 并列存：NULL 与"有值"本身就是正交二值，多一列就多一处
+   可能与 `a_t` 打架的冗余状态（`a_auto=0` 但 `a_t IS NULL` 该信谁？）。
+   **几何一律不落库** —— 曲线控制点由两端盒子 + 侧向 + `t` 现算；落了库就会在节点一动时过期。
+   老库升级：建表靠 `execute_batch` 幂等补建，补列靠 `open()` 里的 `add_col`（无迁移脚本）。 */
+CREATE TABLE IF NOT EXISTS board_links (
+  board TEXT NOT NULL,
+  lid INTEGER NOT NULL,
+  a_key INTEGER NOT NULL,
+  a_side TEXT NOT NULL DEFAULT 'r',
+  a_t REAL,
+  b_key INTEGER NOT NULL,
+  b_side TEXT NOT NULL DEFAULT 'r',
+  b_t REAL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (board, lid)
+) WITHOUT ROWID;
+
 "#;
 
 pub struct LibRow {
@@ -210,6 +237,11 @@ pub fn open(path: &Path) -> Res<Connection> {
     add_col(&c, "board_notes", "bold", "bold INTEGER NOT NULL DEFAULT 0")?;
     /* 老库补列后一律 `vert = 0`：以前写下的便签本来就是横排，读出来语义不变。 */
     add_col(&c, "board_notes", "vert", "vert INTEGER NOT NULL DEFAULT 0")?;
+    /* 关联线的锚点位置（0.6.x）：AM-0008 初版只有 `a_side / b_side`（边中点），
+       这版加了 `a_t / b_t`（沿边归一化位置）。老库补出来是 **NULL = 自动**，
+       正好等于"两端都走最短连线"的新默认行为 —— 老线升级后自动变聪明，不需要用户重连。 */
+    add_col(&c, "board_links", "a_t", "a_t REAL")?;
+    add_col(&c, "board_links", "b_t", "b_t REAL")?;
     db::migrate_versioned(&c)?;
     Ok(c)
 }
@@ -1183,13 +1215,29 @@ pub fn board_group_set(c: &Connection, board: &str, keys: &[i64], grp: i64) -> R
     Ok(g)
 }
 
-/// 删一张便签。
+/// 删一张便签：**顺便把它两端的关联线一起删掉**（AM-0008）。
+///
+/// 便签走了，挂在它身上的线就成了"悬空线"（端点在界面上找不到落点），
+/// 所以在同一个事务里按 `-nid` 把线与便签一起清掉。返回值仍是**删掉的便签行数**，
+/// 不把线的行数混进去 —— 调用方（前端）按"删没删到"判断，语义不能变。
 pub fn board_note_del(c: &Connection, board: &str, nid: i64) -> Res<usize> {
-    c.execute(
-        "DELETE FROM board_notes WHERE board = ?1 AND nid = ?2",
-        params![board, nid],
-    )
-    .map_err(e2s)
+    let tx = c.unchecked_transaction().map_err(e2s)?;
+    let n = tx
+        .execute(
+            "DELETE FROM board_notes WHERE board = ?1 AND nid = ?2",
+            params![board, nid],
+        )
+        .map_err(e2s)?;
+    /* nid <= 0 时没有合法端点可言（便签 nid 恒为正），别拿它去负数空间误删图片的线 */
+    if nid > 0 {
+        tx.execute(
+            "DELETE FROM board_links WHERE board = ?1 AND (a_key = ?2 OR b_key = ?2)",
+            params![board, -nid],
+        )
+        .map_err(e2s)?;
+    }
+    tx.commit().map_err(e2s)?;
+    Ok(n)
 }
 
 /* ------ 灵感板标注图层 ------ */
@@ -1295,6 +1343,190 @@ pub fn board_ann_del(c: &Connection, board: &str, aid: i64) -> Res<usize> {
 pub fn board_ann_clear(c: &Connection, board: &str) -> Res<usize> {
     c.execute("DELETE FROM board_ann WHERE board = ?1", params![board])
         .map_err(e2s)
+}
+
+/* ------ 灵感板关联线（AM-0008） ------ */
+
+/// 线的端点挂在节点的哪条边上。
+///
+/// 四个值都要落库：同一个节点对，从右边出和从上边出画出来是两条完全不同的曲线，
+/// 而"用户当时从哪条边拉出来的"是**意图**，拿几何反推不回来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkSide {
+    L,
+    R,
+    T,
+    B,
+}
+
+impl LinkSide {
+    /// 归一：大小写不敏感（`"L"` / `"l"` 都认）。**其它输入一律 `Err`**，不静默兜底成 `R`
+    /// —— 兜底会把一个前端 bug 变成"线总是从右边出"，那种错最难查。
+    pub fn parse(s: &str) -> Res<LinkSide> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "l" => Ok(LinkSide::L),
+            "r" => Ok(LinkSide::R),
+            "t" => Ok(LinkSide::T),
+            "b" => Ok(LinkSide::B),
+            other => Err(format!("关联线端点方向不合法：{other}（只认 l / r / t / b）")),
+        }
+    }
+
+    /// 落库用的字面量。前端 `LinkSide` 与这里必须一一对应（`l/r/t/b`）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinkSide::L => "l",
+            LinkSide::R => "r",
+            LinkSide::T => "t",
+            LinkSide::B => "b",
+        }
+    }
+}
+
+/// 一行关联线。**没有几何**：两个端点各自的盒子 + 侧向 + 锚点位置由前端现算控制点。
+///
+/// `a_t / b_t` 为 `None` = 这一端**自动**（每帧按最短点对现算）；`Some(v)` = 用户钉死的
+/// 沿边位置（`0..=1`）。两个字段与 `a_side / b_side` 成对解读：手动端必须同时有 `side`。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardLinkRow {
+    pub lid: i64,
+    pub a_key: i64,
+    pub a_side: LinkSide,
+    pub a_t: Option<f64>,
+    pub b_key: i64,
+    pub b_side: LinkSide,
+    pub b_t: Option<f64>,
+}
+
+/// 一块板上的全部关联线，按 lid 升序（= 画出来的先后，稳定不抖）。
+pub fn board_links(c: &Connection, board: &str) -> Res<Vec<BoardLinkRow>> {
+    let mut st = c
+        .prepare(
+            "SELECT lid, a_key, a_side, a_t, b_key, b_side, b_t
+             FROM board_links WHERE board = ?1 ORDER BY lid",
+        )
+        .map_err(e2s)?;
+    let rows = st
+        .query_map(params![board], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<f64>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<f64>>(6)?,
+            ))
+        })
+        .map_err(e2s)?;
+    let mut out: Vec<BoardLinkRow> = Vec::new();
+    for row in rows {
+        let (lid, a_key, a_side, a_t, b_key, b_side, b_t) = row.map_err(e2s)?;
+        out.push(BoardLinkRow {
+            lid,
+            a_key,
+            a_side: LinkSide::parse(&a_side)?,
+            a_t: check_t("a_t", a_t)?,
+            b_key,
+            b_side: LinkSide::parse(&b_side)?,
+            b_t: check_t("b_t", b_t)?,
+        });
+    }
+    Ok(out)
+}
+
+/// 锚点位置的范围守卫。库里理论上不该出现越界值（写入侧已经拦过），
+/// 但老库 / 手改库 / 老版本残留都可能带进来 —— 读的时候夹掉而不是报错，
+/// 一个坏数字不该让整块板的线全部读不出来。
+fn check_t(name: &str, v: Option<f64>) -> Res<Option<f64>> {
+    match v {
+        None => Ok(None),
+        Some(x) if !x.is_finite() => Err(format!("关联线锚点 {name} 不是有限数：{x}")),
+        Some(x) => Ok(Some(x.clamp(0.0, 1.0))),
+    }
+}
+
+/// 落一条线。`lid = None`（或非正数）表示新建 → 一板内发号 `MAX(lid)+1`，返回最终 lid；
+/// `lid = Some(n > 0)` 表示**改挂**：同一行 UPSERT，**不新增行**（拖端点换接就是这么落库的）。
+///
+/// `a_t / b_t` 是锚点位置：`None` = 这一端自动（最短连线），`Some(0..=1)` = 手动钉死。
+/// 同一对节点**可以有任意多条线**（各自不同 lid）—— 表上没有 `(a_key,b_key)` 唯一约束，
+/// 这是有意的：一个元素能接出无限条线，两条线也可以指向同一个目标。
+///
+/// 校验放在这里而不是靠 DB 的 `CHECK`：`CREATE TABLE IF NOT EXISTS` 不会给老库补约束，
+/// 于是"新库拦得住、老库拦不住"——约束必须由代码统一守。
+#[allow(clippy::too_many_arguments)]
+pub fn board_link_put(
+    c: &Connection,
+    board: &str,
+    lid: Option<i64>,
+    a_key: i64,
+    a_side: LinkSide,
+    a_t: Option<f64>,
+    b_key: i64,
+    b_side: LinkSide,
+    b_t: Option<f64>,
+) -> Res<i64> {
+    if a_key == b_key {
+        return Err("关联线两端不能是同一个节点".into());
+    }
+    if a_key == 0 || b_key == 0 {
+        return Err("关联线的端点 key 不能是 0".into());
+    }
+    /* 越界**拒绝**（不静默夹断）：夹断会把"前端算出了负的 t"这种 bug 变成
+       "线总是贴在第一端"，跟 `LinkSide::parse` 不兜底同一个理由。 */
+    for (name, v) in [("a_t", a_t), ("b_t", b_t)] {
+        if let Some(x) = v {
+            if !x.is_finite() || !(0.0..=1.0).contains(&x) {
+                return Err(format!("关联线锚点 {name} 超出 0..1：{x}"));
+            }
+        }
+    }
+    let lid = match lid {
+        Some(n) if n > 0 => n,
+        _ => {
+            let max: i64 = c
+                .query_row(
+                    "SELECT COALESCE(MAX(lid), 0) FROM board_links WHERE board = ?1",
+                    params![board],
+                    |r| r.get(0),
+                )
+                .map_err(e2s)?;
+            max + 1
+        }
+    };
+    c.execute(
+        "INSERT INTO board_links (board, lid, a_key, a_side, a_t, b_key, b_side, b_t, updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+         ON CONFLICT(board, lid) DO UPDATE SET
+           a_key=excluded.a_key, a_side=excluded.a_side, a_t=excluded.a_t,
+           b_key=excluded.b_key, b_side=excluded.b_side, b_t=excluded.b_t,
+           updated_at=excluded.updated_at",
+        params![
+            board,
+            lid,
+            a_key,
+            a_side.as_str(),
+            a_t,
+            b_key,
+            b_side.as_str(),
+            b_t,
+            db::now_ts()
+        ],
+    )
+    .map_err(e2s)?;
+    Ok(lid)
+}
+
+/// 删一条线（点选中 + `Delete` / 右键删除）。
+pub fn board_link_del(c: &Connection, board: &str, lid: i64) -> Res<usize> {
+    c.execute(
+        "DELETE FROM board_links WHERE board = ?1 AND lid = ?2",
+        params![board, lid],
+    )
+    .map_err(e2s)
 }
 
 #[cfg(test)]
@@ -1466,6 +1698,273 @@ mod tests {
         assert_eq!(board_ann_clear(&c, "tag:参考").unwrap(), 1);
         assert!(board_ann(&c, "tag:参考").unwrap().is_empty());
         assert_eq!(board_ann(&c, "snap:1").unwrap().len(), 1, "清空不许碰到别的板");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 关联线：发号递增、按 lid 升序读回、**改挂不新增行**、板之间互不串、删
+    #[test]
+    fn board_links_roundtrip() {
+        let d = tmp("links");
+        let c = open(&d.join("index.db")).unwrap();
+
+        // key 正 = 图片 gid，负 = 便签 nid 取负（两个 id 空间天然不相交）
+        let a = board_link_put(&c, "tag:参考", None, 7, LinkSide::R, None, -3, LinkSide::L, None).unwrap();
+        let b = board_link_put(&c, "tag:参考", None, 7, LinkSide::T, None, 9, LinkSide::B, None).unwrap();
+        assert!(b > a, "新线要拿到更大的 lid");
+
+        let rows = board_links(&c, "tag:参考").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].lid, a);
+        assert_eq!(rows[0].a_key, 7);
+        assert_eq!(rows[0].a_side, LinkSide::R);
+        assert_eq!(rows[0].b_key, -3);
+        assert_eq!(rows[0].b_side, LinkSide::L);
+        assert_eq!(rows[0].a_t, None, "新建默认两端自动（最短连线）");
+        assert_eq!(rows[0].b_t, None);
+        assert!(rows[0].lid < rows[1].lid, "读回来按 lid 升序");
+
+        // 改挂（拖端点换接）：同一个 lid 只换端点，**行数不变**
+        let same = board_link_put(&c, "tag:参考", Some(a), 7, LinkSide::R, None, 11, LinkSide::T, None).unwrap();
+        assert_eq!(same, a, "改挂要返回同一个 lid");
+        let rows = board_links(&c, "tag:参考").unwrap();
+        assert_eq!(rows.len(), 2, "改挂不许新增行");
+        assert_eq!(rows[0].b_key, 11, "改挂后两端要已换");
+        assert_eq!(rows[0].b_side, LinkSide::T);
+
+        // 手动钉住 b 端位置：t 落库、`a_t` 仍是自动
+        board_link_put(&c, "tag:参考", Some(a), 7, LinkSide::R, None, 11, LinkSide::T, Some(0.25)).unwrap();
+        let rows = board_links(&c, "tag:参考").unwrap();
+        assert_eq!(rows[0].b_t, Some(0.25), "手动位置必须落库");
+        assert_eq!(rows[0].a_t, None, "只钉一端时另一端仍自动");
+        // 恢复自动 = 写回 NULL（同一行 UPSERT，不是新建一条）
+        board_link_put(&c, "tag:参考", Some(a), 7, LinkSide::R, None, 11, LinkSide::T, None).unwrap();
+        assert_eq!(board_links(&c, "tag:参考").unwrap()[0].b_t, None, "写 NULL 能清掉手动位置");
+
+        // 分板隔离：另一块板看不见，发号也从 1 重新开始
+        assert!(board_links(&c, "tag:别的").unwrap().is_empty());
+        let o = board_link_put(&c, "tag:别的", None, 1, LinkSide::R, None, 2, LinkSide::R, None).unwrap();
+        assert_eq!(o, 1);
+
+        // 删一条；同一条再删返回 0；删线不许碰别的板
+        assert_eq!(board_link_del(&c, "tag:参考", b).unwrap(), 1);
+        assert_eq!(board_links(&c, "tag:参考").unwrap().len(), 1);
+        assert_eq!(board_link_del(&c, "tag:参考", b).unwrap(), 0);
+        assert_eq!(board_links(&c, "tag:别的").unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 自连 / 端点 0 必须被拒；侧向解析大小写归一，别的输入一律 Err（不静默兜底）
+    #[test]
+    fn board_link_rejects_self_and_bad_side() {
+        let d = tmp("linkbad");
+        let c = open(&d.join("index.db")).unwrap();
+
+        assert!(
+            board_link_put(&c, "tag:参考", None, 5, LinkSide::R, None, 5, LinkSide::L, None).is_err(),
+            "不许自连"
+        );
+        assert!(board_link_put(&c, "tag:参考", None, 0, LinkSide::R, None, 5, LinkSide::L, None).is_err());
+        assert!(board_link_put(&c, "tag:参考", None, 5, LinkSide::R, None, 0, LinkSide::L, None).is_err());
+        assert!(board_links(&c, "tag:参考").unwrap().is_empty(), "被拒的线一条都不许留下");
+
+        assert_eq!(LinkSide::parse("L").unwrap(), LinkSide::L, "大小写归一");
+        assert_eq!(LinkSide::parse("r").unwrap(), LinkSide::R);
+        assert_eq!(LinkSide::parse(" T ").unwrap(), LinkSide::T);
+        assert_eq!(LinkSide::parse("b").unwrap(), LinkSide::B);
+        assert!(LinkSide::parse("x").is_err());
+        assert!(LinkSide::parse("").is_err());
+        assert_eq!(LinkSide::L.as_str(), "l");
+        assert_eq!(LinkSide::R.as_str(), "r");
+        assert_eq!(LinkSide::T.as_str(), "t");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 锚点位置越界必须**拒绝**（不静默夹断）；同一对节点可以挂任意多条线（无限连接）
+    #[test]
+    fn board_link_anchor_guard_and_unbounded() {
+        let d = tmp("linkanchor");
+        let c = open(&d.join("index.db")).unwrap();
+
+        // 越界 / NaN / inf 一律 Err，且一条都不留下
+        for bad in [-0.001_f64, 1.001, f64::NAN, f64::INFINITY] {
+            assert!(
+                board_link_put(&c, "tag:参考", None, 7, LinkSide::R, None, 9, LinkSide::L, Some(bad)).is_err(),
+                "a_t 越界应被拒：{bad}"
+            );
+            assert!(
+                board_link_put(&c, "tag:参考", None, 7, LinkSide::R, None, 9, LinkSide::L, Some(bad)).is_err(),
+                "b_t 越界应被拒：{bad}"
+            );
+        }
+        assert!(board_links(&c, "tag:参考").unwrap().is_empty(), "被拒的线一条都不许留下");
+
+        // 边界值 0 / 1 是合法的（角点就是 t=0 与 t=1）
+        board_link_put(&c, "tag:参考", None, 7, LinkSide::T, Some(1.0), 9, LinkSide::B, Some(0.0)).unwrap();
+
+        // **同一对节点连 5 条**：表上不设 (a_key,b_key) 唯一约束，一个元素能接出无限条线
+        for i in 0..5 {
+            board_link_put(&c, "tag:参考", None, 7, LinkSide::R, None, 9, LinkSide::L, Some(i as f64 / 4.0)).unwrap();
+        }
+        let rows = board_links(&c, "tag:参考").unwrap();
+        assert_eq!(rows.len(), 6, "同一对节点允许多条线，不许被 UPSERT 吃掉");
+        assert_eq!(rows[0].a_t, Some(1.0), "角点 t=1 要原样读回");
+        assert_eq!(rows[0].b_t, Some(0.0), "角点 t=0 要原样读回");
+        // 多条线的 lid 必须各不相同（否则前端 `key={L.lid}` 会撞）
+        let mut lids: Vec<i64> = rows.iter().map(|r| r.lid).collect();
+        lids.sort_unstable();
+        lids.dedup();
+        assert_eq!(lids.len(), 6, "lid 必须唯一");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 删便签要级联删掉以它为端点的线，**但不许多删**（图↔图那条必须活着）
+    #[test]
+    fn board_note_del_cascades_links() {
+        let d = tmp("linkcascade");
+        let c = open(&d.join("index.db")).unwrap();
+
+        let nid = board_note_put(&c, "tag:参考", None, 0.0, 0.0, 240.0, 120.0, "框", None).unwrap();
+        assert_eq!(nid, 1);
+        // 便签分别当 a 端、b 端各一条；外加一条"图↔图"的线当对照
+        board_link_put(&c, "tag:参考", None, -nid, LinkSide::R, None, 7, LinkSide::L, None).unwrap();
+        board_link_put(&c, "tag:参考", None, 9, LinkSide::T, None, -nid, LinkSide::B, None).unwrap();
+        board_link_put(&c, "tag:参考", None, 7, LinkSide::R, None, 9, LinkSide::L, None).unwrap();
+        assert_eq!(board_links(&c, "tag:参考").unwrap().len(), 3);
+
+        assert_eq!(
+            board_note_del(&c, "tag:参考", nid).unwrap(),
+            1,
+            "返回值仍是删掉的**便签**行数，不许把线的行数混进去"
+        );
+        assert!(board_notes(&c, "tag:参考").unwrap().is_empty());
+        let rows = board_links(&c, "tag:参考").unwrap();
+        assert_eq!(rows.len(), 1, "只该剩下图↔图那条");
+        assert_eq!(rows[0].a_key, 7);
+        assert_eq!(rows[0].b_key, 9, "不许顺手多删无关的线");
+
+        // 再删一遍：便签已经没了，剩下的线也不许被误伤
+        assert_eq!(board_note_del(&c, "tag:参考", nid).unwrap(), 0);
+        assert_eq!(board_links(&c, "tag:参考").unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 老库升级：只有三张板表（连 grp / 字体那些列都没有）的老库，`open()` 之后
+    /// `board_links` 必须已存在且为空，三张老表的行数一个不变
+    #[test]
+    fn old_reg_db_upgrades_link_table() {
+        let d = tmp("linkupgrade");
+        let path = d.join("index.db");
+        {
+            let old = db::open_raw(&path).unwrap();
+            old.execute_batch(
+                r#"
+CREATE TABLE board_items (
+  board TEXT NOT NULL, gid INTEGER NOT NULL,
+  x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
+  updated_at INTEGER NOT NULL, PRIMARY KEY (board, gid)
+) WITHOUT ROWID;
+CREATE TABLE board_notes (
+  board TEXT NOT NULL, nid INTEGER NOT NULL,
+  x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
+  text TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY (board, nid)
+) WITHOUT ROWID;
+CREATE TABLE board_ann (
+  board TEXT NOT NULL, aid INTEGER NOT NULL, z INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL, payload TEXT NOT NULL,
+  x REAL NOT NULL DEFAULT 0, y REAL NOT NULL DEFAULT 0,
+  w REAL NOT NULL DEFAULT 0, h REAL NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL, PRIMARY KEY (board, aid)
+) WITHOUT ROWID;
+"#,
+            )
+            .unwrap();
+            old.execute(
+                "INSERT INTO board_items (board, gid, x, y, w, h, updated_at)
+                 VALUES ('tag:老', 7, 1.0, 2.0, 3.0, 4.0, 1)",
+                [],
+            )
+            .unwrap();
+            old.execute(
+                "INSERT INTO board_notes (board, nid, x, y, w, h, text, updated_at)
+                 VALUES ('tag:老', 1, 0.0, 0.0, 240.0, 120.0, '老便签', 1)",
+                [],
+            )
+            .unwrap();
+            old.execute(
+                "INSERT INTO board_ann (board, aid, z, kind, payload, x, y, w, h, updated_at)
+                 VALUES ('tag:老', 1, 1, 'pen', '{}', 0.0, 0.0, 1.0, 1.0, 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let c = open(&path).unwrap();
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM board_links", [], |r| r.get(0))
+            .expect("老库打开后必须能查 board_links");
+        assert_eq!(n, 0, "补建出来的是空表");
+        let count = |table: &str| -> i64 {
+            c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("board_items"), 1, "老数据一行不许少");
+        assert_eq!(count("board_notes"), 1);
+        assert_eq!(count("board_ann"), 1);
+
+        // 补建出来的表跟新库同构：能直接读、能直接写
+        assert!(board_links(&c, "tag:老").unwrap().is_empty());
+        let lid = board_link_put(&c, "tag:老", None, 7, LinkSide::R, None, -1, LinkSide::L, None).unwrap();
+        assert_eq!(lid, 1);
+        assert_eq!(board_links(&c, "tag:老").unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// **最关键的迁移路径**：AM-0008 初版的库已经有 `board_links` 表，但没有 `a_t / b_t`。
+    /// `CREATE TABLE IF NOT EXISTS` 对已存在的表**什么都不做**，所以只能靠 `add_col` 补。
+    /// 补出来的列必须是 NULL = 自动 —— 老线升级后直接享受"最短连线"，用户不用重连。
+    #[test]
+    fn link_table_without_anchor_cols_upgrades() {
+        let d = tmp("linkcols");
+        let path = d.join("index.db");
+        {
+            let old = db::open_raw(&path).unwrap();
+            // AM-0008 初版的原样结构（只有 side，没有 t）
+            old.execute_batch(
+                "CREATE TABLE board_links (
+                   board TEXT NOT NULL, lid INTEGER NOT NULL,
+                   a_key INTEGER NOT NULL, a_side TEXT NOT NULL DEFAULT 'r',
+                   b_key INTEGER NOT NULL, b_side TEXT NOT NULL DEFAULT 'r',
+                   updated_at INTEGER NOT NULL, PRIMARY KEY (board, lid)
+                 ) WITHOUT ROWID;
+                 INSERT INTO board_links (board, lid, a_key, a_side, b_key, b_side, updated_at)
+                 VALUES ('tag:老', 1, 7, 't', -3, 'b', 1);",
+            )
+            .unwrap();
+        }
+
+        let c = open(&path).unwrap();
+        let cols = columns(&c, "board_links").unwrap().expect("补列后表必须还在");
+        assert!(cols.iter().any(|x| x == "a_t"), "a_t 必须被补上");
+        assert!(cols.iter().any(|x| x == "b_t"), "b_t 必须被补上");
+
+        let rows = board_links(&c, "tag:老").unwrap();
+        assert_eq!(rows.len(), 1, "老线一行不许少");
+        assert_eq!(rows[0].a_key, 7);
+        assert_eq!(rows[0].a_side, LinkSide::T);
+        assert_eq!(rows[0].a_t, None, "补出来的 t 是 NULL = 自动（最短连线）");
+        assert_eq!(rows[0].b_t, None);
+
+        // 补列之后能正常写手动位置（证明 ALTER 出来的列可读可写）
+        board_link_put(&c, "tag:老", Some(1), 7, LinkSide::T, Some(0.75), -3, LinkSide::B, Some(0.1)).unwrap();
+        let rows = board_links(&c, "tag:老").unwrap();
+        assert_eq!(rows[0].a_t, Some(0.75));
+        assert_eq!(rows[0].b_t, Some(0.1));
+        assert_eq!(rows.len(), 1, "改挂不许新增行");
 
         let _ = std::fs::remove_dir_all(&d);
     }

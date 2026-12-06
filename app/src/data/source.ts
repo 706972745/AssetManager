@@ -4,6 +4,7 @@ import type {
   AutoTag,
   BoardAnnRow,
   BoardItemDto,
+  BoardLink,
   BoardMounted,
   BoardNote,
   BoardPastedItem,
@@ -225,6 +226,8 @@ export const tauriSource: Source = {
   boardHide: () => invoke!<void>("am_board_hide"),
   boardTop: (on) => invoke!<boolean>("am_board_top", { on }),
   boardIsTop: () => invoke!<boolean>("am_board_is_top"),
+  winToggleMax: () => invoke!<void>("am_toggle_max"),
+  winMaxed: () => invoke!<boolean>("am_win_maxed"),
   boardPaste: (tag) => invoke!<BoardPastedItem>("am_board_paste", { tag }),
   /* 截图交付的「加到灵感板」：这两个 key **只有贴图窗用**（原生覆盖层直接读 Rust 里的
      `board_tags()`）。两条命令都已登记进 `ipc_guard.rs` 的 PEEK 白名单。 */
@@ -253,6 +256,9 @@ export const tauriSource: Source = {
   snapshotAddTag: (id, tag) => invoke!<SnapshotAdd>("am_snapshot_add_tag", { snapshot: id, tag }),
   snapshotResolve: (id) => invoke!<SnapshotResolve>("am_snapshot_resolve", { snapshot: id }),
   snapshotRemove: (id, hashes) => invoke!<number>("am_snapshot_remove", { snapshot: id, hashes }),
+  /* 灵感板 Delete：板上只有 gid，快照条目认的是内容哈希 —— 换算在后端做 */
+  snapshotRemoveAssets: (id, ids) =>
+    invoke!<number>("am_snapshot_remove_assets", { snapshot: id, ids }),
   snapshotExport: (id) => invoke!<string | null>("am_snapshot_export", { snapshot: id }),
   snapshotImport: () =>
     invoke!<[number, string, number, number] | null>("am_snapshot_import"),
@@ -292,6 +298,23 @@ export const tauriSource: Source = {
       vert: look ? look.vert : null,
     }),
   boardNoteDel: (board, nid) => invoke!<number>("am_board_note_del", { board, nid }),
+  boardLinks: (board) => invoke!<BoardLink[]>("am_board_links", { board }),
+  /* `lid` 是 `Option<i64>`：新建时必须**显式给 null**，不能给 undefined
+     —— undefined 在 IPC 序列化里会被整条丢掉，Rust 侧拿到的是"缺参数"而不是 None
+     （同 `updateInstall` 里那条注释的坑）。 */
+  boardLinkPut: (board, lid, aKey, aSide, aT, bKey, bSide, bT) =>
+    invoke!<number>("am_board_link_put", {
+      board,
+      lid: lid ?? null,
+      aKey,
+      aSide,
+      /* `aT` 与 `lid` 同一个坑：`null` 必须显式给（= 这一端自动），不能靠 undefined 缺省。 */
+      aT: aT ?? null,
+      bKey,
+      bSide,
+      bT: bT ?? null,
+    }),
+  boardLinkDel: (board, lid) => invoke!<number>("am_board_link_del", { board, lid }),
   /** 打组 / 解组：`grp = -1` 新建（后端发号并返回），`0` 解组 */
   boardGroup: (board, keys, grp) => invoke!<number>("am_board_group", { board, keys, grp }),
   systemFonts: () => invoke!<string[]>("am_system_fonts"),

@@ -14,6 +14,7 @@ import { setOwnDrag } from "./lib/ownDrag";
 import { hotkeyBindings, loadHotkeys } from "./lib/hotkeys";
 import { clearProgress, setProgress, useProgress } from "./lib/progressStore";
 import { useEvent } from "./lib/useEvent";
+import { useWindowMaxed } from "./lib/useWindowMaxed";
 import { UPDATE_RECHECK_TICK_MS, dueForUpdateCheck } from "./lib/updateGate";
 import {
   applyMainBorder,
@@ -536,6 +537,12 @@ export default function App() {
   useEffect(() => {
     applyMainBorder(prefs.mainBorder);
   }, [prefs.mainBorder]);
+
+  /* 窗口是否已最大化：只为了一件事 —— 最大化时把 `.app-frame` 的圆角归零。
+     圆角那四个角是**透明像素**（窗口本身 transparent），最大化后屏幕四角会露出桌面，
+     owner 报的"四周没填补完全"就是这个。直角以后四条边直接贴到屏幕边缘。
+     和板窗同一个 hook、同一个后端来源，别各写一份。 */
+  const maxed = useWindowMaxed();
 
   /* 托盘自绘菜单的三个入口（2026-11-22，最小监听）：
      · open://settings —— 托盘「打开设置」；
@@ -5080,7 +5087,7 @@ export default function App() {
   );
 
   return (
-    <div className="app-frame">
+    <div className={`app-frame ${maxed ? "is-maxed" : ""}`}>
       <TitleBar
         onRescan={onRescan}
         onAddFolder={onAddFolder}

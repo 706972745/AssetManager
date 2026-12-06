@@ -308,6 +308,29 @@ export interface BoardNote {
   grp: number;
 }
 
+/** 关联线的端点挂在节点的哪条边上（字面量与 core 的 `LinkSide` 一一对应） */
+export type LinkSide = "l" | "r" | "t" | "b";
+
+/**
+ * 灵感板上的一条关联线（AM-0008）。两端都绑在节点上，**几何不落库**：
+ * 控制点由两端盒子 + 侧向 + 锚点位置现算，所以节点一动线就跟着走。
+ * `aKey` / `bKey` 是有符号 key：图片 = `gid`（恒正），文字框 = `-nid`（≤ -1）。
+ *
+ * `aT` / `bT` 是**沿边归一化位置**（0 = 该边起点端、1 = 终点端、0.5 = 中点）：
+ *   · `null` = **自动** —— 这一端每帧按「两盒最近点对」现算（默认，最短连线，可能是角对角）；
+ *   · `0..1` = **手动** —— 用户拖过端点，位置钉死，同时 `aSide` / `bSide` 生效。
+ * 两个字段必须与 `aSide/bSide` 成对解读：自动端存的那个 side 只是占位（不参与几何）。
+ */
+export interface BoardLink {
+  lid: number;
+  aKey: number;
+  aSide: LinkSide;
+  aT: number | null;
+  bKey: number;
+  bSide: LinkSide;
+  bT: number | null;
+}
+
 /** 灵感板上的一层标注（截图工具条画上去的那一笔）。
  *  几何在 `payload` 里（前端自己的 JSON，坐标相对本层原点），这里只有摆放与层级。 */
 export interface BoardAnnRow {
@@ -714,6 +737,13 @@ export interface Source {
   boardTop(on: boolean): Promise<boolean>;
   /** 问后端当前窗口的真实置顶状态（前端不用本地默认值猜） */
   boardIsTop(): Promise<boolean>;
+  /** 最大化 / 还原**调用它的那个窗口**（主窗与板窗共用同一个命令，后端按调用窗口操作） */
+  winToggleMax(): Promise<void>;
+  /** 问**调用它的那个窗口**是不是已最大化。两个消费方：
+   *  主窗（`.app-frame` 最大化时圆角归零）、板窗（按钮图标切换 + 抹掉四周 3px 边距）。
+   *  为什么不用 `getCurrentWindow().isMaximized()`：附属窗**不下发**该 ACL 权限
+   *  （`capabilities/aux-windows.json` 的设计前提：窗口操作一律走自定义命令）。 */
+  winMaxed(): Promise<boolean>;
   /**
    * 灵感板里 Ctrl+V：剪贴板图片存进**程序目录\screenshots**、入库、打上这块板的标签，
    * 返回刚入库的那张（前端直接贴到视口中心）。
@@ -772,6 +802,12 @@ export interface Source {
   /** 对账：按内容哈希在当前所有库里重新找一遍 */
   snapshotResolve(id: number): Promise<SnapshotResolve>;
   snapshotRemove(id: number, hashes: string[]): Promise<number>;
+  /**
+   * 按**素材 id** 从快照里移除（灵感板 Delete 用）。
+   * 快照条目的身份是内容哈希，而板上只有 gid —— 换算放后端，
+   * 否则板窗为了删一张图要先 resolve 整份快照。返回真正移除的条数。
+   */
+  snapshotRemoveAssets(id: number, ids: number[]): Promise<number>;
   /** 导出清单（.S-AssetManager）。返回最终路径，取消 = null */
   snapshotExport(id: number): Promise<string | null>;
   /** 导入清单（选文件对话框那版）。返回 `[id, 最终名字, 新增条数, 跳过条数]`，取消 = null */
@@ -847,6 +883,25 @@ export interface Source {
   ): Promise<number>;
   /** 灵感板便签：删一张 */
   boardNoteDel(board: string, nid: number): Promise<number>;
+  /** 灵感板关联线：读这块板上所有线（按 lid 升序） */
+  boardLinks(board: string): Promise<BoardLink[]>;
+  /**
+   * 灵感板关联线：落一条。`lid = null` 新建（后端发号并返回），给 lid 则**改挂同一行**。
+   * key 同一套编码：图片 = `gid`（正），文字框 = `-nid`（负）。
+   * `aT / bT` 传 `null` = 该端自动（最短连线）；传 0..1 = 手动钉死位置。
+   */
+  boardLinkPut(
+    board: string,
+    lid: number | null,
+    aKey: number,
+    aSide: LinkSide,
+    aT: number | null,
+    bKey: number,
+    bSide: LinkSide,
+    bT: number | null,
+  ): Promise<number>;
+  /** 灵感板关联线：删一条 */
+  boardLinkDel(board: string, lid: number): Promise<number>;
   /** 灵感板打组 / 解组：`grp = -1` 新建（后端发号并返回），`0` 解组 */
   boardGroup(board: string, keys: number[], grp: number): Promise<number>;
   /** 本机已安装的字体族名（灵感板文本框的字体下拉） */

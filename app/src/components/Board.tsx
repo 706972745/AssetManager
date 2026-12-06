@@ -7,7 +7,6 @@ import {
   LayoutGrid,
   Layers,
   Maximize2,
-  Minimize2,
   Minus,
   Pin,
   PinOff,
@@ -18,6 +17,11 @@ import {
 } from "lucide-react";
 import { boardAnnApi, source } from "../data/source";
 import type { BoardAnnRow, BoardNote } from "../types";
+/* AM-0008（关联线）：类型单起一行、纯几何库单起一行 —— 同上一条的理由，
+   不改既有 import 行，`git diff` 里"改动行 vs 新增行"一眼可分。 */
+import type { BoardLink, LinkSide } from "../types";
+import { canvasPoint, fitAnchor, linkBBox, linkGeom } from "../lib/boardLinks";
+import { useWindowMaxed } from "../lib/useWindowMaxed";
 /* AM-0003：本板要收 `board://added`（截图/贴图交付到这块板 → 立刻摆进来）。
    为什么单起一行、而不是把 `onAppEvent` / `BoardAdded` 挤进上面那两条 import：
    T03 判据 ⑥ 要求 `Board.tsx` 的改动**只有新增行**（不改任何既有渲染/手势/层级代码）。
@@ -197,22 +201,56 @@ interface Box {
   h: number;
 }
 
-function layout(items: BoardItem[]): { boxes: Box[]; width: number; height: number } {
+/* ---------------- 关联线的两个小常量 / 小工具（AM-0008） ---------------- */
+
+/** 四条边。渲染拉线点时按这个顺序出 4 个 span（顺序只影响 DOM 顺序，无几何含义） */
+const SIDES: LinkSide[] = ["l", "r", "t", "b"];
+
+/** 反向入边高亮的色板容量。超过这么多条入边就循环取色（同一个节点连 7 条线时第 1、7 条同色，
+ *  用户还能靠位置分辨；做成"无限色板"反而会让颜色失去辨识度）。 */
+const HOT_COLORS = 6;
+
+/** 板内撤销栈的深度。只覆盖**删除**（图片移出板 / 文字框 / 关联线）——
+ *  移动、缩放、新建这些高频动作不进栈：它们每一步都立刻落库，
+ *  用户真按坏了用 Ctrl+Z 反而会撤到一个他完全没注意过的中间态。
+ *  50 条足够覆盖"手滑删了一堆"的场景，再多就是纯占内存。 */
+const UNDO_MAX = 50;
+
+/** 一次可撤销的删除。恢复函数在 `undoLast` 里按 kind 分派。 */
+type UndoEntry =
+  /** 图片被移出板：`tiles` 留的是**整个 BoardItem**（恢复时不能只知道 id） */
+  | { kind: "img"; tiles: BoardItem[]; boxes: { id: number; box: Box }[]; links: BoardLink[] }
+  | { kind: "note"; note: BoardNote; links: BoardLink[] }
+  | { kind: "link"; link: BoardLink };
+
+/** 对侧：拉线时远端是一个"退化盒（w=h=0）+ 对侧"。
+ *  这样 `linkGeom` 那段的控制柄会从远端朝**源法线的反方向**再外推一次，
+ *  橡皮筋从源边框径直垂出去，不会一出门就折出一个角。 */
+const OPPOSITE: Record<LinkSide, LinkSide> = { l: "r", r: "l", t: "b", b: "t" };
+
+/** 拉线点的位置（画布单位）。8px 圆的圆心**正好压在边框线上** —— 半个点露在框外，
+ *  既不盖住图片内容，也不是"浮在框外一段距离"的飘点。
+ *  用百分比 + calc 而不是量尺寸：盒子多大只有运行时才知道。 */
+/**
+ * 瀑布流排布。**入参是尺寸而不是 `BoardItem`**（0.6.19）：整理现在要连文字框一起排
+ * （只排图片的话，文字框原地不动、连到它的线被拉到板子另一头，像"整理把线弄断了"），
+ * 而文字框不是 `BoardItem`、尺寸也要保持原样（改宽度会重排它的文字）。
+ *
+ * 列宽固定 `CW`：文字框比 `CW` 宽时允许它压到右列的留白上 —— 宁可视觉上挤一点，
+ * 也不能为了塞进格子而改它的宽高（那是"框就是文字尺寸"的承重语义）。
+ */
+function layout(sizes: { w: number; h: number }[]): { boxes: Box[]; width: number; height: number } {
   // 空板（新建的标签板）没有可摆的东西：包围盒给 0，交给 fit() 居中
-  if (!items.length) return { boxes: [], width: 0, height: 0 };
-  const cols = Math.max(3, Math.min(10, Math.ceil(Math.sqrt(items.length))));
+  if (!sizes.length) return { boxes: [], width: 0, height: 0 };
+  const cols = Math.max(3, Math.min(10, Math.ceil(Math.sqrt(sizes.length))));
   const heights = new Array(cols).fill(0);
   const boxes: Box[] = [];
-  for (const it of items) {
-    // 比例未知（没读到宽高）按 4:3 摆，比正方形更接近真实图片
-    const a = it.w > 0 && it.h > 0 ? it.w / it.h : 4 / 3;
-    const w = CW;
-    const h = Math.max(60, Math.min(CW * 4, Math.round(CW / a)));
+  for (const sz of sizes) {
     // 塞进当前最矮的那一列 —— 标准瀑布流，视觉上最"随便摆"
     let c = 0;
     for (let i = 1; i < cols; i++) if (heights[i] < heights[c]) c = i;
-    boxes.push({ x: c * (CW + GAP), y: heights[c], w, h });
-    heights[c] += h + GAP;
+    boxes.push({ x: c * (CW + GAP), y: heights[c], w: sz.w, h: sz.h });
+    heights[c] += sz.h + GAP;
   }
   return {
     boxes,
@@ -294,10 +332,19 @@ export function Board() {
     note?: number;
     /** 右键落在标注上：aid（画布上的那层 或 图层面板里那一行） */
     ann?: number;
+    /** 右键落在关联线上：lid（命中带或改挂端点都算） */
+    link?: number;
   } | null>(null);
   const [active, setActive] = useState<number | null>(null); // 悬停/拖动中的那张：显示缩放手柄
   /* 操作反馈（粘贴成功/失败）：画布上没有 toast，横幅也不该常驻，就一条两秒半的提示 */
   const [hint, setHint] = useState<{ text: string; bad: boolean } | null>(null);
+
+  /* 这块板子的窗口是否已最大化。**两处消费，必须同源**：
+     ① 标题栏按钮的图标（方框 ↔ 双框）；
+     ② `.board-root` 的 `is-maxed` 类 —— 抹掉四周那 3px 阴影边距（否则最大化后
+        四边各留一条透明缝，露出桌面，就是 owner 截图里"没填满"的那圈）。
+     两者要是各算各的，就会出现"图标说已最大化、边距还留着"的错位。 */
+  const maxed = useWindowMaxed();
 
   /* ---------------- 标注（截图工具条那一套，0.6.x） ----------------
      一笔 = 一层：`annLayers` 就是画布上的绘制顺序（z 小的在前）。
@@ -349,6 +396,303 @@ export function Board() {
   useEffect(() => {
     selRef.current = sel;
   }, [sel]);
+
+  /* ---------------- 关联线：状态 / 盒子 / 落库（AM-0008） ----------------
+     一条线**不缓存几何**：只存两端的 key 与挂在哪条边，端点每帧从节点盒子现算
+     （`linkGeom` 是纯函数，见 lib/boardLinks.ts）。所以节点一动，线自动跟着走，
+     不存在"节点动了线还在老位置"的中间态 —— 这正是它不能塞进 `board_ann` 的原因。
+
+     这一整块**故意放在所有 effect 之前**：下面"量便签字框"那个 effect 要在尺寸变了
+     之后立刻把线端拽回新边框（`syncLinksOf`），声明晚了会在渲染期撞上 TDZ。 */
+  const [links, setLinks] = useState<BoardLink[]>([]);
+  const linksRef = useRef<BoardLink[]>([]);
+  /** 板内撤销栈（只记**删除**，见 `UndoEntry`）。**刻意不进 React state**：
+   *  它变了不需要重渲染，进 state 只会让"删一张图"白刷一遍整块板上的上千个节点。 */
+  const undoRef = useRef<UndoEntry[]>([]);
+  /** 选中的那条线（lid）；null = 没选。和便签/图片的 `sel`、标注的 `annSel` 三选一 */
+  const [linkSel, setLinkSel] = useState<number | null>(null);
+  const linkSelRef = useRef<number | null>(null);
+  /** 线的 SVG 根 / 拉线时那根橡皮筋（后者只改 `d`，不走 React） */
+  const linksSvgRef = useRef<SVGSVGElement | null>(null);
+  const bandRef = useRef<SVGPathElement | null>(null);
+  /** 拉线手势。**不进 React state** —— 和 `drag` / `pan` / `marq` 同构：
+   *  拖动中每帧 setState 会让整块板（上千张图）重渲染。 */
+  const linking = useRef<{
+    mode: "new" | "reroute";
+    /** 改挂时那条线的 lid */
+    lid?: number;
+    /** 改挂时**被抓的那一头**（新建时没有这个字段，动的一律是 b 端） */
+    end?: "a" | "b";
+    /** 不动的那一端：橡皮筋从这里出发 */
+    fromKey: number;
+    fromSide: LinkSide;
+    /** 不动那一端的锚点位置（`null` = 自动）。改挂时**原样保留**，不许被这次拖动重置 */
+    fromT: number | null;
+    /** 改挂时**被抓端点原本挂在哪个节点**上 —— 判断"这一下是在沿边滑，还是在往别的节点上改挂" */
+    selfKey?: number;
+    /** 按下的屏幕坐标（判断"有没有真的拖动过"） */
+    sx: number;
+    sy: number;
+    moved: boolean;
+    /** 当前被瞄准的节点 key（用来摘掉上一帧的高亮，避免满画布残留 `.link-hot`） */
+    hot: number | null;
+    /** 沿边滑动的实时结果（`null` = 指针已经离开源节点，不是滑动）。只在这一个手势里有效 */
+    slide: { side: LinkSide; t: number } | null;
+  } | null>(null);
+
+  useEffect(() => {
+    linksRef.current = links;
+  }, [links]);
+
+  useEffect(() => {
+    linkSelRef.current = linkSel;
+  }, [linkSel]);
+
+  /** 取某个节点的盒子。**和渲染图片/便签用的是同一处兜底**（`pos` 为准、没有才回落到
+   *  便签自身记录 / 瀑布流盒子），不新造一份 —— 否则线会贴着"另一个盒子"的边。
+   *  故意不读 DOM：这个函数在手势里每帧被调几十次，读 `offsetWidth` 会每帧强制布局。 */
+  const boxOf = (key: number): Box => {
+    const b = pos.current.get(key);
+    if (b) return b;
+    if (key < 0) {
+      const n = notesRef.current.find((x) => x.nid === -key);
+      if (n) return { x: n.x, y: n.y, w: n.w, h: n.h };
+    }
+    return boxById.get(key) ?? { x: 0, y: 0, w: CW, h: CW };
+  };
+  /** `syncLinksOf` 是 `useCallback([])`（手势里要稳定引用），
+   *  所以拿盒子必须经由 ref —— 否则它会永远用第一次渲染时那份 `boxById`。 */
+  const boxOfRef = useRef(boxOf);
+  boxOfRef.current = boxOf;
+
+  /**
+   * 所有线的包围盒（画布单位）：每个端点的锚点 + 可选额外点（拉线时的指针）+ 8px 余量。
+   *
+   * **这个盒子同时是 SVG 的视口**，不能省：`.board-links` 的 CSS 是 0×0，而 0×0 的 SVG
+   * 在 Blink 里贴不住鼠标 —— 绘制可以靠 `overflow: visible` 溢出画，**命中测试要过视口边界检查**。
+   * 线的命中带和改挂圆点都是交互内容，装不进视口就等于"点不中线"（AC-06 两条删路直接失效）。
+   * 有了真实视口，橡皮筋也不需要靠溢出绘制了：拉线时把指针临时框进来（见 `drawBand`）。
+   */
+  const linkBoxOf = useCallback(
+    (
+      list: BoardLink[],
+      extra: { x: number; y: number }[] = []
+    ): { minX: number; minY: number; w: number; h: number } => {
+      const box = boxOfRef.current;
+      let x0 = Infinity;
+      let y0 = Infinity;
+      let x1 = -Infinity;
+      let y1 = -Infinity;
+      const add = (p: { x: number; y: number }) => {
+        x0 = Math.min(x0, p.x);
+        y0 = Math.min(y0, p.y);
+        x1 = Math.max(x1, p.x);
+        y1 = Math.max(y1, p.y);
+      };
+      for (const L of list) {
+        /* 用 `linkBBox`（**含两个控制点**）而不是只取两个锚点：曲线会鼓出端点盒之外，
+           只框锚点就会让鼓出去的那截"看得见但点不中"（QA Bug-2）。
+           凸包性质保证：框住 4 个控制点 = 框住整条曲线。
+           `L` 本身就是 `LinkSpec`（aSide/aT/bSide/bT），自动端在这里现解，别再单独算一遍。 */
+        const bb = linkBBox(box(L.aKey), box(L.bKey), L);
+        add({ x: bb.x, y: bb.y });
+        add({ x: bb.x + bb.w, y: bb.y + bb.h });
+      }
+      for (const p of extra) add(p);
+      if (!Number.isFinite(x0)) return { minX: 0, minY: 0, w: 0, h: 0 };
+      /* `PAD` 是**描边余量**，不能退成 0：命中带 12 画布单位、向两侧各外扩 6，
+         视口若刚好贴住曲线，命中带的外缘仍会被裁掉一半；端点圆点 r=5 同理。
+         8 = max(6, 5) + 一点余量。曲线本身的鼓包由 `linkBBox` 负责，不靠这个数。 */
+      const PAD = 8;
+      return { minX: x0 - PAD, minY: y0 - PAD, w: x1 - x0 + PAD * 2, h: y1 - y0 + PAD * 2 };
+    },
+    []
+  );
+
+  /** 把 SVG 的视口摆到包围盒上。`viewBox` 与 CSS 尺寸**给同一组数** → 缩放比恒为 1，
+   *  效果就是一次纯平移，子元素的坐标仍然是画布单位（不会出现"viewBox 把几何压扁"）。
+   *  这里写 inline style 覆盖 `.board-links` 的 `width/height/left/top`：
+   *  视口尺寸必须跟着内容走，否则命中测试会被裁在旧范围里。
+   *  ⚠ 两个数必须成对更新：只改 viewBox 不改尺寸 = 缩放错；只改尺寸不改 viewBox = 错位。 */
+  const applyLinkViewport = useCallback(
+    (svg: SVGSVGElement, b: { minX: number; minY: number; w: number; h: number }) => {
+      if (!(b.w > 0) || !(b.h > 0)) return;
+      svg.setAttribute("viewBox", `${b.minX} ${b.minY} ${b.w} ${b.h}`);
+      svg.style.left = `${b.minX}px`;
+      svg.style.top = `${b.minY}px`;
+      svg.style.width = `${b.w}px`;
+      svg.style.height = `${b.h}px`;
+    },
+    []
+  );
+
+  /** 某个节点动了 → 把挂在它身上的线**只改 DOM** 重算一遍（不 setState）。
+   *  代价是 O(该节点的度)，组拖动时每个成员各调一次。 */
+  const syncLinksOf = useCallback((key: number) => {
+    const svg = linksSvgRef.current;
+    if (!svg) return;
+    const box = boxOfRef.current;
+    for (const L of linksRef.current) {
+      if (L.aKey !== key && L.bKey !== key) continue;
+      const g = svg.querySelector(`[data-link-g="${L.lid}"]`);
+      if (!g) continue;
+      /* 自动端每帧现算 → 节点一动，锚点可能从"边中点"挪到"角上"（线从曲线变直线），
+         所以 path 的 `d` 和两个端点圆点必须**同一份** `linkGeom` 出，不能各算一次。 */
+      const gm = linkGeom(box(L.aKey), box(L.bKey), L);
+      g.querySelectorAll("path").forEach((p) => p.setAttribute("d", gm.d));
+      /* 选中时那两个"改挂端点"的圆点也要跟着走，否则拖节点的瞬间它们会留在原地 */
+      const da = g.querySelector('[data-link-end="a"]');
+      const db = g.querySelector('[data-link-end="b"]');
+      if (da) {
+        da.setAttribute("cx", String(gm.a.pt.x));
+        da.setAttribute("cy", String(gm.a.pt.y));
+      }
+      if (db) {
+        db.setAttribute("cx", String(gm.b.pt.x));
+        db.setAttribute("cy", String(gm.b.pt.y));
+      }
+    }
+    /* 节点挪远了，视口得跟着包住整组线 —— 否则滚到新位置的那条线点不中 */
+    applyLinkViewport(svg, linkBoxOf(linksRef.current));
+  }, [applyLinkViewport, linkBoxOf]);
+
+  /** 节点没了（文字框被删 / 清空即删）→ 前端也把线从 state 里摘掉。
+   *  库那边 `board_note_del` 已经在**同一事务**里级联删了行，这里只是不让前端留幽灵数据
+   *  （`liveLinks` 虽会过滤掉，但留着会污染后续的改挂/撤销判断）。 */
+  const dropLinksOf = useCallback((key: number) => {
+    const next = linksRef.current.filter((L) => L.aKey !== key && L.bKey !== key);
+    if (next.length === linksRef.current.length) return;
+    linksRef.current = next;
+    setLinks(next);
+    if (linkSelRef.current != null && !next.some((L) => L.lid === linkSelRef.current)) {
+      linkSelRef.current = null;
+      setLinkSel(null);
+    }
+  }, []);
+
+  /** 一条线落库：`lid = null` 新建（后端发号），否则**原地改挂**（同一 lid，不新增行）。
+   *  `movingEnd` 说明这一次动的是哪一头 —— 新建时动的是 `b`（源是 `a`），
+   *  改挂时动的是用户抓住的那一头；`fixed*` 永远是**不动的那一端**。
+   *
+   *  `movingT / fixedT` 是**锚点位置**：`null` = 这一端自动（最短连线），`0..1` = 手动钉死。
+   *  新建一律两端 `null`（用户从哪条边拉出来只是起手，落定后由几何挑最优的那一对）；
+   *  改挂只重置"动的那一端"，不动的那一端**原样保留**（包括它是不是手动）。
+   *
+   *  为什么是 `await` 之后才进 state（而不是先乐观 push 再回滚）：
+   *  `am_board_link_put` 是一次本地 SQLite 写（毫秒级），感知不到延迟；而乐观插一条
+   *  临时 lid 的线要再配一套"发号回来换 lid / 失败删临时行"的收尾 —— 那正是本文件
+   *  `annCommit` 里那类"幽灵层"问题的来源。这里少一个失败态。 */
+  const commitLink = useCallback(
+    async (
+      lid: number | null,
+      movingEnd: "a" | "b",
+      movingKey: number,
+      movingSide: LinkSide,
+      movingT: number | null,
+      fixedKey: number,
+      fixedSide: LinkSide,
+      fixedT: number | null
+    ): Promise<boolean> => {
+      const board = boot?.board;
+      if (!board) return false;
+      const aKey = movingEnd === "a" ? movingKey : fixedKey;
+      const aSide = movingEnd === "a" ? movingSide : fixedSide;
+      const aT = movingEnd === "a" ? movingT : fixedT;
+      const bKey = movingEnd === "a" ? fixedKey : movingKey;
+      const bSide = movingEnd === "a" ? fixedSide : movingSide;
+      const bT = movingEnd === "a" ? fixedT : movingT;
+      try {
+        const realLid = await source.boardLinkPut(board, lid, aKey, aSide, aT, bKey, bSide, bT);
+        const next =
+          lid == null
+            ? [...linksRef.current, { lid: realLid, aKey, aSide, aT, bKey, bSide, bT }]
+            : linksRef.current.map((L) =>
+                L.lid === lid ? { ...L, aKey, aSide, aT, bKey, bSide, bT } : L
+              );
+        linksRef.current = next;
+        setLinks(next);
+        return true;
+      } catch (e) {
+        /* 自连 / 节点刚被删（后端同样会 Err）：如实报到横幅上，前端不留半条线 */
+        setHint({ text: String(e), bad: true });
+        return false;
+      }
+    },
+    [boot?.board]
+  );
+
+  /** 「恢复自动最短连接」：把两端的手动位置都清成 `null`，让几何重新按最短点对挑。
+   *
+   *  为什么两端一起清而不是只清一端：用户点这一项的意图是"这条线不要我管了"，
+   *  只清一端会留下"一半手动一半自动"的中间态 —— 看上去还是弯的，用户会以为没生效。
+   *  已经是全自动时不写库（避免无谓的 `updated_at` 抖动）。 */
+  const resetLinkAuto = useCallback(
+    (lid: number) => {
+      const L = linksRef.current.find((x) => x.lid === lid);
+      if (!L) return;
+      if (L.aT == null && L.bT == null) return;
+      /* movingEnd 传 "a" 且 fixed 是 b 端：`commitLink` 里按这个顺序重排后
+         a 仍是 aKey、b 仍是 bKey，端点方向不会翻。 */
+      void commitLink(lid, "a", L.aKey, L.aSide, null, L.bKey, L.bSide, null);
+    },
+    [commitLink]
+  );
+
+  /** 压一条可撤销的删除。超深就丢最老的 —— 撤销栈要的是"刚才那几步"，不是完整历史。 */
+  const pushUndo = useCallback((e: UndoEntry) => {
+    const s = undoRef.current;
+    s.push(e);
+    if (s.length > UNDO_MAX) s.shift();
+  }, []);
+
+  /** 删一条线（三种删法里"点线选中 + Delete"和"右键删除"都走这里）。
+   *
+   *  `record = false` 是给**批量删除**用的：一次删 5 条线时如果每条都入栈，
+   *  用户要按 5 次 Ctrl+Z 才回到原样，而且中间态是"线回来了一半" —— 那是更糟的体验。
+   *  批量场景由调用方先压一条整组记录，再逐条静默删。 */
+  const delLink = useCallback(
+    (lid: number, record = true) => {
+      const target = record ? linksRef.current.find((L) => L.lid === lid) : undefined;
+      const next = linksRef.current.filter((L) => L.lid !== lid);
+      linksRef.current = next;
+      setLinks(next);
+      if (linkSelRef.current === lid) {
+        linkSelRef.current = null;
+        setLinkSel(null);
+      }
+      if (target) pushUndo({ kind: "link", link: { ...target } });
+      const board = boot?.board;
+      if (board) {
+        void source.boardLinkDel(board, lid).catch((e) => setHint({ text: String(e), bad: true }));
+      }
+    },
+    [boot?.board, pushUndo]
+  );
+
+  /** 选中/取消选中一条线。
+   *
+   *  **双向互斥**：
+   *   · 选线 → 清节点选区 + 清标注选中（本函数，`lid != null` 时）；
+   *   · 选节点 / 起框选 / 选中或画出一层标注 → 清线的选中（各入口的 `selectLink(null)`）。
+   *
+   *  为什么必须靠互斥、而不是"记住最后一次选的是谁"：`Delete` 是**固定优先级**
+   *  （标注 → 线），键盘处理里没有"当前归属哪个选中域"这一层。只要允许两个选中同时为真，
+   *  按一下就可能删掉用户没在关注的那一个 —— QA Bug-1 实测：点线 → 点图片 → `Delete`
+   *  删的是线，而用户以为选的是图。互斥让"当前选中"永远唯一，优先级只作兜底。 */
+  const selectLink = useCallback((lid: number | null) => {
+    linkSelRef.current = lid;
+    setLinkSel(lid);
+    if (lid == null) return;
+    if (annSelRef.current != null) {
+      annSelRef.current = null;
+      setAnnSel(null);
+    }
+    if (selRef.current.size) {
+      selRef.current = new Set();
+      setSel(selRef.current);
+    }
+  }, []);
+
 
   /* 本机字体：只问一次，失败就让下拉停在"常用"那几款（不影响任何功能） */
   useEffect(() => {
@@ -405,9 +749,13 @@ export function Board() {
       if (!b || !w || !h) continue;
       if (Math.abs(b.w - w) > 0.5 || Math.abs(b.h - h) > 0.5) {
         pos.current.set(-n.nid, { ...b, w, h });
+        /* 改字号 / 改竖排之后框会变宽变高：挂在它身上的线端得立刻跟到新边框上。
+           这个 effect 只改 `pos`、不 setState（否则每敲一个字整块板重渲染），
+           所以线也必须在这里**直接改 DOM**，等 React 下次渲染是等不到的。 */
+        syncLinksOf(-n.nid);
       }
     }
-  }, [notes]);
+  }, [notes, syncLinksOf]);
 
   /* Shift + 滚轮 = 挪**窗口**在屏幕上的位置（owner 2026-11-19）。
      它自己管 rAF 合帧与窗口几何缓存，所以整块板只建一次；挂载/卸载跟着组件走。 */
@@ -432,6 +780,19 @@ export function Board() {
     if (!c) return;
     const { x, y, k } = vp.current;
     c.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${k})`;
+    /* 拉线点的**反向缩放**三件套（`.board-linkdot` 读它们算大小 / 环宽 / 命中区）。
+       必须写在这里、而不是跟着 `zoom` state 走：`applyVp` 是滚轮每帧直接调的，
+       而 `zoom` 是 rAF 节流后的镜像 —— 差一帧就会出现"缩放已经变了、点还是旧尺寸"。
+       为什么不用 `vector-effect` 那套：拉线点是 DOM 而不是 SVG，只能这样补偿。
+
+       **数值在这里算好、带单位写进去**，CSS 只负责 var() 取用：
+       `calc(10px / var(--vp-k))` 这种"除数是 var()"的写法在老 WebView 上可能整体失效，
+       宽度一失效点就直接消失 —— 那比"尺寸不准"严重得多。
+       `kk` 兜底 1：k 为 0 / NaN 时除法会给出 Infinity，样式照样废掉。 */
+    const kk = Number.isFinite(k) && k > 0 ? k : 1;
+    c.style.setProperty("--vp-dot", `${10 / kk}px`);
+    c.style.setProperty("--vp-ring", `${1 / kk}px`);
+    c.style.setProperty("--vp-hit", `${-6 / kk}px`);
   }, []);
 
   /** 视口可见集合：只让视口内的图挂 `<img>`（不挂就不解码） */
@@ -563,14 +924,13 @@ export function Board() {
    *  正好用来定位漏翻，所以这里只把 string 收窄成 TKey，不做别的。 */
   const tr = (k: string, vars?: Record<string, string | number>) => t(k as TKey, vars);
 
-  /** 屏幕坐标 → 画布坐标 */
+  /** 屏幕坐标 → 画布坐标。
+   *  **全板唯一的换算入口**：标注、关联线拉线都走这里。算式本身收在
+   *  `lib/boardLinks.ts` 的 `canvasPoint`（那份是能纸上验算的定稿版本，带 NaN / k≤0 兜底）；
+   *  这里只负责"取一次根元素 rect"，全文件不再有第二处写 `(client - left - vp) / k`。 */
   const annPoint = useCallback((e: { clientX: number; clientY: number }): AnnPt => {
     const r = rootRef.current?.getBoundingClientRect();
-    const v = vp.current;
-    return {
-      x: (e.clientX - (r?.left ?? 0) - v.x) / v.k,
-      y: (e.clientY - (r?.top ?? 0) - v.y) / v.k,
-    };
+    return canvasPoint(e.clientX, e.clientY, r ?? { left: 0, top: 0 }, vp.current);
   }, []);
 
   /** 位图倍率：跟着缩放走（放大后按新倍率重画一遍，标注不会糊成一片），
@@ -644,6 +1004,9 @@ export function Board() {
       setAnnLayers(annLayersRef.current);
       setAnnSel(temp);
       annSelRef.current = temp;
+      /* 画完一笔 = 这层被选中：同样要把关联线的选中退掉（否则画标注时线还亮着，
+         看起来像"两个东西同时被选中"，而 `Delete` 会先删标注）。 */
+      selectLink(null);
       const board = boot?.board;
       if (!board) return;
       try {
@@ -666,7 +1029,7 @@ export function Board() {
         setHint({ text: String(e), bad: true });
       }
     },
-    [boot?.board]
+    [boot?.board, selectLink]
   );
 
   const annRemove = useCallback(
@@ -968,7 +1331,9 @@ export function Board() {
       /* 标注读不回来（老注册库没有这张表 / JSON 坏了）就当这块板没有标注：
          一层坏数据不该让整块板打不开 */
       boardAnnApi.list(board).catch(() => [] as BoardAnnRow[]),
-    ]).then(([rows, ns, anns]) => {
+      /* 关联线同理：读不回来就是"这块板没有线"，不该连板都打不开 */
+      source.boardLinks(board).catch(() => [] as BoardLink[]),
+    ]).then(([rows, ns, anns, lns]) => {
       if (!alive) return;
       const groups = new Map<number, number>();
       for (const [g, x, y, w, h, grp] of rows) {
@@ -1000,6 +1365,11 @@ export function Board() {
       /* 序号接着已有最大号往下发：重开板不该又从 1 开始，否则一圈里两个 1 */
       const maxBadge = layers.reduce((m, l) => (l.op.t === "badge" ? Math.max(m, l.op.n) : m), 0);
       annNextRef.current = maxBadge + 1;
+      /* 关联线：库里读回来的原样收下。**不在这里过滤**"两端还在不在板上" ——
+         过滤放在渲染处（`liveLinks`），因为图片的可见集随视口变、便签也会增减，
+         这里一旦裁掉就再也回不来了。 */
+      linksRef.current = lns;
+      setLinks(lns);
       setGrpMap(groups);
       notesRef.current = list;
       setNotes(list);
@@ -1072,34 +1442,47 @@ export function Board() {
 
   /* ---------------- 文字便签（0.4.14） ---------------- */
 
-  /** 在视口正中放一张空便签，并立刻进入编辑 */
+  /** 在画布坐标 (cx, cy) 处放一张空便签，并立刻进入编辑。返回 nid（失败 = null）。
+   *  **`T` 新建与"拉线落空白"共用这一份** —— 初始宽高 / 字号 / 外观 / 落库全在体内，
+   *  所以 A5 那句"和 T 新建的完全一致"是结构上成立的，不是两处各抄一遍凑出来的。 */
+  const addNoteAt = useCallback(
+    async (cx: number, cy: number): Promise<number | null> => {
+      const board = boot?.board;
+      if (!board) return null;
+      const x = Math.round(cx - NOTE_W / 2);
+      const y = Math.round(cy - NOTE_H / 2);
+      const look = { font: "", fs: NOTE_FS, color: "", bold: false, vert: false };
+      try {
+        const nid = await source.boardNotePut(board, null, x, y, NOTE_W, NOTE_H, "", look);
+        pos.current.set(-nid, { x, y, w: NOTE_W, h: NOTE_H });
+        notesRef.current = [
+          ...notesRef.current,
+          { nid, x, y, w: NOTE_W, h: NOTE_H, text: "", ...look, grp: 0 },
+        ];
+        setNotes(notesRef.current);
+        setEditId(nid);
+        /* 新建的便签直接选中：底部那条字体工具条立刻可用，不用再点一下。
+           选中节点 → 同样退掉线的选中（否则 T 新建之后线与新框会同时显示选中态）。 */
+        selectLink(null);
+        setSel(new Set([-nid]));
+        return nid;
+      } catch (e) {
+        setHint({ text: String(e), bad: true });
+        return null;
+      }
+    },
+    [boot?.board, selectLink]
+  );
+
+  /** 在**视口正中**放一张空便签（`T` / 顶栏「文字」/ 右键菜单）。
+   *  语义与改造前逐字一致，只是"算中心点"这一步留在外面了。 */
   const addNote = useCallback(async () => {
-    const board = boot?.board;
-    if (!board) return;
     const root = rootRef.current;
     const W = root?.clientWidth ?? 1200;
     const H = root?.clientHeight ?? 800;
     const v = vp.current;
-    const cx = (W / 2 - v.x) / v.k;
-    const cy = (H / 2 - v.y) / v.k;
-    const x = Math.round(cx - NOTE_W / 2);
-    const y = Math.round(cy - NOTE_H / 2);
-    const look = { font: "", fs: NOTE_FS, color: "", bold: false, vert: false };
-    try {
-      const nid = await source.boardNotePut(board, null, x, y, NOTE_W, NOTE_H, "", look);
-      pos.current.set(-nid, { x, y, w: NOTE_W, h: NOTE_H });
-      notesRef.current = [
-        ...notesRef.current,
-        { nid, x, y, w: NOTE_W, h: NOTE_H, text: "", ...look, grp: 0 },
-      ];
-      setNotes(notesRef.current);
-      setEditId(nid);
-      /* 新建的便签直接选中：底部那条字体工具条立刻可用，不用再点一下 */
-      setSel(new Set([-nid]));
-    } catch (e) {
-      setHint({ text: String(e), bad: true });
-    }
-  }, [boot?.board]);
+    await addNoteAt((W / 2 - v.x) / v.k, (H / 2 - v.y) / v.k);
+  }, [addNoteAt]);
 
   /** 结束编辑：有字就存，**一个字都没有就删**（空便签留在板上没有意义） */
   const commitNote = useCallback(
@@ -1119,6 +1502,8 @@ export function Board() {
           return n;
         });
         if (board) void source.boardNoteDel(board, nid).catch(() => {});
+        /* 后端在同一事务里级联删了行，前端把线也摘掉（否则 state 里留一堆悬空线） */
+        dropLinksOf(-nid);
         return;
       }
       const cur = notesRef.current.find((n) => n.nid === nid);
@@ -1140,20 +1525,200 @@ export function Board() {
           )
           .catch(() => {});
     },
-    [boot?.board]
+    [boot?.board, dropLinksOf]
   );
 
   const delNote = useCallback(
-    (nid: number) => {
+    (nid: number, record = true) => {
+      /* **先取快照再动 state**：撤销要恢复的是"删之前那一份"，
+         晚一行读到的就是已经删掉之后的数组了。 */
+      const victim = notesRef.current.find((n) => n.nid === nid);
+      const attached = linksRef.current.filter((L) => L.aKey === -nid || L.bKey === -nid);
+      if (record && victim) {
+        pushUndo({ kind: "note", note: { ...victim }, links: attached.map((L) => ({ ...L })) });
+      }
       notesRef.current = notesRef.current.filter((n) => n.nid !== nid);
       setNotes(notesRef.current);
       pos.current.delete(-nid);
       setEditId((cur) => (cur === nid ? null : cur));
       const board = boot?.board;
       if (board) void source.boardNoteDel(board, nid).catch(() => {});
+      dropLinksOf(-nid);
     },
-    [boot?.board]
+    [boot?.board, dropLinksOf, pushUndo]
   );
+
+  /** 把图片**从这块板移除**（**绝不删文件**）。
+   *
+   *  "这块板"的成员关系有三种存法，但语义只有一条：**只摘成员关系**。素材还在库里、
+   *  还在别的板上，随时能再拖回来 —— 这正是产品对外的承诺（库只记索引、不搬不删原文件）。
+   *    · 标签板 = 摘标签（`untagAssets`）；
+   *    · 分组板 = 删分组关联行（`collRemove`）；
+   *    · 快照板 = 删快照条目（`snapshotRemoveAssets`，条目身份是内容哈希，
+   *      前端手里只有 gid，换算放后端 —— 否则板窗为了删一张图要先 resolve 整份快照）。
+   *
+   *  **不能只认标签板**（0.6.9 的 bug）：用户不会区分板是从哪开出来的，从快照 / 分组
+   *  开出来的板上按 Delete 只飘一句两秒半的提示，用户的原话就是"图片不能用快捷键删除"。
+   *
+   *  线必须**连库一起删**：图片并没有被删（只摘了成员关系），后端不会级联，
+   *  留着就是"重开这块板时两端都不在板上"的悬空行。 */
+  const removeImages = useCallback(
+    (ids: number[]) => {
+      const board = boot?.board;
+      const tag = boot?.tag;
+      const coll = boot?.coll;
+      const snap = boot?.snapshot;
+      const want = new Set(ids);
+      const tiles = items.filter((it) => want.has(it.id));
+      /* 一张都对不上就直接走：这是"连按两下 Delete"的第二下，不该再提示。
+         （`tiles` 为空却有选区 = 选区里全是已经不在板上的 id） */
+      if (!tiles.length) return;
+      /* 板型不明（既没有标签也没有快照 / 分组）——正常构造不出来，但真发生了要说话，
+         静默 return 是最难查的失效：用户只知道"按了没反应"。 */
+      if (!board || (!tag && !coll && !snap)) {
+        setHint({ text: t("board.del_need_tag"), bad: true });
+        return;
+      }
+      const boxes = tiles.map((it) => ({
+        id: it.id,
+        box: { ...(pos.current.get(it.id) ?? boxById.get(it.id) ?? { x: 0, y: 0, w: CW, h: CW }) },
+      }));
+      const dead = linksRef.current.filter((L) => want.has(L.aKey) || want.has(L.bKey));
+      /* 一整批只压**一条**撤销记录：删 8 张图应该一次 Ctrl+Z 全回来，
+         而不是按 8 次、每次都看到一个"回来了一半"的中间态。 */
+      pushUndo({
+        kind: "img",
+        tiles: tiles.map((it) => ({ ...it })),
+        boxes,
+        links: dead.map((L) => ({ ...L })),
+      });
+      setItems((cur) => cur.filter((it) => !want.has(it.id)));
+      for (const id of ids) pos.current.delete(id);
+      /* 选区里也得摘掉：否则删完按 Delete 会去删一批已经不在 items 里的 id（空转），
+         更糟的是 `deleteSelected` 会以为还有东西被选中。 */
+      if (selRef.current.size) {
+        const next = new Set(selRef.current);
+        for (const id of ids) next.delete(id);
+        selRef.current = next;
+        setSel(next);
+      }
+      for (const L of dead) delLink(L.lid, false);
+      if (tag) {
+        void source.untagAssets(ids, tag).catch((e) => setHint({ text: String(e), bad: true }));
+      } else if (coll) {
+        void source.collRemove(coll.id, ids).catch((e) => setHint({ text: String(e), bad: true }));
+      } else if (snap) {
+        void source
+          .snapshotRemoveAssets(snap.id, ids)
+          .catch((e) => setHint({ text: String(e), bad: true }));
+      }
+    },
+    [items, boxById, boot?.board, boot?.tag, boot?.coll, boot?.snapshot, pushUndo, delLink]
+  );
+
+  /** `Delete` 的总入口：选中里有什么删什么。
+   *  图片走"移出板"、文字框走真删（后端级联删线）、线在键盘处理里先行一步。
+   *  顺序上先删图再删文字框，撤销的反向顺序才是"先回文字框、再回图片" —— 和删除顺序相反。 */
+  const deleteSelected = useCallback(() => {
+    const keys = [...selRef.current];
+    if (!keys.length) return;
+    const imgIds = keys.filter((k) => k > 0);
+    const nids = keys.filter((k) => k < 0).map((k) => -k);
+    if (imgIds.length) removeImages(imgIds);
+    for (const nid of nids) delNote(nid);
+    selRef.current = new Set();
+    setSel(selRef.current);
+    setActive(null);
+  }, [removeImages, delNote]);
+
+  /** `Ctrl+Z`：只撤**删除**（见 `UndoEntry` 的注释）。
+   *  恢复走向后端的原文接口，不搞"内存里假装回来"—— 否则下次重开板就没了，
+   *  用户会以为撤销是假的。 */
+  const undoLast = useCallback(() => {
+    const board = boot?.board;
+    const e = undoRef.current.pop();
+    if (!e || !board) return;
+    if (e.kind === "link") {
+      void commitLink(
+        null,
+        "a",
+        e.link.aKey,
+        e.link.aSide,
+        e.link.aT,
+        e.link.bKey,
+        e.link.bSide,
+        e.link.bT
+      ).then((ok) => {
+        if (ok) setHint({ text: t("board.undo_ok"), bad: false });
+      });
+      return;
+    }
+    if (e.kind === "img") {
+      const tag = boot?.tag;
+      const coll = boot?.coll;
+      const snap = boot?.snapshot;
+      /* 恢复走和删除**相反的那一条**成员关系：摘标签的补回标签、删关联的补回关联、
+         删快照条目的补回快照。少了这一步就是"删除有撤销、但只在标签板上能撤"。 */
+      if (!tag && !coll && !snap) return;
+      void (async () => {
+        try {
+          const ids = e.tiles.map((it) => it.id);
+          if (tag) await source.tagAssets(ids, tag);
+          else if (coll) await source.collAdd(coll.id, ids);
+          else if (snap) await source.snapshotAdd(snap.id, ids);
+          await source.boardPlace(
+            board,
+            e.boxes.map(({ id, box }) => [
+              id,
+              Math.round(box.x),
+              Math.round(box.y),
+              Math.round(box.w),
+              Math.round(box.h),
+            ])
+          );
+          for (const { id, box } of e.boxes) pos.current.set(id, { ...box });
+          setItems((cur) => {
+            const have = new Set(cur.map((it) => it.id));
+            return [...cur, ...e.tiles.filter((it) => !have.has(it.id))];
+          });
+          for (const L of e.links) {
+            await commitLink(null, "a", L.aKey, L.aSide, L.aT, L.bKey, L.bSide, L.bT);
+          }
+          setHint({ text: t("board.undo_ok"), bad: false });
+        } catch (err) {
+          setHint({ text: String(err), bad: true });
+        }
+      })();
+      return;
+    }
+    /* note：文字框只能**重建**（后端没有"软删"，行已经没了）。
+       新 nid 未必等于旧 nid，所以挂在它身上的线要按新 nid 重新落一遍 —— 否则
+       线会指回一个不存在的 `-旧nid`，开板时被 `liveLinks` 全部过滤掉。 */
+    void (async () => {
+      try {
+        const n = e.note;
+        const nid = await source.boardNotePut(board, null, n.x, n.y, n.w, n.h, n.text, {
+          font: n.font,
+          fs: n.fs,
+          color: n.color,
+          bold: n.bold,
+          vert: n.vert,
+        });
+        notesRef.current = [...notesRef.current, { ...n, nid }];
+        setNotes(notesRef.current);
+        pos.current.set(-nid, { x: n.x, y: n.y, w: n.w, h: n.h });
+        for (const L of e.links) {
+          const aKey = L.aKey === -n.nid ? -nid : L.aKey;
+          const bKey = L.bKey === -n.nid ? -nid : L.bKey;
+          if (aKey === bKey) continue;
+          await commitLink(null, "a", aKey, L.aSide, L.aT, bKey, L.bSide, L.bT);
+        }
+        setHint({ text: t("board.undo_ok"), bad: false });
+      } catch (err) {
+        setHint({ text: String(err), bad: true });
+      }
+    })();
+  }, [boot?.board, boot?.tag, boot?.coll, boot?.snapshot, commitLink]);
 
   /* ---------------- 选中 / 打组（0.4.17） ---------------- */
 
@@ -1249,29 +1814,85 @@ export function Board() {
 
   /** 按**当前视觉顺序**重排成瀑布流并落库。便签不参与 —— 它们通常是贴在某张图旁边的标注 */
   const tidy = useCallback(() => {
-    if (!items.length) return;
+    if (!items.length && !notes.length) return;
     const box = (id: number): Box => pos.current.get(id) ?? boxById.get(id) ?? { x: 0, y: 0, w: CW, h: CW };
-    const order = [...items].sort((a, b) => {
-      const A = box(a.id);
-      const B = box(b.id);
-      // 先按行（80 画布单位一带），行内再按 x —— 近似"从上到下、从左到右"的阅读序
-      const ra = Math.round(A.y / 80);
-      const rb = Math.round(B.y / 80);
-      return ra - rb || A.x - B.x;
+
+    /* **图片和文字框一起排**（owner 2026-12-05："整理的时候要注意连线"）。
+       以前只排图片，文字框留在原地 —— 整理完图全跑到左边几列、文字框还在板子另一头，
+       连到它的线被拉成横跨全板的长线，看起来就像"整理把线弄断了"。
+       文字框的尺寸**保持原样**（只挪位置）：它是"框就是文字尺寸"，改宽度会重排里面的字。 */
+    type Unit =
+      | { kind: "img"; id: number; w: number; h: number; x: number; y: number }
+      | { kind: "note"; nid: number; w: number; h: number; x: number; y: number };
+    const units: Unit[] = [];
+    for (const it of items) {
+      const b = box(it.id);
+      const ratio = it.w > 0 && it.h > 0 ? it.w / it.h : 4 / 3;
+      const h = Math.max(60, Math.min(CW * 4, Math.round(CW / ratio)));
+      units.push({ kind: "img", id: it.id, w: CW, h, x: b.x, y: b.y });
+    }
+    for (const n of notes) {
+      units.push({ kind: "note", nid: n.nid, w: n.w, h: n.h, x: n.x, y: n.y });
+    }
+    /* 先按行（80 画布单位一带），行内再按 x —— 近似"从上到下、从左到右"的阅读序。
+       混排时图片和文字框用同一个 compare：它们本来就长在同一块画布上，
+       各自单独排序会让"并排的图 + 旁边的注记"被打散到不同列。 */
+    units.sort((a, b) => {
+      const ra = Math.round(a.y / 80);
+      const rb = Math.round(b.y / 80);
+      return ra - rb || a.x - b.x;
     });
-    const { boxes: bx, width, height } = layout(order);
+    const { boxes: bx, width, height } = layout(units.map((u) => ({ w: u.w, h: u.h })));
+
     const rows: [number, number, number, number, number][] = [];
-    order.forEach((it, i) => {
+    const noteNext = notes.map((n) => ({ ...n }));
+    const imgOrder: BoardItem[] = [];
+    units.forEach((u, i) => {
       const b = { ...bx[i] };
-      pos.current.set(it.id, b);
-      rows.push([it.id, Math.round(b.x), Math.round(b.y), Math.round(b.w), Math.round(b.h)]);
+      if (u.kind === "img") {
+        const it = items.find((x) => x.id === u.id);
+        if (!it) return;
+        pos.current.set(u.id, b);
+        imgOrder.push(it);
+        rows.push([u.id, Math.round(b.x), Math.round(b.y), Math.round(b.w), Math.round(b.h)]);
+      } else {
+        const n = noteNext.find((x) => x.nid === u.nid);
+        if (!n) return;
+        n.x = Math.round(b.x);
+        n.y = Math.round(b.y);
+        /* `pos` 里可能也有一份 `-nid` 的盒子（新建文字框时写过）。不同步的话
+           `boxOf` 会先命中 `pos` 那个旧值，线的一端停在老位置 —— 只有文字框"没动"，
+           看起来像线的锚点漂了。 */
+        pos.current.set(-n.nid, { x: n.x, y: n.y, w: n.w, h: n.h });
+      }
     });
     // 顺序写回 state：再点一次「整理」时起点就是这次的阅读序
-    setItems(order);
-    if (boot?.board) void source.boardPlace(boot.board, rows).catch(() => {});
+    setItems(imgOrder);
+    if (noteNext.length) {
+      notesRef.current = noteNext;
+      setNotes(noteNext);
+    }
+    const board = boot?.board;
+    if (board) {
+      if (rows.length) void source.boardPlace(board, rows).catch(() => {});
+      /* 文字框逐个改位置（`boardNotePut` 是单条接口）。位置没变的跳过，少写几次库。 */
+      for (const n of noteNext) {
+        const before = notes.find((x) => x.nid === n.nid);
+        if (before && before.x === n.x && before.y === n.y) continue;
+        void source
+          .boardNotePut(board, n.nid, n.x, n.y, n.w, n.h, n.text, {
+            font: n.font,
+            fs: n.fs,
+            color: n.color,
+            bold: n.bold,
+            vert: n.vert,
+          })
+          .catch(() => {});
+      }
+    }
     fitTo(width, height);
-    setHint({ text: t("board.tidy_done", { n: order.length }), bad: false });
-  }, [items, boxById, boot?.board, fitTo]);
+    setHint({ text: t("board.tidy_done", { n: units.length }), bad: false });
+  }, [items, notes, boxById, boot?.board, fitTo]);
 
   useEffect(() => {
     items.forEach((it, i) => {
@@ -1460,6 +2081,8 @@ export function Board() {
           el.style.width = `${w}px`;
           el.style.height = `${h}px`;
           pos.current.set(id, { ...b, w, h });
+          /* Alt+滚轮改大小不经过 `applyMember`：线端得自己同步一次 */
+          syncLinksOf(id);
           setActive(id);
           recompute();
           /* 滚轮会连发：停 400ms 再落库，别每帧一次 IPC */
@@ -1484,7 +2107,7 @@ export function Board() {
     };
     root.addEventListener("wheel", onWheel, { passive: false });
     return () => root.removeEventListener("wheel", onWheel);
-  }, [applyVp, recompute, remember, winPan]);
+  }, [applyVp, recompute, remember, winPan, syncLinksOf]);
 
   useEffect(() => {
     /* 一次指针交互的**收尾**（松手 / 事件丢了 / 窗口失焦都走这里）。
@@ -1509,6 +2132,9 @@ export function Board() {
           n.nid === -m.key ? { ...n, fs: Math.round(fsv * 100) / 100 } : n
         );
       }
+      /* 这个成员动过 → 挂在它身上的关联线立刻重算。只改 DOM（`setAttribute`），
+         不走 React —— 拖动中每帧 setState 会让整块板重渲染（文件头那条铁律）。 */
+      syncLinksOf(m.key);
     };
 
     const settle = () => {
@@ -1529,7 +2155,13 @@ export function Board() {
         /* 便签的尺寸是文字决定的：落库前量一次，别把上一轮字号留下的旧宽高写进去 */
         if (m.key < 0 && m.el) {
           const b = pos.current.get(m.key);
-          if (b) pos.current.set(m.key, { ...b, w: m.el.offsetWidth, h: m.el.offsetHeight });
+          if (b) {
+            /* 这里保持改造前的**无条件写**（和下面 `[notes]` 那条 effect 的 0.5px 阈值
+               不是一回事）：落库用的是 `pos`，差一点点也得是刚量到的那份。 */
+            pos.current.set(m.key, { ...b, w: m.el.offsetWidth, h: m.el.offsetHeight });
+            /* 框的最终尺寸定了，线端跟着落位（拖动中用的是估算盒，这里补最后一帧） */
+            syncLinksOf(m.key);
+          }
         }
       }
       rememberMany(d.members.map((m) => m.key));
@@ -1683,7 +2315,274 @@ export function Board() {
       window.removeEventListener("mouseup", settle);
       window.removeEventListener("blur", settle);
     };
-  }, [applyVp, recompute, rememberMany]);
+  }, [applyVp, recompute, rememberMany, syncLinksOf]);
+
+  /* ---------------- 关联线：拉线 / 改挂的手势（AM-0008） ----------------
+     结构和 `annBegin` 一致：状态住在 ref、监听挂在 window、**拖动期间零 setState**。
+     橡皮筋只改一条 path 的 `d`，目标高亮只改 class —— 所以拉线时整块板一次都不重渲染。 */
+
+  /** 落点算不算"画布空白"。
+   *  顶栏（`data-tauri-drag-region`）/ 图层面板 / 底部各工具条 / 缩放条上**都不算** ——
+   *  否则往顶栏上一松手，画布角落凭空冒出一个还落在视口外的文字框。 */
+  const blankAt = (cx: number, cy: number): boolean => {
+    const root = rootRef.current;
+    const r = root?.getBoundingClientRect();
+    if (!root || !r) return false;
+    /* 窗口外（拖出板窗松手）→ 取消 */
+    if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) return false;
+    const el = document.elementFromPoint(cx, cy) as HTMLElement | null;
+    if (!el) return true;
+    if (
+      el.closest(
+        "[data-tauri-drag-region], .board-layers, .board-anntools, .board-notebar, .board-fontpop, .board-zoombar"
+      )
+    ) {
+      return false;
+    }
+    /* 压在节点或线上也不是空白（节点那条在 keyAt 已经先判过了，这里兜住"压在线上"） */
+    return !el.closest("[data-img], [data-note], [data-link], [data-link-end]");
+  };
+
+  /** 起手拉线。`mode = "reroute"` 时 `fromKey/fromSide` 是**不动的那一端**，
+   *  `re.end` 是被抓住要改挂的那一头。 */
+  const beginLink = (
+    e: React.MouseEvent,
+    mode: "new" | "reroute",
+    fromKey: number,
+    fromSide: LinkSide,
+    fromT: number | null,
+    re?: { lid: number; end: "a" | "b"; selfKey?: number }
+  ) => {
+    if (!boot?.board) return;
+    linking.current = {
+      mode,
+      lid: re?.lid,
+      end: re?.end,
+      fromKey,
+      fromSide,
+      fromT,
+      selfKey: re?.selfKey,
+      sx: e.clientX,
+      sy: e.clientY,
+      moved: false,
+      hot: null,
+      slide: null,
+    };
+    /* 拉线期间关掉所有旧线的命中带（`.picking`）—— 不关的话 `elementFromPoint`
+       会先打到线自己，落点永远判成"空白"。**直接改 class**，不走 React：
+       手势里不重渲染，靠渲染期的 className 表达式是改不掉的。 */
+    linksSvgRef.current?.classList.add("picking");
+    const from = boxOf(fromKey);
+
+    /** 把橡皮筋画到当前指针：远端用一个退化盒 + 对侧，线从源边框径直垂出去。
+     *  源端固定用**抓的那条边的中点**（起手手感，不跟着指针乱挑边）；
+     *  `OPPOSITE` 让远端控制柄朝源法线反方向外推，带子才不会在指针处打结。 */
+    const drawBand = (cx: number, cy: number) => {
+      const p = annPoint({ clientX: cx, clientY: cy });
+      const to: Box = { x: p.x, y: p.y, w: 0, h: 0 };
+      const spec = { aSide: fromSide, aT: 0.5, bSide: OPPOSITE[fromSide], bT: 0.5 };
+      const gm = linkGeom(from, to, spec);
+      bandRef.current?.setAttribute("d", gm.d);
+      /* 视口临时并上**橡皮筋自己的曲线盒**（含它的控制点）：带子整条都落在真实视口内，
+         不依赖"溢出绘制"那一层 —— 这条在拖拽期间的每一帧都要成立。 */
+      const svg = linksSvgRef.current;
+      if (svg) {
+        const bb = linkBBox(from, to, spec);
+        applyLinkViewport(
+          svg,
+          linkBoxOf(linksRef.current, [
+            p,
+            { x: bb.x, y: bb.y },
+            { x: bb.x + bb.w, y: bb.y + bb.h },
+          ])
+        );
+      }
+    };
+
+    /** 指针下那个节点的 key（图片正 / 便签负）；不在节点上 = null */
+    const keyAt = (cx: number, cy: number): number | null => {
+      const el = document.elementFromPoint(cx, cy) as HTMLElement | null;
+      const node = el?.closest<HTMLElement>("[data-img], [data-note]");
+      if (!node) return null;
+      return node.dataset.img != null ? Number(node.dataset.img) : -Number(node.dataset.note);
+    };
+
+    const onMove = (ev: MouseEvent) => {
+      const g = linking.current;
+      if (!g) return;
+      /* 自愈：按下的左键已经没了 = 这次交互其实早结束了（mouseup 被系统吃掉，
+         比如拖到窗口外松手）。照 `onMove` 里 pan/drag 的同一条教训，别让橡皮筋永久跟手。 */
+      if ((ev.buttons & 1) === 0) {
+        stop();
+        return;
+      }
+      if (!g.moved && Math.abs(ev.clientX - g.sx) + Math.abs(ev.clientY - g.sy) > 4) {
+        g.moved = true;
+      }
+      if (!g.moved) return;
+
+      /* ⓪ **沿边滑动**（只在改挂时）：指针还在"被抓端点原来那个节点"上 →
+         这一下是把锚点挪到另一条边 / 边上另一个位置，**不是换节点**。
+         必须在 `drawBand` / `keyAt` 之前分流：否则会被判成"改挂到自己"，
+         落定时把锚点重设成自动 —— 用户拖了半天反而回到最短位置。
+         反向也成立：一旦指针离开这个节点，`slide` 立刻清空，后续就是普通改挂。 */
+      if (g.mode === "reroute" && g.selfKey != null && g.lid != null) {
+        const p = annPoint({ clientX: ev.clientX, clientY: ev.clientY });
+        const boxSelf = boxOf(g.selfKey);
+        const boxFixed = boxOf(g.fromKey);
+        /* 16 画布单位余量：贴着边框外侧一点也算"在这个节点上"。
+           没有余量的话，手一抖出框 1px 就跳成改挂模式，线会在两种行为之间闪。 */
+        const near =
+          p.x >= boxSelf.x - 16 &&
+          p.x <= boxSelf.x + boxSelf.w + 16 &&
+          p.y >= boxSelf.y - 16 &&
+          p.y <= boxSelf.y + boxSelf.h + 16;
+        if (near) {
+          /* 角上两条边都命中时用"对方中心"决定朝哪边出：只影响角上那一下的手感，
+             不需要精确锚点，所以用盒子中心而不是真去解另一端（那里可能自己也是自动的）。 */
+          const fixedMid = { x: boxFixed.x + boxFixed.w / 2, y: boxFixed.y + boxFixed.h / 2 };
+          const e = fitAnchor(boxSelf, p, fixedMid);
+          g.slide = e;
+          if (g.hot != null) {
+            elOf(g.hot)?.classList.remove("link-hot");
+            g.hot = null;
+          }
+          const aBox = g.end === "a" ? boxSelf : boxFixed;
+          const bBox = g.end === "a" ? boxFixed : boxSelf;
+          const spec =
+            g.end === "a"
+              ? { aSide: e.side, aT: e.t, bSide: g.fromSide, bT: g.fromT }
+              : { aSide: g.fromSide, aT: g.fromT, bSide: e.side, bT: e.t };
+          const gm = linkGeom(aBox, bBox, spec);
+          const gEl = linksSvgRef.current?.querySelector(`[data-link-g="${g.lid}"]`);
+          if (gEl) {
+            gEl.querySelectorAll("path").forEach((q) => q.setAttribute("d", gm.d));
+            const da = gEl.querySelector('[data-link-end="a"]');
+            const db = gEl.querySelector('[data-link-end="b"]');
+            if (da) {
+              da.setAttribute("cx", String(gm.a.pt.x));
+              da.setAttribute("cy", String(gm.a.pt.y));
+            }
+            if (db) {
+              db.setAttribute("cx", String(gm.b.pt.x));
+              db.setAttribute("cy", String(gm.b.pt.y));
+            }
+          }
+          const svg = linksSvgRef.current;
+          if (svg) applyLinkViewport(svg, linkBoxOf(linksRef.current, [gm.a.pt, gm.b.pt]));
+          /* 滑动期间不画橡皮筋：线自己已经跟着手在动了 */
+          bandRef.current?.setAttribute("d", "");
+          return;
+        }
+        g.slide = null;
+      }
+
+      drawBand(ev.clientX, ev.clientY);
+      const key = keyAt(ev.clientX, ev.clientY);
+      const want = key != null && key !== g.fromKey ? key : null;
+      if (want !== g.hot) {
+        if (g.hot != null) elOf(g.hot)?.classList.remove("link-hot");
+        if (want != null) elOf(want)?.classList.add("link-hot");
+        g.hot = want;
+      }
+    };
+
+    const onUp = (ev: MouseEvent) => {
+      const g = linking.current;
+      if (!g) return;
+      const moved = g.moved;
+      /* ⚠ **先取落点，再收尾**。`stop()` 会把 `.picking` 摘掉（旧线的命中带恢复吃鼠标），
+         之后再 `elementFromPoint` 就可能打到一条**横穿目标节点**的线 —— 那时 `keyAt`
+         返回 null、`blankAt` 也判成"不是空白"，一次正常的连线就变成"取消"了。
+         线是压在图片上面的（band 3 > 图片），所以这个场景很常见，不是边角情况。 */
+      const key = keyAt(ev.clientX, ev.clientY);
+      const blank = blankAt(ev.clientX, ev.clientY);
+      /* `slide` 必须在 `stop()` **之前**取走：`stop` 会把 `linking.current` 置空 */
+      const slide = g.slide;
+      stop();
+      /* 按下没动就松手 = 取消。点一下拉线点不该凭空多出一条线 */
+      if (!moved) return;
+      /* ① 沿边滑动：这一下没离开原节点 → 只改锚点位置，节点不变、lid 不变 */
+      if (slide != null && g.mode === "reroute" && g.lid != null && g.selfKey != null) {
+        void commitLink(
+          g.lid,
+          g.end ?? "b",
+          g.selfKey,
+          slide.side,
+          slide.t,
+          g.fromKey,
+          g.fromSide,
+          g.fromT
+        );
+        return;
+      }
+      const target = key != null && key !== g.fromKey ? key : null;
+      if (target != null) {
+        /* ② 落到另一个节点：**两端全部交给几何算最短**（`null` = 自动）。
+             用户从哪条边拉出来只是起手动作，落定后要自动收敛到最近的那一对锚点 ——
+             就算它们是两个斜对角的角。不动的那一端保持原样（改挂时可能是手动钉过的）。
+             这里的 `"r"` 是占位：`null` 的端不读 side。 */
+        const movingEnd: "a" | "b" = g.mode === "reroute" ? (g.end ?? "a") : "b";
+        void commitLink(
+          g.mode === "reroute" ? (g.lid ?? null) : null,
+          movingEnd,
+          target,
+          "r",
+          null,
+          g.fromKey,
+          g.fromSide,
+          g.fromT
+        );
+        return;
+      }
+      /* ③ 落自己身上：取消（R7 不许自连）。
+            这里给一句提示而不是静默取消 —— 否则用户只会觉得"拖了半天没反应"；
+            顺带让 `board.link_err_self` 这个键落到实处（原先三份语言包都加了却没人用，
+            等于死键，QA 提过）。注意：**不建线也不建框**，AC-04 仍然成立。
+            新建线时"落自己身上"必须是**取消**：用户想连的是另一个节点，不是自己。 */
+      if (key != null) {
+        setHint({ text: t("board.link_err_self"), bad: true });
+        return;
+      }
+      /* ④ 落在节点以外、但也不是画布空白（面板 / 工具条 / 画布外）：取消 */
+      if (!blank) return;
+      /* ⑤ 改挂落空白 = **放弃这一次改挂**，线保持原样。
+            两条路在这里分叉 —— 改挂绝不会走到下面"建框"那段去。 */
+      if (g.mode === "reroute") return;
+      /* ⑥ 新建落空白 → 原地建一个文字框并立刻进入输入态，线连到新框。
+            锚点同样两端全自动：新框刚建出来还没量过字框，先让它自己收敛到最近点对，
+            等 `addNoteAt` 量完尺寸、线会跟着盒子自己挪到正确位置（几何是每帧现算的）。 */
+      const p = annPoint(ev);
+      void (async () => {
+        /* 落点 = 新框的**左上角**：`addNoteAt` 收的是中心点（和 `T` 新建同一份语义），
+           所以把中心往右下偏半个初始尺寸。 */
+        const nid = await addNoteAt(p.x + NOTE_W / 2, p.y + NOTE_H / 2);
+        if (nid == null) return;
+        void commitLink(null, "b", -nid, "r", null, g.fromKey, g.fromSide, g.fromT);
+      })();
+    };
+
+    /** 收尾：摘高亮、清橡皮筋、恢复命中带、摘监听（幂等，重复调用无害）。
+     *  返回类型**显式写死**：`stop` 与 `onMove` 互相引用，不标就会各自推成 any。 */
+    const stop: () => void = () => {
+      const g = linking.current;
+      if (g?.hot != null) elOf(g.hot)?.classList.remove("link-hot");
+      linking.current = null;
+      linksSvgRef.current?.classList.remove("picking");
+      bandRef.current?.setAttribute("d", "");
+      /* 视口退回"只框住真实端点"：拉线期间它是被指针撑大的 */
+      const svg = linksSvgRef.current;
+      if (svg) applyLinkViewport(svg, linkBoxOf(linksRef.current));
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", stop);
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    /* 窗口失焦也收尾（**取消**，不提交）：用户没松手就离开，多半是不想要了 */
+    window.addEventListener("blur", stop);
+  };
 
   const onDown = (e: React.MouseEvent) => {
     if (e.button === 2) return; // 右键交给菜单
@@ -1749,6 +2648,9 @@ export function Board() {
         if (hit) {
           annSelRef.current = hit.aid;
           setAnnSel(hit.aid);
+          /* 反向互斥：标注被选中时把关联线的选中退掉，否则线仍显示加粗 + 两个端点圆点，
+             用户会看到"两个东西同时被选中"，而 `Delete` 实际先删标注。 */
+          selectLink(null);
           annBeginMove(e, hit);
           e.preventDefault();
           return;
@@ -1768,6 +2670,50 @@ export function Board() {
       } else {
         e.preventDefault();
         annBegin(e);
+        return;
+      }
+    }
+
+    /* ---------------- 关联线（AM-0008） ----------------
+       **必须排在 `(noteEl || cell)` 之前**：拉线点长在图片/便签**里面**，
+       晚一步就被拖图分支吃掉了（按下变成"拖这张图"）。
+       也必须排在"空白处左键拉蓝框"之前，否则点线 = 清选区 + 拉选框。 */
+    if (e.button === 0) {
+      /* ① 拉线点：从节点边框上按下 → 起一条新线 */
+      const dot = t.closest<HTMLElement>("[data-link-dot]");
+      if (dot) {
+        e.preventDefault();
+        /* 新建：源端位置传 `null` = 自动。抓的那条边只决定橡皮筋起手方向，
+           落定后两端都交给几何挑最短（用户要的"自动收敛到角对角"）。 */
+        beginLink(e, "new", Number(dot.dataset.linkKey), dot.dataset.linkSide as LinkSide, null);
+        return;
+      }
+      /* ② 改挂端点：选中线之后才出现的两个圆点，抓住哪一头就改哪一头 */
+      const end = t.closest<HTMLElement>("[data-link-end]");
+      if (end) {
+        const L = linksRef.current.find((x) => x.lid === Number(end.dataset.lid));
+        if (L) {
+          e.preventDefault();
+          const moving: "a" | "b" = end.dataset.linkEnd === "a" ? "a" : "b";
+          /* 橡皮筋从**不动的那一端**出发；`selfKey` 记下"被抓端点原本挂在哪个节点"，
+             用来区分"沿边滑锚点"和"拖到别的节点改挂"这两件事。 */
+          const fixedIsB = moving === "a";
+          beginLink(
+            e,
+            "reroute",
+            fixedIsB ? L.bKey : L.aKey,
+            fixedIsB ? L.bSide : L.aSide,
+            fixedIsB ? L.bT : L.aT,
+            { lid: L.lid, end: moving, selfKey: fixedIsB ? L.aKey : L.bKey }
+          );
+          return;
+        }
+      }
+      /* ③ 线本体：点一下 = 选中（之后 Delete 或右键都能删） */
+      const line = t.closest<HTMLElement>("[data-link]");
+      if (line) {
+        e.preventDefault();
+        selectLink(Number(line.dataset.link));
         return;
       }
     }
@@ -1811,6 +2757,13 @@ export function Board() {
 
     if ((noteEl || cell) && e.button === 0) {
       const key = noteEl ? -Number(noteEl.dataset.note) : Number(cell!.dataset.img);
+      /* 互斥的**另一半**（QA Bug-1）：按下任何一个节点（含下面的 Ctrl/⌘ 加减选）都表示
+         "用户现在关注的是节点"，必须把关联线的选中退掉。
+         少了这一句就是：点线 → 点图片 → 线还亮着、两个端点圆点还在，看着像两样同时选中；
+         而 `Delete` 是**固定优先级**（标注 → 线），此时按一下会静默删掉那条线 ——
+         用户以为在选图片，实际丢了一条只能重画的关系。`selectLink(null)` 传 null 时只做
+         `linkSelRef = null` + 清线态就 return，**不动节点选区**，所以放在 Ctrl 分支之前是安全的。 */
+      selectLink(null);
       /* Ctrl / ⌘ = 加选减选（Shift 让给"拖窗口"了，见 `onDown` 开头）。**这一下不启动拖动** ——
          想多选却手一抖把它拖走，是这类画布最常见的怨气来源。 */
       if (e.ctrlKey || e.metaKey) {
@@ -1885,6 +2838,9 @@ export function Board() {
       /* 框选：起点记在屏幕坐标里，命中判定时再换算回画布坐标。
          **加选改成 Ctrl/⌘**：Shift 已经被"拖窗口"占走（同 Adobe 系里 Shift 是加选，
          但这里窗口没有别的手势能挪，取舍在 owner 那边定了）。 */
+      /* 拉框 = 选节点（QA Bug-1 的第二个入口）：同样要退掉线的选中，
+         否则框完一片图，那条线还保持着选中态，`Delete` 会先删线。 */
+      selectLink(null);
       marq.current = { sx: e.clientX, sy: e.clientY, add: e.ctrlKey || e.metaKey, active: false };
       if (!marq.current.add && selRef.current.size) {
         selRef.current = new Set();
@@ -2092,17 +3048,39 @@ export function Board() {
         if (!e.repeat) void (e.shiftKey ? doUngroup() : doGroup());
         return;
       }
-      /* Ctrl+Z / Ctrl+Shift+Z = 标注的撤销 / 重做（只在工具条开着时接管：
-         板本身没有别的撤销语义，抢走 Ctrl+Z 不会影响别处）。 */
+      /* Ctrl+Z / Ctrl+Shift+Z：**标注优先** —— 工具条开着时它有自己的笔画级历史。
+         没开工具条才落到板级撤销（只撤删除，见 `undoLast`）。
+         两套历史不能混：标注的 redo 栈和板的删除栈语义完全不同，混用会出现
+         "撤销掉一条线、重做却没反应"这种说不清的状态。 */
       if (annOpen && mod && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (!e.repeat) (e.shiftKey ? annRedoStep : annUndoStep)();
+        return;
+      }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (!e.repeat) undoLast();
         return;
       }
       /* Delete / Backspace = 删掉选中的那层标注 */
       if (annSelRef.current != null && (e.key === "Delete" || e.key === "Backspace")) {
         e.preventDefault();
         if (!e.repeat) annRemove(annSelRef.current);
+        return;
+      }
+      /* Delete / Backspace = 删掉选中的那条关联线（三种删法的第 ① 种）。
+         放在标注之后：两套选中在 `selectLink` / 点击时互斥，谁也不会同时为真。 */
+      if (linkSelRef.current != null && (e.key === "Delete" || e.key === "Backspace")) {
+        e.preventDefault();
+        if (!e.repeat) delLink(linkSelRef.current);
+        return;
+      }
+      /* Delete / Backspace = 删掉选中的图片 / 文字框（owner 2026-12-05）。
+         排在标注与线之后：那两套选中与节点选区互斥，不会同时为真。
+         图片是"移出这块板"而不是删文件 —— 见 `removeImages`。 */
+      if ((e.key === "Delete" || e.key === "Backspace") && selRef.current.size > 0) {
+        e.preventDefault();
+        if (!e.repeat) deleteSelected();
         return;
       }
       if (e.key === "Escape") {
@@ -2118,6 +3096,13 @@ export function Board() {
         if (annSelRef.current != null) {
           annSelRef.current = null;
           setAnnSel(null);
+          return;
+        }
+        /* 关联线的选中紧跟着标注退：它比「选区」更临时 ——
+           放在选区之后的话，用户按 Esc 会先看到整片选区消失，以为线根本没选上。 */
+        if (linkSelRef.current != null) {
+          linkSelRef.current = null;
+          setLinkSel(null);
           return;
         }
         if (annOpen) {
@@ -2164,6 +3149,9 @@ export function Board() {
     annRedoStep,
     annUndoStep,
     annRemove,
+    delLink,
+    deleteSelected,
+    undoLast,
   ]);
 
   /* ---------------- 菜单 ---------------- */
@@ -2191,6 +3179,30 @@ export function Board() {
   };
 
   const menuItems: CtxItem[] = useMemo(() => {
+    /* 关联线的菜单（必须先判）：删线（三种删法里的第 ② 种）+ 恢复自动最短连接。
+       标题用 `board.link_menu_title`，别跟标注/便签混在一起。 */
+    if (menu?.link != null) {
+      const lid = menu.link;
+      const L = links.find((x) => x.lid === lid);
+      /* 两端都已经是自动的，就没有"恢复"可做 —— 置灰而不是藏起来：
+         藏起来会让用户以为这个能力不存在。 */
+      const isAuto = L != null && L.aT == null && L.bT == null;
+      return [
+        { kind: "heading", label: t("board.link_menu_title") },
+        {
+          label: t("board.link_menu_auto"),
+          icon: "link",
+          disabled: isAuto,
+          action: () => resetLinkAuto(lid),
+        },
+        {
+          label: t("board.link_menu_del"),
+          icon: "trash",
+          danger: true,
+          action: () => delLink(lid),
+        },
+      ];
+    }
     /* 标注层的菜单：调层级 / 删掉（右键画布上那一层，或图层面板里那一行） */
     if (menu?.ann != null) {
       const aid = menu.ann;
@@ -2301,6 +3313,16 @@ export function Board() {
         action: () => void source.reveal(it.path).catch(() => {}),
       },
       { kind: "separator" },
+      /* 从这块板移除（= 摘标签，**文件不动**）。和 Delete 键同一个实现，
+         右键这条只是给"不知道可以按 Delete"的人一个入口 —— 删除类操作
+         在右键菜单里缺席会让人以为这软件不支持删。 */
+      {
+        label: t("board.menu_remove_asset"),
+        icon: "trash",
+        danger: true,
+        action: () => removeImages([it.id]),
+      },
+      { kind: "separator" },
       /* 图上的右键也给这条入口：用户大多是先在图上点右键 */
       {
         label: annOpen ? tr("board.ann.close") : tr("board.ann.open"),
@@ -2334,6 +3356,11 @@ export function Board() {
     annLayers,
     annMoveZ,
     annRemove,
+    delLink,
+    /* 菜单里"恢复自动最短连接"的置灰状态要跟着线走：拖过端点后必须立刻可点 */
+    links,
+    resetLinkAuto,
+    removeImages,
   ]);
 
   if (!boot) {
@@ -2341,6 +3368,35 @@ export function Board() {
   }
 
   const shown = items.filter((it) => vis.has(it.id));
+  /* 关联线只画"两端都还在这块板上"的那些（AC-07：删掉节点后不许留悬空线）。
+     **成员判定用 `items`，几何取盒才用 `pos` —— 这两件事必须分开**。三种集合各不是一回事：
+       · `items`（boot 注入 + 粘贴/加入时追加）= **这块板的成员集** → 判成员只认它；
+       · `shown = items.filter(vis.has)`（= 视口内的子集）→ **不能用**：图片滚出视口时
+         整条线会跟着消失，平移画布时线一段段闪掉再闪回来（`MARGIN=600` 只是把闪的位置
+         挪到看不见处，不是解决）；
+       · `pos` = `boardLayout` 全量回灌，**含摘掉 tag 的历史 gid** → **更不能用来判成员**：
+         两端都能在 `pos` 里查到盒子、而那张图根本不在板上，画出来就是"通向画布原点的
+         鬼线"（`at()` 对未知 key 还会兜底成 {0,0,CW,CW}）。
+     便签不做虚拟化，`notes` 就是全部便签。改动这一段前请先把上面三条读完。 */
+  const nodeKeySet = new Set<number>([...items.map((i) => i.id), ...notes.map((n) => -n.nid)]);
+  const liveLinks = links.filter((L) => nodeKeySet.has(L.aKey) && nodeKeySet.has(L.bKey));
+  /* SVG 的视口 = 这些线的包围盒（详见 `linkBoxOf` 上的说明：交互内容必须落在真实视口里） */
+  const lbox = linkBoxOf(liveLinks);
+  /* **反向入边高亮**：只亮"指向当前选中节点"的线 —— `bKey` 是箭头那一端，所以命中 `bKey`
+     恰好等于"另外的元素连过来的"。反向的（这个节点连出去的，`aKey` 命中）不亮，
+     这就是用户要的"单方向"。
+     多条入边用不同颜色区分（同一节点自己的入边按 lid 升序取色，重开板颜色不会乱跳）。
+     不用 `useMemo`：只是一次 O(线数) 遍历，比多一个 hook 的依赖维护更划算。 */
+  const hotIn = new Map<number, number>();
+  if (sel.size > 0) {
+    let n = 0;
+    for (const L of liveLinks) {
+      if (sel.has(L.bKey)) {
+        hotIn.set(L.lid, (n % HOT_COLORS) + 1);
+        n += 1;
+      }
+    }
+  }
   /** 图层面板的行：**图片 + 文字**，按画布上的视觉顺序（先上后下、同一行从左到右）排。
    *  以前只列图片 —— 文字便签在板上却不在图层里，找起来只能靠眼睛扫画布。 */
   const layerRows = useMemo(() => {
@@ -2467,7 +3523,9 @@ export function Board() {
   return (
     <div
       ref={rootRef}
-      className={`board-root ${annOpen && annTool !== "select" ? "annotating" : ""}`}
+      className={`board-root ${annOpen && annTool !== "select" ? "annotating" : ""} ${
+        maxed ? "is-maxed" : ""
+      }`}
       onMouseDown={onDown}
       onDoubleClick={(e) => {
         const t = e.target as HTMLElement;
@@ -2493,6 +3551,12 @@ export function Board() {
         /* 图层面板里的行也能右键：图片用"这张图"的菜单，文字行用便签菜单（改字/删掉） */
         const layer = t.closest<HTMLElement>("[data-layer]");
         const layerNote = t.closest<HTMLElement>("[data-layer-note]");
+        /* 关联线：命中带（data-link）或改挂端点（data-link-end + data-lid） */
+        const linkEl =
+          t.closest<HTMLElement>("[data-link]") ?? t.closest<HTMLElement>("[data-link-end]");
+        /* 右键一条线先把它选中：菜单里只有"删除这条关联线"一项，
+           不选中的话几条线交叉时用户根本分不清删的是哪一条。 */
+        if (linkEl) selectLink(Number(linkEl.dataset.link ?? linkEl.dataset.lid));
         if (!cell && !note && !annEl && !annRow && t.closest(".board-layers") && !layer && !layerNote) {
           // 面板空白处：没有可作用于的对象，直接不弹（否则会弹出"画布"菜单，语义是错的）
           setMenu(null);
@@ -2512,6 +3576,8 @@ export function Board() {
             : annRow
               ? Number(annRow.dataset.annRow)
               : undefined,
+          /* 关联线：命中带（`data-link`）或改挂端点（`data-link-end` + `data-lid`）都算 */
+          link: linkEl ? Number(linkEl.dataset.link ?? linkEl.dataset.lid) : undefined,
         });
       }}
     >
@@ -2573,6 +3639,19 @@ export function Board() {
                 </>
               )}
               <span className="board-handle" data-handle title={t("board.handle_resize")} />
+              {/* 拉线点（AM-0008）：这张图被选中/悬停时贴着四条边框露出 4 个点。
+                  显隐由 CSS `.board-cell.on .board-linkdot` 管，这里只管挂上去。 */}
+              {active === it.id &&
+                SIDES.map((s) => (
+                  <span
+                    key={s}
+                    className="board-linkdot"
+                    data-link-dot=""
+                    data-link-key={it.id}
+                    data-link-side={s}
+                    title={t("board.link_dot")}
+                  />
+                ))}
             </div>
           );
         })}
@@ -2594,6 +3673,121 @@ export function Board() {
             <AnnLayerView layer={l} zoom={zoom} />
           </div>
         ))}
+
+        {/* 关联线（AM-0008）：band 3 的**新成员，排在标注之后** ——
+            压住图片（z≤3 且更早进 DOM）与标注（同 z、更早进 DOM），仍被便签（z=4）压住。
+            视口（viewBox + 尺寸）由 `lbox` 给出，两者**同值** → 缩放比恒为 1、纯平移，
+            子元素坐标仍是画布单位，箭头/线宽/命中带宽度全都跟画布一起缩放（一个口径）。
+            为什么不用 CSS 里那个 0×0 视口：0×0 的 SVG 绘制还能靠 `overflow: visible` 溢出，
+            但**命中测试过不了视口边界检查** —— 线的命中带和改挂圆点就点不中（AC-06 失效）。 */}
+        <svg
+          ref={linksSvgRef}
+          className="board-links"
+          viewBox={lbox.w > 0 ? `${lbox.minX} ${lbox.minY} ${lbox.w} ${lbox.h}` : undefined}
+          style={{ left: lbox.minX, top: lbox.minY, width: lbox.w, height: lbox.h }}
+        >
+          <defs>
+            {/* 箭头：`markerUnits="userSpaceOnUse"` + 画布单位 → 跟着画布一起缩放，
+                和线宽同一套口径（这正是 T02 拒绝 non-scaling-stroke 的原因）。
+                `fill` 用 CSS 而不是 presentation attribute：`var()` 在属性里不生效。 */}
+            <marker
+              id="am-link-arrow"
+              viewBox="0 0 10 10"
+              refX="10"
+              refY="5"
+              markerWidth="10"
+              markerHeight="10"
+              markerUnits="userSpaceOnUse"
+              orient="auto"
+            >
+              <path d="M 0 0 L 10 5 L 0 10 z" style={{ fill: "var(--accent)" }} />
+            </marker>
+            {/* 高亮箭头：一条入边一种颜色，箭头的 `fill` 必须跟着换 ——
+                只给线改色、箭头还留着 accent 蓝，会像"两根线接在一起"。
+                按色号预生成，避免每条高亮线各自塞一个 `<defs>`。 */}
+            {Array.from({ length: HOT_COLORS }, (_, i) => (
+              <marker
+                key={i}
+                id={`am-link-arrow-h${i + 1}`}
+                viewBox="0 0 10 10"
+                refX="10"
+                refY="5"
+                markerWidth="10"
+                markerHeight="10"
+                markerUnits="userSpaceOnUse"
+                orient="auto"
+              >
+                <path d="M 0 0 L 10 5 L 0 10 z" style={{ fill: `var(--link-hot-${i + 1})` }} />
+              </marker>
+            ))}
+          </defs>
+          {liveLinks.map((L) => {
+            /* 两端锚点**由几何层解析**（自动端可能落在角上），渲染只消费结果：
+               `A / B` 是端点圆点的位置，`c.d` 是路径。三个数必须同一份 `linkGeom` 出。 */
+            const c = linkGeom(boxOf(L.aKey), boxOf(L.bKey), L);
+            const A = c.a.pt;
+            const B = c.b.pt;
+            const on = linkSel === L.lid;
+            const hot = hotIn.get(L.lid);
+            return (
+              <g
+                key={L.lid}
+                data-link-g={L.lid}
+                /* 双击线不许落到外层的「打开贴图 / 整体 fit」上 */
+                onDoubleClick={(e) => e.stopPropagation()}
+              >
+                <path
+                  className={`board-link ${on ? "on" : ""} ${hot ? "in-hot" : ""}`}
+                  d={c.d}
+                  markerEnd={hot ? `url(#am-link-arrow-h${hot})` : "url(#am-link-arrow)"}
+                  /* 颜色写在 inline style 上（不是 class）：一条入边一种色，class 做不到按条区分 */
+                  style={hot ? { stroke: `var(--link-hot-${hot})` } : undefined}
+                />
+                {/* 透明命中带（12 画布单位）：线本身只有 1.6 宽，点不中 */}
+                <path className="board-link-hit" data-link={L.lid} d={c.d} />
+                {on && (
+                  <>
+                    {/* 改挂端点（R5 第 ③ 条路）：抓住哪一个就改哪一头。
+                        `pointerEvents="all"`：SVG 根的 none 是继承的，这里要显式打开。
+                        **颜色 = 这一端是不是被用户钉住的**：紫 = 自动（跟着最短连线走），
+                        黄 = 手动（`aT/bT` 有值，拖过）。用户不用右键就能看出当前状态，
+                        也才知道"再拖一下"和"恢复自动"分别会改变什么。 */}
+                    <circle
+                      data-link-end="a"
+                      data-lid={L.lid}
+                      cx={A.x}
+                      cy={A.y}
+                      r={5}
+                      strokeWidth={1.5}
+                      pointerEvents="all"
+                      style={{
+                        fill: L.aT == null ? "var(--accent)" : "var(--link-hot-3)",
+                        stroke: "var(--canvas)",
+                        cursor: "grab",
+                      }}
+                    />
+                    <circle
+                      data-link-end="b"
+                      data-lid={L.lid}
+                      cx={B.x}
+                      cy={B.y}
+                      r={5}
+                      strokeWidth={1.5}
+                      pointerEvents="all"
+                      style={{
+                        fill: L.bT == null ? "var(--accent)" : "var(--link-hot-3)",
+                        stroke: "var(--canvas)",
+                        cursor: "grab",
+                      }}
+                    />
+                  </>
+                )}
+              </g>
+            );
+          })}
+          {/* 拉线时的橡皮筋：每帧只 `setAttribute("d")`，不走 React；平时 d 为空 = 什么都不画 */}
+          <path ref={bandRef} className="board-link band" d="" />
+        </svg>
 
         {/* 正在拖的那一笔：一块临时画布，每帧只改它的 style（不走 React） */}
         <canvas ref={annLiveRef} className="board-ann board-ann-live" />
@@ -2684,7 +3878,21 @@ export function Board() {
               )}
               {/* 缩放手柄：编辑时藏起来（用户只要一根光标，不要任何框/角标） */}
               {!editing && (
-                <span className="board-handle" data-handle title={t("board.note_handle")} />
+                <>
+                  <span className="board-handle" data-handle title={t("board.note_handle")} />
+                  {/* 拉线点：编辑态一律不露（A4：编辑时只留光标）。
+                      `!editing` 与 CSS 里那条 `.board-note.editing .board-linkdot` 是双保险。 */}
+                  {SIDES.map((s) => (
+                    <span
+                      key={s}
+                      className="board-linkdot"
+                      data-link-dot=""
+                      data-link-key={-n.nid}
+                      data-link-side={s}
+                      title={t("board.link_dot")}
+                    />
+                  ))}
+                </>
               )}
             </div>
           );
@@ -2739,6 +3947,8 @@ export function Board() {
                     onClick={() => {
                       annSelRef.current = l.aid;
                       setAnnSel(l.aid);
+                      /* 和画布上点标注同一条：选中标注就退掉线的选中（否则两条路表现不一致） */
+                      selectLink(null);
                       focusBox({ x: l.x, y: l.y, w: l.w, h: l.h });
                     }}
                   >
@@ -2796,6 +4006,8 @@ export function Board() {
                       const n = new Set([it.id]);
                       selRef.current = n;
                       setSel(n);
+                      /* 从图层面板选节点也是"选节点"：同样退掉线的选中（和画布上点图一个口径） */
+                      selectLink(null);
                       focusAt(it.id);
                     }}
                   >
@@ -2823,6 +4035,8 @@ export function Board() {
                     const s = new Set([-n.nid]);
                     selRef.current = s;
                     setSel(s);
+                    /* 同上：面板里选文字框也是选节点 */
+                    selectLink(null);
                     focusAt(-n.nid);
                   }}
                   onDoubleClick={(e) => {
@@ -3213,7 +4427,10 @@ export function Board() {
           <button title={t("board.fit_tip")} onClick={fit}>
             <Maximize2 size={13} strokeWidth={1.8} />
           </button>
-          <span className="board-sep" />
+          {/* 置顶放在"三连"**左边、分隔线之前**：主界面（`Chrome.tsx` 的 `.titlebar-controls`）
+              的分组是「动作组 | 三连」，三连只有 − □ × 三颗。置顶是"窗口行为"而不是"窗口控制"，
+              放进去会让三连变成四颗，和图 2 对不上；放到动作组末尾则正好。
+              另一个原因是宽度：板窗默认只有 450px，多一条 `board-sep` 会把板名挤没。 */}
           <button
             title={
               boardTop
@@ -3229,9 +4446,50 @@ export function Board() {
               <PinOff size={13} strokeWidth={1.8} />
             )}
           </button>
-          {/* 收起（不是关）：hide() 到托盘，画布状态全留着；再从主窗点同一个标签就把这块板原样拉回来 */}
+          {/* 窗口三连：**顺序和图标照主界面标题栏**（`Chrome.tsx` 的 `.titlebar-controls`）——
+              最小化 `−` / 最大化 `□` / 关闭 `×`，三个挨着放最右。
+              以前这里是「最大化 → 最小化 → 关闭」，而且最小化用 `Minimize2`（四角向内），
+              和主界面那条横线不是一个图标语言，和所有 Windows 窗口的顺序也是反的。
+              图标改用**内联 svg**（不引 lucide）：只有这样线宽 / 尺寸才能和主界面逐像素一致，
+              lucide 的 13px 图标和这里 12×12 的 svg 混在一起，粗细对不上。
+              注意 `Maximize2` 是"画布 fit"（把图缩到刚好装下），**不是**这个 —— 别混。 */}
+          <span className="board-sep" />
           <button title={t("board.min_tip")} onClick={() => void source.boardHide()}>
-            <Minimize2 size={13} strokeWidth={1.8} />
+            <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden>
+              <path d="M2.5 6h7" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+            </svg>
+          </button>
+          <button
+            title={maxed ? t("board.restore_tip") : t("board.max_tip")}
+            onClick={() => void source.winToggleMax().catch(() => {})}
+          >
+            {maxed ? (
+              /* 还原：后面一个方框的右上两笔画出来，前面压一个完整的 —— 就是 Windows 还原键 */
+              <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden>
+                <path d="M4.2 3.2h4.6v4.6" fill="none" stroke="currentColor" strokeWidth="1.1" />
+                <rect
+                  x="3.2"
+                  y="4.2"
+                  width="4.6"
+                  height="4.6"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.1"
+                />
+              </svg>
+            ) : (
+              <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden>
+                <rect
+                  x="2.5"
+                  y="2.5"
+                  width="7"
+                  height="7"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.1"
+                />
+              </svg>
+            )}
           </button>
           <button title={t("board.close_tip")} onClick={() => void source.boardClose()}>
             <X size={13} strokeWidth={1.8} />

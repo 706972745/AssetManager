@@ -126,12 +126,29 @@ const BOARD: &[&str] = &[
     "am_board_hide",
     "am_board_is_top",
     "am_board_layout",
+    "am_board_link_del",
+    "am_board_link_put",
+    "am_board_links",
     "am_board_note_del",
     "am_board_note_put",
     "am_board_notes",
     "am_board_paste",
     "am_board_place",
     "am_board_top",
+    /* 板上的 `Delete` = "把这张**从这块板移除**"（绝不删文件），三种板的成员关系各是
+       另一套表，所以三条命令都得放行：
+         · 标签板 → `am_untag_assets`（+ 撤销用的 `am_tag_assets`）；
+         · 分组板 → `am_coll_remove`（+ 撤销用的 `am_coll_add`）；
+         · 快照板 → `am_snapshot_remove_assets`（+ 撤销用的 `am_snapshot_add`）。
+       漏登记不是"报错"，是**整个删除链路静默失效**：前端已经把图从画布上摘掉、
+       后端这一下被拒，重开板又回来了 —— 用户看到的就是"删不掉"。
+       （这六条连同 `tools/ipc_allowlist.mjs --check` 一起补的，别手改单条。） */
+    "am_coll_add",
+    "am_coll_remove",
+    "am_snapshot_add",
+    "am_snapshot_remove_assets",
+    "am_tag_assets",
+    "am_untag_assets",
     "am_coll_paste",
     "am_open_path",
     "am_peek_copy_file",
@@ -140,7 +157,11 @@ const BOARD: &[&str] = &[
     "am_save_as",
     "am_snapshot_paste",
     "am_system_fonts",
+    "am_toggle_max",
     "am_ui_prefs_get",
+    /* 板窗标题栏的「最大化 / 还原」按钮读当前状态用（`am_toggle_max` 本身早就在主窗用，
+       但板窗要单独放行 —— 白名单是按窗口 label 分表的）。 */
+    "am_win_maxed",
 ];
 
 /// 截图覆盖层（label `snip`）
@@ -367,6 +388,27 @@ mod tests {
         }
         for cmd in SPLASH {
             assert_eq!(verdict("splash", cmd), Verdict::Allow, "splash 应放行 {cmd}");
+        }
+    }
+
+    /// 板上 `Delete` = "从这块板移除"。三条成员关系各一条命令，**漏一条就静默失效**
+    /// （前端已经把图从画布摘掉、后端这一下被拒，重开板又回来）。这条测试只钉"放行"，
+    /// 不钉具体实现 —— 换表也不该把这条路再堵上。
+    #[test]
+    fn board_can_take_a_tile_off_every_kind_of_board() {
+        for cmd in [
+            "am_untag_assets",
+            "am_tag_assets",
+            "am_coll_remove",
+            "am_coll_add",
+            "am_snapshot_remove_assets",
+            "am_snapshot_add",
+        ] {
+            assert_eq!(
+                verdict("board-7", cmd),
+                Verdict::Allow,
+                "板窗被拒 {cmd} = 板上 Delete 静默失效"
+            );
         }
     }
 

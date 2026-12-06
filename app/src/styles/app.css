@@ -25,6 +25,18 @@
   overflow: hidden;
   isolation: isolate;
 }
+/* 最大化：圆角那四个角是**透明像素**（窗口本身 transparent），铺满屏幕后四角会露出桌面。
+   直角以后四条边直接贴到屏幕边缘 —— 这就是 owner 报的"四周没填补完全"。
+   边框**也一起归零**（owner 2026-12-05 21:15 追加）：那是"主界面边框"设置项，
+   平时用来给悬浮窗一圈轮廓；铺满屏幕时它反而成了四条压在屏幕边缘的线，视觉上是多余的。
+   只改 `border-width` 而不是 `border: none` —— 颜色/样式留在声明里，
+   还原（去掉 `is-maxed`）时能立刻回到用户设置的那一档，不需要 JS 再写一遍。
+   ⚠ 归零会让内容区四周各多出 1px（border-box 下盒尺寸不变）——
+   最大化时窗口尺寸本来就在重排，看不出来；别再为此加 padding 去找补。 */
+.app-frame.is-maxed {
+  border-radius: 0;
+  border-width: 0;
+}
 
 /* ---------------------------------------------------------------- 标题栏 */
 .titlebar {
@@ -6013,6 +6025,17 @@ body.board-body #root {
   z-index: 999;
   box-shadow: 0 0 3px 0 var(--shadow-color);
 }
+/* 最大化 = 铺满屏幕：把"阴影落点"那 3px 边距和 4px 圆角一起抹掉。
+   窗口已经是整屏了，外面**没有像素**能承载那圈紫阴影 —— 边距留着只会露出桌面，
+   就是 owner 截图里四周那一圈"没填满"。
+   `::after`（阴影层）一并隐藏：inset 归零后它会把 3px 紫雾画到屏幕边缘内侧。 */
+.board-root.is-maxed {
+  inset: 0;
+  border-radius: 0;
+}
+.board-root.is-maxed::after {
+  display: none;
+}
 .board-root.panning {
   cursor: grabbing;
 }
@@ -9737,7 +9760,8 @@ body.am-dragging * {
 /* ---------------- 画布上的标注层 ----------------
    插在图片与便签的 DOM 之间，z-index 与「置顶图」同为 3：同 z 时后出现的在上，
    所以标注恒压图片；便签是 4，恒在标注之上。
-   只有选择 / 橡皮工具开着时加 `.hit` 才吃鼠标 —— 画图时指针要能穿过这些层。 */
+   只有选择 / 橡皮工具开着时加 `.hit` 才吃鼠标 —— 画图时指针要能穿过这些层。
+   关联线是 band 3 的新成员，排在标注之后。 */
 .board-ann {
   position: absolute;
   z-index: 3;
@@ -9753,6 +9777,7 @@ body.am-dragging * {
   box-shadow: 0 0 0 1px var(--accent);
   background: rgba(167, 139, 250, 0.06);
 }
+
 .board-ann-cv {
   display: block;
   width: 100%;
@@ -9784,6 +9809,144 @@ body.am-dragging * {
       transparent 1px 11px
     ),
     rgba(20, 22, 28, 0.16);
+}
+
+/* 关联线（AM-0008）：节点之间的曲线 + 箭头。
+   band 3 的第三个成员（图片 < 标注 < **关联线** < 便签 4）。它与标注同 z-index，
+   靠**进 DOM 的顺序**压住标注 —— 所以 `Board.tsx` 里这个元素必须排在 `annLayers` 之后。
+   SVG 根和 `.board-canvas` 一样是 0×0 的"无边界"写法：坐标全按画布单位绝对铺出去，
+   `overflow: visible` 才能画到 0×0 视口之外（不写就整条线被裁没）。
+   描边**刻意不做** `vector-effect: non-scaling-stroke`：几何是画布单位，描边也必须跟着缩放，
+   否则"图放大了、线还细、箭头又按新比例算"就是两套口径。 */
+.board-links {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  display: block;
+  overflow: visible;
+  z-index: 3;
+  /* 平时不吃鼠标：只有线自己的命中带（.board-link-hit）把 pointer-events 打开 */
+  pointer-events: none;
+}
+/* 一条线的可见描边。颜色跟主题走（浅色主题下 --accent 自动换值，不写死色值） */
+.board-link {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.6;
+  opacity: 0.9;
+  /* 圆头：线是从锚点沿外法线离开边框的，圆头只会往框外鼓，不会压进节点内部 */
+  stroke-linecap: round;
+}
+/* 透明命中带：线本身只有 1.6 宽，直接点线几乎点不中。
+   用 `stroke` 而不是 `auto` 做命中区 —— 只有描边附近算命中，线围出的空白不拦鼠标 */
+.board-link-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 12;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+/* 选中：更粗 + 不透明（点线选中后按 Delete 删掉的那条路要有可见反馈） */
+.board-link.on {
+  stroke-width: 2.4;
+  opacity: 1;
+}
+/* 反向入边高亮：点击一个元素时，**指向它**的线（箭头那端 = bKey）亮起来。
+   颜色由渲染层按条内联写（`--link-hot-N`），这里只管"更粗 + 更实"。
+   两种"粗"要能同时叠加：`.on`（用户选中这条线）与 `.in-hot`（这条线连向选中节点）
+   可能同时成立 —— 所以后者不写 stroke，只覆盖宽度与不透明度，靠顺序取胜。 */
+.board-link.in-hot {
+  stroke-width: 3;
+  opacity: 1;
+}
+/* 命中带在线上方压着，鼠标划过时高亮线也别被"选中态"抢走视觉 —— 不加额外规则，
+   保持 2.4/3 的宽度差即可（3 > 2.4，高亮比选中更粗一档）。 */
+/* 拉线期间关掉**所有**旧线的命中带：此时要在 `elementFromPoint` 里找落点节点，
+   旧线如果还吃着鼠标就会自己挡住目标，落点永远判成"空白"→ 误新建文字框。 */
+.board-links.picking .board-link-hit {
+  pointer-events: none;
+}
+/* 拉线点：贴在节点边框外的小圆点，hover / 选中才露（A4：编辑态不露）。
+ *
+ * **尺寸随缩放反向补偿**：画布 `transform: scale(k)` 会把所有子元素一起缩，
+ * 8px 的点在 30% 缩放下只剩 2.4px —— 用户原话"视口太大时想精准拖出来很难"。
+ * 这里用 `calc(10px / var(--vp-k))` 换算成画布单位：`k` 越小、画布单位越大，
+ * 屏幕上的**视觉尺寸恒为 10px**（k=1 时就是 10px）。
+ * `--vp-k` 由 `applyVp()` 直接写在 `.board-canvas` 上，滚轮每帧同步，不走 React state。
+ * 拉线点不是 SVG，用不了 `vector-effect: non-scaling-stroke`，只能这样补偿。
+ *
+ * 定位也全部用 `--dot` 算，所以 `Board.tsx` 不再内联写偏移（`linkDotStyle` 已删）。
+ */
+.board-linkdot {
+  /* 三个数都由 `applyVp()` **算好带单位写进来**（`--vp-dot` / `--vp-ring` / `--vp-hit`），
+     CSS 这边只做乘法与"除以字面量"，不做 `calc(10px / var(--k))` 那种除法 ——
+     除数是 `var()` 的 calc 在老 WebView 上可能整体失效，宽度一失效点就直接不见了
+     （比尺寸不准严重得多）。默认值 = k 为 1 时的样子，首帧还没 applyVp 也不会错。 */
+  --dot: var(--vp-dot, 10px);
+  position: absolute;
+  z-index: 1;
+  width: var(--dot);
+  height: var(--dot);
+  border-radius: 50%;
+  background: var(--accent);
+  /* 一圈底板色的发丝环：浅色图 / 深色文字框上都看得清；
+     用 box-shadow 而不是 border —— border 会改盒模型，把点挤偏 1px。
+     环宽也要反向补偿，否则放大时环变粗 4 倍、缩小时整圈消失。 */
+  box-shadow: 0 0 0 var(--vp-ring, 1px) var(--canvas);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--t-quick, 120ms) ease;
+  cursor: crosshair;
+}
+/* 命中区：屏幕上固定 22px（视觉 10px + 两侧各 6px）。
+   缩到 20% 时 22px 仍然好点；而视觉点保持 10px，不会在画布上占一大坨。
+   视觉小、命中大，是这里唯一的取舍。 */
+.board-linkdot::before {
+  content: "";
+  position: absolute;
+  inset: var(--vp-hit, -6px);
+  border-radius: 50%;
+}
+/* 四条边的偏移：点**贴边且压住半个身位**（`--dot / -2`），视觉上像长在框线上。
+   用属性选择器而不是内联 style —— 尺寸是 `calc(10px / k)`，内联就得在 JS 里再算一遍 k，
+   两份口径迟早对不上。`data-link-side` 由渲染层写，本来就是这四个值。 */
+.board-linkdot[data-link-side="l"] {
+  left: calc(var(--dot) * -0.5);
+  top: calc(50% - var(--dot) * 0.5);
+}
+.board-linkdot[data-link-side="r"] {
+  right: calc(var(--dot) * -0.5);
+  top: calc(50% - var(--dot) * 0.5);
+}
+.board-linkdot[data-link-side="t"] {
+  left: calc(50% - var(--dot) * 0.5);
+  top: calc(var(--dot) * -0.5);
+}
+.board-linkdot[data-link-side="b"] {
+  left: calc(50% - var(--dot) * 0.5);
+  bottom: calc(var(--dot) * -0.5);
+}
+.board-cell.on .board-linkdot,
+.board-note:hover .board-linkdot,
+.board-note.sel .board-linkdot {
+  opacity: 1;
+  pointer-events: auto;
+}
+/* 便签编辑态一律不露拉线点（A4：编辑时只留光标）。
+   放在上面的显隐规则**之后**：`.board-note.sel` 与 `.editing` 可能同时成立，
+   同特异性靠书写顺序胜出，写前面就会被覆盖 */
+.board-note.editing .board-linkdot {
+  opacity: 0;
+  pointer-events: none;
+}
+/* 目标高亮：拉线时被瞄准的节点加一圈可见环。
+   用 `outline` 而不是加粗 `border` —— border 会改盒模型把节点挤动 1~2px，
+   落点判断跟着歪，而且原来贴好的图会跳一下。outline 不参与布局。 */
+.link-hot {
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
 }
 
 /* 文字工具的输入框：贴在画布上，跟着缩放走（字号是画布单位） */

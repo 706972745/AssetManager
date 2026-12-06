@@ -3328,6 +3328,40 @@ impl App {
         reg::board_ann_clear(&self.reg, board)
     }
 
+    /* ------ 灵感板关联线（AM-0008） ------ */
+
+    /// 一块板上的全部关联线（按 lid 升序）。几何不落库：控制点由两端盒子 + 侧向现算。
+    pub fn board_links(&self, board: &str) -> Result<Vec<reg::BoardLinkRow>, String> {
+        reg::board_links(&self.reg, board)
+    }
+
+    /// 落一条线：`lid = None` 新建（后端发号），`lid = Some` 改挂（同一行 UPSERT）。
+    ///
+    /// `a_t / b_t` 是锚点沿边位置：`None` = 这一端自动（最短连线），`Some(0..=1)` = 手动钉死。
+    /// 侧向解析放在这里（而不是命令层）：这样 `cargo test` 能直接测到 `LinkSide::parse`，
+    /// 命令层只管转发、一个判断都不做。
+    #[allow(clippy::too_many_arguments)]
+    pub fn board_link_put(
+        &self,
+        board: &str,
+        lid: Option<i64>,
+        a_key: i64,
+        a_side: &str,
+        a_t: Option<f64>,
+        b_key: i64,
+        b_side: &str,
+        b_t: Option<f64>,
+    ) -> Result<i64, String> {
+        let a_side = reg::LinkSide::parse(a_side)?;
+        let b_side = reg::LinkSide::parse(b_side)?;
+        reg::board_link_put(&self.reg, board, lid, a_key, a_side, a_t, b_key, b_side, b_t)
+    }
+
+    /// 删一条线。
+    pub fn board_link_del(&self, board: &str, lid: i64) -> Result<usize, String> {
+        reg::board_link_del(&self.reg, board, lid)
+    }
+
     /* ---------------- 分组（0.4.4 起每库一份） ----------------
        分组 = 用户自己攒的「一撮素材」。以前住在注册库、成员是**全局** asset id
        （一个分组能横跨几个库，切库时纹丝不动）；现在跟着库走，成员是本库 id。
@@ -3897,6 +3931,54 @@ impl App {
         Ok(n)
     }
 
+    /// 按**素材 gid** 从快照里移除（灵感板的 Delete 用）。
+    ///
+    /// 为什么不复用 `snapshot_remove`：它要的是内容哈希，而板上手里只有 gid。
+    /// 让前端先 `snapshot_resolve` 一遍再反查哈希，等于为了删一张图把整份快照
+    /// （几千条）全算一遍 —— 换算放这里，成本只有"这几张"。
+    ///
+    /// 哈希缺失时**现算并写回**，和 `snapshot_add_assets` 同一条路：新入库的行
+    /// `hash_x` 还是 NULL，不现算就匹配不上快照里那条（表现为"删了又回来了"）。
+    /// 哈希算不出来（文件被移走）就跳过 —— 删不掉比删错好。
+    pub fn snapshot_remove_assets(&mut self, id: i64, ids: &[i64]) -> Result<usize, String> {
+        let (home, home_local) = self.snap_split(id)?;
+        let home_id = home.id;
+        if reg::snapshot(&home.conn, home_local)?.is_none() {
+            return Err("这个快照已经不在了".to_string());
+        }
+        let mut hashes: Vec<String> = Vec::with_capacity(ids.len());
+        for &g in ids {
+            let (lib_id, local) = ungid(g);
+            let Some(l) = self.libs.iter().find(|l| l.id == lib_id) else {
+                continue;
+            };
+            let Some(a) = db::asset_by_id(&l.conn, local)? else {
+                continue;
+            };
+            let h = match db::asset_hash(&l.conn, local)? {
+                Some(h) if !h.is_empty() => h,
+                _ => match snapshot::hash_path(Path::new(&a.path)) {
+                    Ok(h) => {
+                        let _ = db::set_hash_only(&l.conn, local, &h);
+                        h
+                    }
+                    Err(_) => continue,
+                },
+            };
+            hashes.push(snapshot::hex(&h));
+        }
+        if hashes.is_empty() {
+            return Ok(0);
+        }
+        let l = self.lib(home_id)?;
+        let n = reg::snapshot_remove_items(&l.conn, home_local, &hashes)?;
+        self.snap_ids_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        Ok(n)
+    }
+
     /// 把一批素材加进快照。**身份是文件内容哈希**：算过的直接用，没算过的现算并写回
     /// `assets.hash_x`（顺手，下次查重也省事）。
     pub fn snapshot_add_assets(&mut self, snap: i64, ids: &[i64]) -> Result<SnapshotAdd, String> {
@@ -4221,6 +4303,9 @@ impl App {
                     "UPDATE board_items SET board = ?1 WHERE board = ?2",
                     rusqlite::params![format!("snap:{}", landed[0]), format!("snap:{}", row.id)],
                 );
+                /* 若将来把这段（或任何一处 `UPDATE ... SET board`）用于**板改名**，
+                   `board_links` 的 `board` 也必须一起改 —— 否则这块板上的关联线
+                   全部失联（线还在库里，但按新板名查不到）。 */
             }
         }
         let _ = self.reg.execute(
@@ -5214,6 +5299,44 @@ mod tests {
     }
 
     /* ---------------- 快照筛选 / 合并（0.1.18，P2.9） ---------------- */
+
+    /// 灵感板 Delete 的底层：**按素材 gid 从快照里摘一张**。
+    ///
+    /// 这条测试盯的是"换算"这一步：快照条目的身份是内容哈希，板上只有 gid，
+    /// `snapshot_remove_assets` 负责拿 gid 反查哈希再删。算错的表现用户看得见 ——
+    /// 板上按了 Delete，重开板那张又回来了。
+    #[test]
+    fn snapshot_remove_assets_takes_one_by_gid() {
+        let d = tmp("snap-remove-gid");
+        let lib = d.join("lib");
+        png_at(&lib.join("a.png"), 3, 3, 3);
+        png_at(&lib.join("b.png"), 6, 6, 6);
+
+        let mut app = App::open(d.join("data")).unwrap();
+        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
+        let ids: Vec<i64> = app
+            .list(&model::AssetQuery { limit: Some(50), ..Default::default() })
+            .unwrap()
+            .iter()
+            .map(|a| a.id)
+            .collect();
+        app.tag_assets(&ids, "参考").unwrap();
+
+        let snap = app.snapshot_create("板").unwrap();
+        assert_eq!(app.snapshot_add_tag(snap, "参考").unwrap().added, 2);
+
+        // 摘一张：只少这一条，另一条还在，文件一个都没动
+        assert_eq!(app.snapshot_remove_assets(snap, &[ids[0]]).unwrap(), 1);
+        let left: Vec<i64> = app.snapshot_gids(snap).unwrap();
+        assert_eq!(left, vec![ids[1]]);
+        assert!(lib.join("a.png").is_file() && lib.join("b.png").is_file(),
+                "摘快照条目不等于删文件");
+
+        // 不在快照里的 id：什么都不发生（也不能报错 —— 板上连按两下 Delete 就是这条路）
+        assert_eq!(app.snapshot_remove_assets(snap, &[ids[0]]).unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     /// 主列表按快照筛：只列快照里那几张，且**跨库**也对（哈希换算 + 拆库查询）。
     #[test]

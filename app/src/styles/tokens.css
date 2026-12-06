@@ -33,6 +33,15 @@
   --ui-line-hover: #9a9a94;
   --ui-hover: #1c1c1a;
   --ui-accent: #A78BFA;
+  /* 关联线「反向入边高亮」色板（点一个元素，指向它的线各自换色）。
+     **刻意避开紫色系**：`--accent` 就是紫的，第 N 条入边如果也是紫的，
+     用户分不清"这条是高亮"还是"这条是普通线"。六个色相彼此拉开，深色板面上都够亮。 */
+  --link-hot-1: #FF6B6B;
+  --link-hot-2: #2EC4B6;
+  --link-hot-3: #FFC93C;
+  --link-hot-4: #5FD37A;
+  --link-hot-5: #6FA8FF;
+  --link-hot-6: #FF9F45;
   --warning: #d4d4d8;
 
   /* 叠加档：**实色**（FontManager 2.2.x「纸墨体系」的最终值，app.css:8420）。
@@ -205,6 +214,13 @@ html[data-theme="light"] {
   --ui-line-hover: #9b9b95;
   --ui-hover: #f1f1ed;
   --ui-accent: #6C3FD1;
+  /* 白板面上的同一组高亮色：同色相压暗一档，保证在白底上对比度够（上面那组会发灰） */
+  --link-hot-1: #C93B3B;
+  --link-hot-2: #0E8B80;
+  --link-hot-3: #A87400;
+  --link-hot-4: #2E7D46;
+  --link-hot-5: #2A56C6;
+  --link-hot-6: #B4610A;
   --warning: #3f3f46;
 
   --e0: rgba(22, 22, 32, 0);

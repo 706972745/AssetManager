@@ -3,6 +3,9 @@ import { t } from "../lib/i18n";
 
 /** 浏览器预览用的假数据源：形状与桌面端一致，方便 UI 单独开发。 */
 
+/** 便签发号器（真机是 SQLite 自增，这里只需要"每次都不同且 > 0"） */
+let mockNid = 0;
+
 const FOLDERS = [
   "素材库",
   "素材库/石材贴图",
@@ -515,6 +518,11 @@ export const mockSource: Source = {
   async boardIsTop() {
     return true;
   },
+  /* 预览（浏览器里）没有真实窗口：最大化是空操作，状态恒为 false（图标永远是"可最大化"） */
+  async winToggleMax() {},
+  async winMaxed() {
+    return false;
+  },
   async boardPaste() {
     throw new Error(t("mock.board"));
   },
@@ -595,9 +603,23 @@ export const mockSource: Source = {
     return [];
   },
   async boardNotePut() {
-    return 0;
+    /* 必须**发号**：便签在板上的 key 是 `-nid`，返回常量 0 会让每张便签的 key 都是
+       `-0 === 0`（正数 → 被当成图片），预览里"选中文字框按 Delete"就永远删不掉。 */
+    return ++mockNid;
   },
   async boardNoteDel() {
+    return 0;
+  },
+  /* 关联线（AM-0008）：预览没有注册库，线与便签一样"刷新即丢"。
+     放进 `Source` 而不是学 `boardAnnApi` 开独立出口：线和便签同性质（板存续数据、
+     开板必读），`tsc` 能强制 mock 与真 IPC 同步。 */
+  async boardLinks() {
+    return [];
+  },
+  async boardLinkPut() {
+    return 0;
+  },
+  async boardLinkDel() {
     return 0;
   },
   async boardGroup() {
@@ -614,6 +636,10 @@ export const mockSource: Source = {
   },
   async snapshotRemove() {
     return 0;
+  },
+  async snapshotRemoveAssets(_id: number, ids: number[]) {
+    /* 假成功：预览没有真快照表，只让"删掉了吗"这条链路能走通 */
+    return ids.length;
   },
   async snapshotExport() {
     return null;

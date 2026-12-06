@@ -98,6 +98,9 @@ const HWND_TOPMOST: isize = -1;
 const HWND_NOTOPMOST: isize = -2;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
+/// z 序保持不动（只改尺寸时用：输入框随输入变宽，但绝不能把自己顶到最前面，
+/// 那会把 `WS_EX_TOPMOST` 的层级顺序打乱，还可能抢走焦点）
+const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const TRANSPARENT: i32 = 1;const DT_CENTER: u32 = 0x0000_0001;
 const DT_VCENTER: u32 = 0x0000_0004;
@@ -132,6 +135,13 @@ const HTCLIENT: usize = 1;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
 /// 激活状态变化（wParam=0 = 整个程序被切走）。输入框开着时用它兜"失焦提交"。
 const WM_ACTIVATEAPP: u32 = 0x001C;
+/// 子控件通知（高字 = 通知码，低字 = 控件 ID）。输入框开着时用它收 `EN_CHANGE`。
+const WM_COMMAND: u32 = 0x0111;
+/// `WM_COMMAND` 的通知码：EDIT 的文字**已经变了**（敲键 / 粘贴 / 删除 / 输入法上屏）。
+///
+/// 输入框宽度随字数走就靠它（owner：「文字的边框初始太宽了」）——
+/// 没有这条通知的话，只能等下一次鼠标消息才知道该重算，手感是"打完才跳一下"。
+const EN_CHANGE: u32 = 0x0300;
 /// `ES_AUTOHSCROLL`：长句不出框，横向滚动（老版就有，别丢）
 const ES_AUTOHSCROLL: u32 = 0x0080;
 /// 色键透明（owner：「截图中的文本输入不需要背景色块」）。
@@ -144,11 +154,33 @@ const LWA_COLORKEY: u32 = 0x0000_0001;
 const GWL_EXSTYLE: i32 = -20;
 /// `EM_SETSEL`：把插入点摆到文本末尾，否则新建的 EDIT 光标不一定在可见处
 const EM_SETSEL: u32 = 0x00B1;
+/// `WM_SETTEXT`：往输入框里灌字（R11-5.1「双击重新编辑已有文字」用它预填）
+const WM_SETTEXT: u32 = 0x000C;
+/// `GetSystemMetrics` 的双击距离索引（两轴各一条；系统可配）
+const SM_CXDOUBLECLICK: i32 = 76;
+const SM_CYDOUBLECLK: i32 = 77;
+/// `GetDeviceCaps` 的索引：设备每英寸点数（横向 / 纵向）
+const LOGPIXELSX: i32 = 88;
 /// "等键抬起再收输入框"的兜底时限（毫秒）。
 ///
 /// 正常路径下 Esc 一松手（几毫秒）就由消息循环收尾；这个上限只防"抬起消息永远不来"
 /// （远程桌面断连、键态丢失）把输入框挂成一个关不掉的隐形框。
 const EDIT_CLOSE_PENDING_MAX_MS: u64 = 1200;
+/// 输入框宽度下限（px）。
+///
+/// 60 → **80**（R9b）：默认档 32px 字号下 60px 只放得下 1.8 个字，框显得局促、
+/// 插入符贴着右边；80px 是 2.5 个字，视觉上仍然是"窄框"，但敲第一个字时不会
+/// 立刻顶到边。`text_edit_rect`（初始宽）与 `text_edit_fit_w`（输入自适应）
+/// **都读这一个常量** —— 两边同源才不会有"点下去一个宽度、敲一个字另一个宽度"。
+const EDIT_W_FLOOR: i32 = 80;
+/// 输入框宽度上限（px）：一行的极限，再长就该换行了（老值沿用）
+const EDIT_W_CAP: i32 = 640;
+/// 文字**实测宽度** → 输入框宽度时要加的内距（px）。
+///
+/// 左右各 2px（`text_edit_rect` 把点击点内缩 2px，字形从 `bx + 2` 起）
+/// + 6px 给插入符和最后一笔字形的右沿 —— 少了这 6px，打到最后一笔时光标
+/// 会被 `ES_AUTOHSCROLL` 顶到框外，看起来像"字打不进去了"。
+const EDIT_W_PAD: i32 = 10;
 
 /* 系统指针 ID（`LoadCursorW(0, MAKEINTRESOURCE(id))`）。
    `IDC_ARROW` 与窗口类里那个 `hcursor` 是同一个值 —— 面板上一律交回系统箭头。 */
@@ -309,6 +341,9 @@ extern "system" {
     fn PostQuitMessage(code: i32);
     fn GetDC(h: Hwnd) -> Hdc;
     fn ReleaseDC(h: Hwnd, dc: Hdc) -> i32;
+    /// 设备能力查询（R11 · P3-3：用 `LOGPIXELSX` 取覆盖层所在显示器的 DPI，
+    /// 把双击距离阈值换算到物理像素）。
+    fn GetDeviceCaps(hdc: Hdc, index: i32) -> i32;
     fn GetModuleHandleW(name: *const u16) -> isize;
     fn UpdateLayeredWindow(
         h: Hwnd,
@@ -380,6 +415,9 @@ extern "system" {
 extern "system" {
     fn SetCursor(h: isize) -> isize;
     fn GetSystemMetrics(i: i32) -> i32;
+    /// 系统配的"双击时间"（毫秒）。R11-5.1 的双击判定用它 —— 用户改了系统设置，
+    /// 这里跟着改（与 Windows 的手感一致）。
+    fn GetDoubleClickTime() -> u32;
     /* ---------- 插入符（owner ②：要主程序搜索框那条 1px 细线） ----------
 
        `CreateCaret(hwnd, NULL, 1, h)` 是系统给出的**唯一**"把插入符定宽到 1px"
@@ -533,6 +571,17 @@ extern "system" {
     fn GetWindowTextLengthW(h: Hwnd) -> i32;
 }
 
+/* ---------------- 系统字体枚举（AM-0007 · R1） ----------------
+
+   owner：「这里可以用系统已经安装的所有字体」。以前 `FONTS` 是硬编码的 5 个族名，
+   现在改成"本机所有字体族"（去重 + 排序 + 默认置顶）。
+
+   **枚举本身不在这里重写**：本 crate 已经有 `crate::sysfont::system_fonts()`
+   （灵感板的字体下拉在用），走的也是 `EnumFontFamiliesExW` + `DEFAULT_CHARSET`
+   + 去掉竖排 `@` 变体。在这里再声明一遍 `EnumFontFamiliesExW` 会触发
+   "redeclared with a different signature"（同一个符号两种签名，链接期没有保证），
+   所以这里只做**归一化 + 缓存**，枚举直接复用那一个入口。 */
+
 #[repr(C)]
 struct Msg {
     hwnd: isize,
@@ -678,8 +727,18 @@ enum SubKind {
     Fill,
     /// 形状切换（矩形 / 椭圆），选中态 = 蓝底白图标
     Shape(Tool),
-    /// 箭头样式（0 = 实心箭头 + ▾ 下拉，1 = 第二种样式）
-    ArrowStyle(u8),
+    /// **箭头样式下拉格**（R10）：一格 = 当前样式的真实小图标 + ▾，点开是
+    /// 「实心 / 线框 / 开口」三行。
+    ///
+    /// 为什么从"三格平铺"改成下拉（owner 原话：「箭头那里可选的变少了很多，
+    /// 你可以用下拉框来让用户选择」）：平铺三格把二级条撑到 370px，再想加"头部大小"
+    /// 那一格就没地方了；而下拉里每一行都能画图标 + 中文名 + 选中标记，
+    /// 信息量反而比 40px 的小格子多。旧写法是 `ArrowStyle(u8)`（格子下标），
+    /// 现在只有一格，下标没有意义 —— 去掉负载，免得再出现"第 2 格是哪一型"。
+    ArrowStyle,
+    /// **箭头头部大小档**（R10）：点一下轮换 小 → 中 → 大（Snipaste 同款独立调节）。
+    /// 格内画三个由小到大的实心楔形示意图，当前档用强调色，其余用弱化色。
+    ArrowHead,
     /// 马赛克格 / 高斯模糊 切换（右上角红点 = 当前形态）
     MosaicCell,
     /// 强度滑块（1~10）
@@ -1049,6 +1108,33 @@ fn hue_at(r: [i32; 4], x: i32) -> f32 {
 const W_MIN: i32 = 1;
 const W_MAX: i32 = 24;
 
+/// 箭头落库的**最短长度**（px，`p0`→`p1` 的欧氏距离）。
+///
+/// 为什么要门禁（R9b）：`Tool::Arrow` 以前是唯一一个没有长度判据的拖动工具
+/// （`Mosaic` / `Blur` / `Block` / `Callout` 都有），于是"点一下不拖"也会落一条
+/// 零长度的箭头 op —— 三型的残渣还各不相同（实心是黑三角、线框什么都没有、
+/// 开口是一个 w×w 方块）。2px 与"手抖"同量级：真要画一个箭头，人不可能画出
+/// 短于 2px 的位移；而 `W_MIN = 1` 时杆自己就有 1px 宽，短于 2px 的箭头本来也没有信息量。
+const ARROW_MIN_LEN: i32 = 2;
+
+/* ---------- 箭头端点把手（R10-4：二次调整可以拖头 / 拖尾） ---------- */
+
+/// 把手**绘制**半径（9×9，与选区那 8 个角点同源：白圈 9×9 + 内块 7×7）。
+const END_HANDLE_R: i32 = 4;
+/// 把手**命中**半径（17×17 热区）。
+///
+/// 为什么比画出来的大（owner：「别做成看得见点不到」）：把手压在标注本身之上，
+/// 而箭头的尖端只有 1~2px 宽 —— 按 9×9 判命中时，用户瞄着尖端按下去十次有八次
+/// 落在"没中"，手感是"这个把手是死的"。8px 半径 = 视觉尺寸的两倍，
+/// 又远小于"选区 8 个把手之间"的间距，不会抢走别人的点击。
+const END_HIT_R: i32 = 8;
+/// 端点拖拽**松手时**允许的最短长度（px）。
+///
+/// 与落库门禁 `ARROW_MIN_LEN` 同一个口径（2px）：拖动过程中允许两端暂时重合
+/// （实时显示，用户能看见自己在干嘛），但**松手时**长度不够就整条退回拖动前的样子 ——
+/// 绝不落一条零长度箭头（R9b 的结论：三型的残渣长得还不一样，用户以为程序坏了）。
+const ARROW_END_MIN_LEN: f32 = 2.0;
+
 /* ---------- 「档位 → 生效笔宽」的两条换算（滚轮的手感全在这两个函数里） ---------- */
 
 /// 橡皮擦半径的档位端点（`on_mouse` 里 5 → 11 → 17 → 23 循环）。
@@ -1159,7 +1245,19 @@ const DROP_W: i32 = 208;
 const DROP_ITEM_H: i32 = 28;
 const DROP_PAD: i32 = 6;
 
-/// 下拉的总高（n 个候选项）
+/// 下拉**最多同时显示几行**（AM-0007 · R1）。
+///
+/// 系统字体可能 100+ 项：按"每项 28px 全摊开"算是 3000+px，屏幕根本放不下
+/// （`drop_layout` 会把它夹到屏幕内，于是列表上半截跑到屏幕外、点不到）。
+/// 所以列表固定 10 行高，多出来的靠**滚动**看 —— 这是 owner 要的"下拉控件要能滚动"。
+/// 10 行 = 280 + 内距 12 = 292px，任何 720p 以上的屏幕都放得下。
+const DROP_MAX_ROWS: usize = 10;
+
+/// 下拉右侧滚动条的宽度（只在"项数 > 可见行数"时画）
+const DROP_SBAR_W: i32 = 4;
+
+/// 下拉的总高（n 个**可见**行）。调用方先按 `DROP_MAX_ROWS` 夹过 ——
+/// 传原始项数进来会得到一块比屏幕还高的面板（见 `DROP_MAX_ROWS` 的注释）。
 fn drop_h(n: usize) -> i32 {
     DROP_PAD * 2 + n as i32 * DROP_ITEM_H
 }
@@ -1169,10 +1267,20 @@ fn drop_h(n: usize) -> i32 {
 enum DropKind {
     Font,
     Size,
+    /// **箭头样式**（R10）：三行 = 实心 / 线框 / 开口。
+    /// 复用同一套 `drop_*` 机制（几何算一次、绘制与命中共用、可滚动、Esc 逐层收），
+    /// 只是每一行多画一个"该样式的真实小图标"（见 `draw_arrow_kind_icon`）。
+    Arrow,
 }
 
-/// 字体族下拉的候选。第一个是 Snipaste 实拍里显示的那一个，其余三个是
-/// 这台机器上必然存在的中文字体（Win7 起就有），最后一个等宽给代码截图用。
+/// 字体族列表的**兜底**（枚举失败时用它）。
+///
+/// AM-0007 · R1 起这份常量**不再是下拉的全部内容** —— 真正的候选是
+/// `font_families()` 枚举出来的系统字体（可能 100+ 项）。它只兜两种底：
+/// ① `EnumFontFamiliesExW` 在这个环境里拿不到东西（极少数受限会话）；
+/// ② 单测要一个**与本机装了什么字体无关**的确定列表。
+///
+/// 第一个仍是 Snipaste 实拍里显示的那一个，也是 `DEFAULT_FONT`。
 const FONTS: [&str; 5] = [
     "Microsoft YaHei UI",
     "Microsoft YaHei",
@@ -1180,6 +1288,80 @@ const FONTS: [&str; 5] = [
     "SimHei",
     "Consolas",
 ];
+
+/// 默认字体族（= 原来硬编码列表的第一个）。
+///
+/// 为什么单拎出来：`TextStyle::default()`、`Ctx::font_family()`、`font_list_normalize`
+/// 三处都要"默认是哪一个"，各写一遍字面量就会在改名时漏一处，而漏掉的那一处
+/// **不会报错**（GDI 找不到族名会静默替换成别的字形）。
+const DEFAULT_FONT: &str = FONTS[0];
+
+/// 字体族列表的**归一化**（纯函数 —— 单测注入列表，不依赖本机装了哪些字体）。
+///
+/// 四步，顺序即语义：
+/// ① 去掉空串与首尾空白（`EnumFontFamiliesExW` 会回一批空族名 / 纯空格项）；
+/// ② 按**大小写不敏感**去重，保留第一次出现的写法（同一族在不同字符集下会重复出现）；
+/// ③ 大小写不敏感排序（用户找字体是按字母找的，不是按 ASCII 码）；
+/// ④ 把 `DEFAULT_FONT` 挪到**最前面**；列表里没有就补进去 ——
+///    不补的话"当前字体"会指到一个列表里根本不存在的项，下拉里看不到选中态。
+fn font_list_normalize(raw: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for s in raw {
+        let t = s.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if seen.insert(t.to_lowercase()) {
+            out.push(t.to_string());
+        }
+    }
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    match out.iter().position(|s| s.eq_ignore_ascii_case(DEFAULT_FONT)) {
+        Some(i) => {
+            let d = out.remove(i);
+            out.insert(0, d);
+        }
+        None => out.insert(0, DEFAULT_FONT.to_string()),
+    }
+    out
+}
+
+/// 真去取本机字体族（`sysfont` 那边已经排过序去过重，这里再走一遍归一化
+/// 是**幂等**的：多一层不花钱，换来的是"这条路上的输入永远满足下面的四条不变量"）。
+fn enum_system_fonts() -> Vec<String> {
+    crate::sysfont::system_fonts().to_vec()
+}
+
+/// 进程内**只枚举一次**的字体族列表（`&'static str`：`TextStyle.family` 存的是它）。
+///
+/// 为什么是 `&'static str` 而不是 `String`：`TextStyle` 必须是 `Copy` + `Eq`
+/// （它随 `Op` 进撤销栈，`Eq` 用来判断"样式真变了没有"），`String` 两条都不满足。
+/// 代价是枚举结果要 `Box::leak` 一次 —— **整个进程只漏一份**（几十个族名、几 KB），
+/// 而且字体列表在进程生命周期里不会变，这份内存本来就是"活到进程结束"的。
+fn font_families() -> Vec<&'static str> {
+    static CACHE: Mutex<Option<Vec<&'static str>>> = Mutex::new(None);
+    {
+        let g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = g.as_ref() {
+            return v.clone();
+        }
+    }
+    let names = font_list_normalize(enum_system_fonts());
+    let list: Vec<&'static str> = if names.is_empty() {
+        /* 枚举不到就退回硬编码那 5 个 —— 下拉里"只有 5 个"是退步，
+           但"一个都没有"是立刻不能用，两害相权取前。 */
+        FONTS.to_vec()
+    } else {
+        names
+            .into_iter()
+            .map(|s| &*Box::leak(s.into_boxed_str()))
+            .collect()
+    };
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(list.clone());
+    list
+}
 
 
 
@@ -1324,6 +1506,12 @@ impl Palette {
 const BTN_W: i32 = 40;
 /// 分隔槽宽度：槽里画 1px 竖线，两边各留 2px —— 实拍 1300..1304
 const SEP_W: i32 = 5;
+/// 箭头二级条上**样式下拉格**的宽度（R10）：图标 20 + 缝 4 + ▾ 10 + 右内距 12。
+///
+/// 为什么比 `BTN_W`(40) 宽 6px：这一格是"图标 + ▾"两件东西，40 会把图标压到 14px，
+/// 线框 / 开口这两个靠细节区分的样式在小图标里就糊成一团。绘制与命中都读它
+/// （`sub_item_w` 是唯一来源，`subbar_items` 再据此排版）。
+const ARROW_CELL_W: i32 = 46;
 /// 条内高（内容高度；1px 描边画在这块矩形**外面**，见 `snip_plate`）
 const BAR_H: i32 = 40;
 /// Snipaste 的卡片圆角很小（实拍约 3px），不是本软件主界面的 8/12
@@ -1464,13 +1652,18 @@ const PANEL_ITEM_H: i32 = 30;
 /// 面板内距（上/下）
 const PANEL_PAD: i32 = 6;
 
-/* ---------------- 线头 / 线尾样式（owner ③） ----------------
+/* ---------------- 线头 / 线尾样式（owner ③；R8 起降为"op 内部能力"） ----------------
 
    owner：「绿色框住的部分应该是可以控制线条头部和尾部是箭头还是圆头还是什么
    （更多里面的直线就不需要了，这里可以自定义头尾）」
 
-   所以「箭头」这一个工具的二级条上那**两格**不再是"两种箭头"，而是
+   所以 0.6.12 把这个工具的二级条上那**两格**做成了
    **头（起点）/ 尾（终点）各自一个循环按钮**，每点一下在这四档里轮换。
+
+   **AM-0007 · R8 改了入口、没改能力**：owner 后来明确要"两种箭头类型、只能一头有箭头"，
+   于是那两格改成选类型（`ArrowKind`），UI 不再暴露 `EndStyle` 的循环。
+   这一整套仍然活着 —— `Op::Arrow` 的 head/tail 就是它，`无 + 无` 仍是直线，
+   圆头 / 平头仍能由 op 表达（以后想恢复端点装饰器，一个字节都不用重写）。
 
    命名对齐用户的话：**头 = 起点（p0）**、**尾 = 终点（p1）**。
    默认 `头 = 无`、`尾 = 箭头` —— 与 0.6.11 画出来的样子**逐像素一致**
@@ -1491,6 +1684,12 @@ pub(super) enum EndStyle {
 impl EndStyle {
     /// 轮换顺序（点一下走一格）。顺序按"改动幅度从小到大"排：
     /// 箭头 → 无 → 圆头 → 平头，用户最容易先命中"我就是不想要箭头"。
+    ///
+    /// **AM-0007 · R8 之后 UI 不再调用 `next()`**（二级条那两格改成选箭头类型了），
+    /// 但这一整套必须留着：`Op::Arrow` 的 head/tail 仍是 `EndStyle`，
+    /// 单测 `b4_arrow_style_cycle_is_closed` / `b4_arrow_styles_are_frozen_into_the_op`
+    /// 还在用它，而且"以后想恢复端点装饰器"不用重写一遍。
+    #[allow(dead_code)]
     pub(super) const ALL: [EndStyle; 4] = [
         EndStyle::Arrow,
         EndStyle::None,
@@ -1499,12 +1698,17 @@ impl EndStyle {
     ];
 
     /// 下一档（点击循环用）
+    #[allow(dead_code)]
     pub(super) fn next(self) -> EndStyle {
         let i = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
         Self::ALL[(i + 1) % Self::ALL.len()]
     }
 
     /// 二级条上的短标签（悬停提示 / 无障碍文案；面板里不画字，留给气泡）
+    ///
+    /// R8 之后 UI 不再显示 `EndStyle` 的档名（那两格改成选箭头类型了），
+    /// 但单测还在断言"每一档都有标签"，而且以后恢复端点装饰器时要能直接用。
+    #[allow(dead_code)]
     pub(super) fn label(self) -> &'static str {
         match self {
             EndStyle::None => "无",
@@ -1513,6 +1717,342 @@ impl EndStyle {
             EndStyle::Square => "平头",
         }
     }
+}
+
+/* ---------------- 箭头的**类型**（AM-0007 · R8） ----------------
+
+   owner：「在箭头处加入这两个类型的箭头（这个箭头只能有一个方向的箭头，不能两个方向
+   有箭头，你要注意）…并且这两个面积要一致」。
+
+   两件事必须分清：
+   · `EndStyle`（上面那个）= **端点装饰器**：箭头 / 无 / 圆头 / 平头，一串通用的端点画法；
+   · `ArrowKind`（这里）= **箭头的类型**：线框（空心）/ 实心 / 开口（燕尾）。
+     只有头部有装饰，**另一端什么都不许有**。owner 要的是后者，所以二级条那两格
+     从"头/尾循环器"改成了"类型选择器"；R9 又按 owner 的新要求补了第三种
+     （「三种箭头，对标 Snipaste」），于是那一段变成**三格**。
+
+   为什么类型要单独一个枚举而不是往 `EndStyle` 里塞一档：
+   `EndStyle::ALL` 恰好四档、`next()` 轮换一圈回起点，`b4_arrow_style_cycle_is_closed`
+   把这两条都钉死了（`seen.len() == 4`）。往里加第五档会当场推翻那个断言，
+   而"端点装饰器"和"箭头类型"本来就是两个维度（一个是端点怎么收口，
+   一个是整个箭头长什么样），合并只会让两边都变模糊。 */
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ArrowKind {
+    /// **实心箭头**：**一个填充楔形**（R10）—— 杆从尾到头线性变宽、头是宽三角、
+    /// 杆与头连成一体，几何见 `wedge_arrow_poly`。
+    ///
+    /// 老画法（0.6.11 ~ R9）是"w 宽的细杆 + 一个 0.42×头长的小三角"，
+    /// 粗线宽下看起来像纺锤；owner 给的红箭头参考图是整体填充多边形，所以换了。
+    Solid,
+    /// **线框（空心）箭头**：头是两笔线条、杆是双线轮廓，内部不填充（参考图左边那个）
+    Outline,
+    /// **开口（燕尾）箭头**：细杆一直铺到尖端，头是末端两笔张开的 V 形线 ——
+    /// **不闭合、不填充**（owner：「三种箭头，对标 Snipaste」）。
+    ///
+    /// 与 `Outline` 的区别只在"杆": 线框的杆是双线空心轮廓，开口的杆是**实心细杆**；
+    /// 与 `Solid` 的区别只在"头": 实心的头是填充三角，开口的头只有两条边。
+    /// 三种共用 `arrow_len` / 0.42 的比例，放在一起"面积相当"。
+    Open,
+    /* ---------- R11-2 新增的三型：直接复用**已有的 `EndStyle` 绘制路径** ----------
+
+       owner：「箭头的下拉里要多几种类型」。这一轮要补的三型**不需要新几何**：
+       圆头 / 平头 / 直线早就被 `EndStyle` 表达得了（`draw_arrow_end` 里那三个装饰
+       一直都在画，`Op::Arrow` 的 tail 字段也一直带着它们）——
+       R8 把二级条那两格从"端点循环器"换成"类型选择器"之后，它们就**没有入口**了。
+       现在把入口还回来：这三型 = "线身 + 终点那个装饰"，起点端永远是干净的。
+
+       为什么这三型**不是**新的楔形几何：owner 要的是"看得见的差别"，
+       而圆头 / 平头 / 直线三者在画面上的差别**恰好就是端点收口方式** ——
+       复用现成路径 = 图标与落笔天然同源，也不用再写三套抗锯齿多边形。 */
+    /// **圆头箭头**：终点一个实心圆（`EndStyle::Round`）。
+    Round,
+    /// **平头箭头**：终点一条垂直于线身的横杠（`EndStyle::Square`）。
+    Flat,
+    /// **直线**：两头都没有装饰（`EndStyle::None`）—— 等价于"直线"工具。
+    Straight,
+}
+
+impl ArrowKind {
+    /// 显示顺序：**实心 → 线框 → 开口 → 圆头 → 平头 → 直线**。
+    ///
+    /// ⚠️ **R10 改了前 three 的顺序**（原 R9 是 线框 → 实心 → 开口）：owner 那一轮要求
+    /// "实心箭头"是默认选中、也是下拉里的第一项（他给的那张参考图就是实心红箭头），
+    /// 下拉框的第一行必须是默认值 —— 否则用户点开看到的第一项不是自己正在用的那个。
+    /// 顺序 = `DropKind::Arrow` 的六行顺序 = 像素签名用例的顺序，只有这一个定义处。
+    ///
+    /// **R11-2 又接了三行**（圆头 / 平头 / 直线）：它们排在老三种后面 ——
+    /// 前三种是"整个箭头长什么样"的几何型，后三种是"端点怎么收口"的装饰型，
+    /// 放在后面用户更容易一眼分出"前面三行是另一个维度"。
+    pub(super) const ALL: [ArrowKind; 6] = [
+        ArrowKind::Solid,
+        ArrowKind::Outline,
+        ArrowKind::Open,
+        ArrowKind::Round,
+        ArrowKind::Flat,
+        ArrowKind::Straight,
+    ];
+
+    /// 二级条上的短标签（悬停气泡 / 点了之后的提示）
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            ArrowKind::Solid => "实心箭头",
+            ArrowKind::Outline => "线框箭头",
+            ArrowKind::Open => "开口箭头",
+            ArrowKind::Round => "圆头箭头",
+            ArrowKind::Flat => "平头箭头",
+            ArrowKind::Straight => "直线",
+        }
+    }
+
+    /// 这个类型下**两端的装饰**：`(头 = p0 端, 尾 = p1 端)`。
+    ///
+    /// **这是"只能一头有箭头"的唯一落点**（R8 的硬约束，R9 加第三种类型时一个字没动）：
+    /// p1 端永远是箭头，p0 端永远是 `None` —— 画面上不可能出现"两头都有标记"。
+    /// 三种类型（含新增的 `Open`）走的是同一个返回值，所以"开口箭头会不会自带两个头"
+    /// 这个问题在数据层就不存在。
+    /// 单测 `arrow_types_only_decorate_one_end` 直接断言这个返回值，
+    /// 于是"以后谁把 `Round`/`Square` 放回 p0 端"会在测试里当场失败。
+    ///
+    /// **R11-2**：新增的三型把**终点那一端**换成它们自己的装饰
+    /// （圆头 = `Round` / 平头 = `Square` / 直线 = `None`），
+    /// **起点那一端仍然是 `None`** —— "只有终点有装饰、起点永远干净"这条硬约束
+    /// 对六型一视同仁（`ends().0` 恒为 `None`）。
+    pub(super) fn ends(self) -> (EndStyle, EndStyle) {
+        match self {
+            ArrowKind::Solid | ArrowKind::Outline | ArrowKind::Open => {
+                (EndStyle::None, EndStyle::Arrow)
+            }
+            ArrowKind::Round => (EndStyle::None, EndStyle::Round),
+            ArrowKind::Flat => (EndStyle::None, EndStyle::Square),
+            ArrowKind::Straight => (EndStyle::None, EndStyle::None),
+        }
+    }
+
+    /// 线宽 → 线框箭头的**描边粗细**（杆的两条线、头的两笔）。
+    ///
+    /// 为什么跟着线宽走而不是写死 1.5：owner 滚轮调粗细时整个箭头必须跟着变粗，
+    /// 线框箭头如果描边恒定，用户会觉得"滚轮对它没反应"。上界 4 是为了粗线宽下
+    /// 线框不至于糊成一坨实心。
+    pub(super) fn outline_stroke(self, w: i32) -> f32 {
+        (w.max(1) as f32 * 0.35).clamp(1.0, 4.0)
+    }
+
+    /// 线宽 → 开口箭头的**两笔 V 形线粗细**。
+    ///
+    /// 与线框的描边不同，开口箭头**直接吃线宽**（`w`）：它的杆就是实心 `pline`，
+    /// 头的两笔必须与杆同粗，否则接缝处会出现"细脖子"。下限 1.5 是 1px 线宽的兜底
+    /// （1px 的斜线在 AA 下几乎看不见）。
+    pub(super) fn open_stroke(self, w: i32) -> f32 {
+        (w.max(1) as f32).max(1.5)
+    }
+}
+
+/// 箭头**头部大小**三档（R10，owner：「要像 Snipaste 那样单独调」）。
+///
+/// 为什么独立于线宽：线宽（滚轮调的 `Op::Arrow.w`）同时决定杆的粗细，而"头多大"
+/// 是另一个旋钮 —— Snipaste 里就是这么分开的。三档只给一个**头长乘数** `k`，
+/// 头宽（0.52×头长）于是自动跟着变，不需要第二个参数。
+///
+/// ⚠️ 档位必须**固化进 `Op::Arrow`**（第 8 个字段）：撤销 / 重做搬的是 op 本身，
+/// 只在绘制时读 `Ctx` 的话，改完档位再撤销，旧箭头的头会跟着变大变小。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ArrowHead {
+    Small,
+    Normal,
+    Large,
+}
+
+impl ArrowHead {
+    /// 顺序 = 点击轮换顺序 = 二级条格里三个示意楔形的从左到右
+    pub(super) const ALL: [ArrowHead; 3] =
+        [ArrowHead::Small, ArrowHead::Normal, ArrowHead::Large];
+
+    /// 头长的**乘数**（只作用在 `arrow_len` 上；头宽 = 0.52×头长，于是跟着一起变）
+    ///
+    /// 0.75 / 1.0 / 1.35：中档就是改造前的头长（老 op 的观感不变），
+    /// 小档 3/4、大档 1.35 —— 相邻两档头长相差 ≥ 25%，肉眼一眼能分。
+    pub(super) fn k(self) -> f32 {
+        match self {
+            ArrowHead::Small => 0.75,
+            ArrowHead::Normal => 1.0,
+            ArrowHead::Large => 1.35,
+        }
+    }
+
+    /// 短标签（悬停提示 / 点完之后的提示语）
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            ArrowHead::Small => "小",
+            ArrowHead::Normal => "中",
+            ArrowHead::Large => "大",
+        }
+    }
+
+    /// 下一档（点二级条那一格轮换：小 → 中 → 大 → 小）
+    pub(super) fn next(self) -> ArrowHead {
+        match self {
+            ArrowHead::Small => ArrowHead::Normal,
+            ArrowHead::Normal => ArrowHead::Large,
+            ArrowHead::Large => ArrowHead::Small,
+        }
+    }
+}
+
+/// **实心箭头的填充楔形**（R10）：5 个顶点的闭合多边形（纯函数，好单测）。
+///
+/// owner 给的参考图（红箭头）实测形态：**整体一个填充多边形** —— 杆从尾部很细
+/// **线性变宽**到头部底端，头部是宽三角，杆与头连成一体、中间没有缺口、尖端锐利。
+/// 老画法是"细杆 + 一个小三角"，粗线宽下看起来像"中间细、两头粗的纺锤"。
+///
+/// 形状（从 p0 看向 p1，n = 线身左手边的单位法向）：
+/// ```text
+///              头底上 ─┐
+///   尾上 ─────────────┐ ╲
+///                     ╲ ╲
+///   p0 ════════════════╸ ╲──▶ p1（尖端）
+///                     ╱ ╱
+///   尾下 ─────────────┘ ╱
+///              头底下 ─┘
+/// ```
+/// 顶点顺序 `尾上 → 头底上 → 尖端 → 头底下 → 尾下`（沿一侧走、绕过尖端、走回来）。
+///
+/// 尺寸口径（`w` = 线宽，与滚轮同一个数）：
+/// · 尾端半宽 = `max(0.22×w, 1)` —— 1px 线宽也留 1px，否则楔形的"细"看不见；
+/// · 头长 `hl = arrow_len(w, 线长) × head_scale` —— 与线框 / 开口**同一套比例**，
+///   三型并排时"面积相当"（owner：「这两个面积要一致」，R9 扩到三种）；
+/// · 头半宽 = `0.52×hl` —— 略大于 `0.5×hl`（杆在头底的半宽），于是头底比杆宽出
+///   一丝，视觉上"看得出头"，但整块仍是一个多边形（没有缺口）。
+///
+/// 零长度兜底：两点重合时按"向右"处理（与 `outline_arrow_poly` / `open_arrow_barbs`
+/// 逐字同源）—— 否则除 0 得 NaN，`as i32` 之后整块几何塌成一个点。
+pub(super) fn wedge_arrow_poly(
+    p0: (i32, i32),
+    p1: (i32, i32),
+    w: i32,
+    head_scale: f32,
+) -> [(f32, f32); 5] {
+    let (x0, y0) = (p0.0 as f32, p0.1 as f32);
+    let (x1, y1) = (p1.0 as f32, p1.1 as f32);
+    let (mut dx, mut dy) = (x1 - x0, y1 - y0);
+    if dx * dx + dy * dy < 1e-6 {
+        dx = 1.0;
+        dy = 0.0;
+    }
+    let len = (dx * dx + dy * dy).sqrt().max(1e-3);
+    let (ux, uy) = (dx / len, dy / len);
+    /* 左手边法向 */
+    let (nx, ny) = (-uy, ux);
+    /* 头长：复用 `arrow_len` 的比例再乘档位（下限 0.1 防有人传 0 进来） */
+    let hl = arrow_len(w, len) * head_scale.max(0.1);
+    let tail_half = ((w.max(1) as f32) * 0.22).max(1.0);
+    /* 头半宽不许比尾部还细（极端几何下 hl 会被压到 6 → 0.52×6 = 3.12 > 1，恒成立；
+       这里仍取 max 是给"以后改比例"兜底） */
+    let head_half = (hl * 0.52).max(tail_half);
+    let (bx, by) = (x1 - ux * hl, y1 - uy * hl);
+    [
+        (x0 + nx * tail_half, y0 + ny * tail_half), /* 尾上 */
+        (bx + nx * head_half, by + ny * head_half), /* 头底上 */
+        (x1, y1),                                   /* 尖端 */
+        (bx - nx * head_half, by - ny * head_half), /* 头底下 */
+        (x0 - nx * tail_half, y0 - ny * tail_half), /* 尾下 */
+    ]
+}
+
+/// 线框箭头的**闭合轮廓**（5 个顶点，首尾相接；纯函数，好单测）。
+///
+/// 形状（从 p0 看向 p1，P = 线身左手边的单位法向）：
+/// ```text
+///        A ────────── B
+///       /              \
+///   p0 ⟶                ⟶ D(tip)     E、C 是头部的两个底角
+///       \              /
+///        E ────────── C
+/// ```
+/// 顶点顺序 `A → B → D → E → C → A`：沿一侧走到头、绕过尖端、沿另一侧走回来。
+/// 单测钉三件事：① 5 个点；② 尖端就是 p1；③ **p0 那一侧不许有任何突出**
+/// （所有点沿轴向的投影都 ≥ 0，即没有"反向的第二个头"）。
+///
+/// **R10-5**：多了 `head_scale`（= `ArrowHead::k()`，0.75 / 1.0 / 1.35）。
+/// 它**只乘头长** `hl`，头半宽 `0.42×hl` 与杆半宽 `w/2` 都跟着原比例走 ——
+/// 于是"头部大小"这一档对**三种箭头**都生效（owner 要的是"箭头头部大小单独调"，
+/// 只服务实心那一种等于三分之二的箭头点了没反应）。
+/// 传 1.0 时与 R10-4 之前**逐像素相同**（默认档不改变老观感）。
+pub(super) fn outline_arrow_poly(
+    p0: (i32, i32),
+    p1: (i32, i32),
+    w: i32,
+    head_scale: f32,
+) -> [(f32, f32); 5] {
+    let (x0, y0) = (p0.0 as f32, p0.1 as f32);
+    let (x1, y1) = (p1.0 as f32, p1.1 as f32);
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let len = (dx * dx + dy * dy).sqrt().max(1e-3);
+    let (ux, uy) = (dx / len, dy / len);
+    /* 左手边法向 */
+    let (nx, ny) = (-uy, ux);
+    /* 杆的半宽：至少 1.5px，否则线框在细线宽下退化成一条线 */
+    let half = ((w.max(1) as f32) * 0.5).max(1.5);
+    /* 头部：长度与半宽都复用 `arrow_len` / 0.42 的比例（与实心箭头同一套比例，
+       两型放在一起时头部大小才"面积相当"）；长度再乘头部档位 */
+    let hl = arrow_len(w, len) * head_scale.max(0.1);
+    let hw = hl * 0.42;
+    let (bx, by) = (x1 - ux * hl, y1 - uy * hl);
+    [
+        (x0 + nx * half, y0 + ny * half),   /* A: 起点侧上 */
+        (bx + nx * hw, by + ny * hw),       /* B: 头部底角（上） */
+        (x1, y1),                           /* D: 尖端 */
+        (bx - nx * hw, by - ny * hw),       /* E: 头部底角（下） */
+        (x0 - nx * half, y0 - ny * half),   /* C: 起点侧下 */
+    ]
+}
+
+/// 开口（燕尾）箭头的**两笔 V 形线**的端点（纯函数，好单测）。
+///
+/// 形状（从 p0 看向 p1，P = 线身左手边的单位法向）：
+/// ```text
+///                              A（上须）
+///                             /
+///   p0 ───────────────────────▶ D(tip)
+///                             \
+///                              B（下须）
+/// ```
+/// 返回 `[A, B]` 两个**须尖**（尖端固定是 p1，不重复返回）。
+/// 两笔线都是 `D → A` / `D → B`，所以头部**不闭合、不填充** ——
+/// 这就是它与 `Outline`（闭合轮廓）在画面上唯一但决定性的差别。
+///
+/// 头部比例与 `Outline` / 实心三角**完全共用**（长度 `arrow_len`、半宽 0.42×头长），
+/// 于是三种箭头并排时"面积相当"（owner：「这两个面积要一致」，R9 扩到三种）。
+///
+/// **R10-5**：多了 `head_scale`（`ArrowHead::k()`），只乘头长 `hl`；两须尖到尖端的
+/// 距离因此等比变长，**张角不变**（两条边都沿同一方向拉长，斜率不变）。
+/// 传 1.0 时与 R10-4 之前逐像素相同。
+pub(super) fn open_arrow_barbs(
+    p0: (i32, i32),
+    p1: (i32, i32),
+    w: i32,
+    head_scale: f32,
+) -> [(f32, f32); 2] {
+    let (x0, y0) = (p0.0 as f32, p0.1 as f32);
+    let (x1, y1) = (p1.0 as f32, p1.1 as f32);
+    /* 方向兜底：两点重合（点一下没拖）时 `dir` 是 (0,0)，照算会得到
+       `ux = uy = 0` → 法向也是 0 → 两个须尖**塌在尖端同一个点上**（退化成
+       一个 w×w 方块，就是 owner 报的那种"莫名其妙的黑点"）。
+       这里按"向右"处理 —— 与 `end_shape` 的三行兜底逐字同源：即便以后有人绕过
+       `make_op` 的长度门禁直接构造零长度 op，几何也不会退化。 */
+    let (mut dx, mut dy) = (x1 - x0, y1 - y0);
+    if dx * dx + dy * dy < 1e-6 {
+        dx = 1.0;
+        dy = 0.0;
+    }
+    let len = (dx * dx + dy * dy).sqrt().max(1e-3);
+    let (ux, uy) = (dx / len, dy / len);
+    /* 左手边法向 */
+    let (nx, ny) = (-uy, ux);
+    /* R10-5：头长吃头部档位（两须尖到尖端的距离 = hl，张角由 0.42 决定、不变） */
+    let hl = arrow_len(w, len) * head_scale.max(0.1);
+    let hw = hl * 0.42;
+    let (bx, by) = (x1 - ux * hl, y1 - uy * hl);
+    [(bx + nx * hw, by + ny * hw), (bx - nx * hw, by - ny * hw)]
 }
 
 /// 端点装饰的**几何**（纯函数，好单测）。
@@ -1567,7 +2107,34 @@ pub(super) fn end_shape(
     w: i32,
     style: EndStyle,
 ) -> Option<EndShape> {
+    /* R11 · P2-2：带头部档位的那一版是 `end_shape_scaled`；
+       这里是无缩放的入口（scale = 1.0 = 中档 = 与 R11 之前逐像素相同）。 */
+    end_shape_scaled(tip, dir, w, style, 1.0)
+}
+
+/// 端点 `tip` 处的装饰；`dir` 是**从线身指向端点**的单位向量（长度为 0 时退化成箭头向右）。
+///
+/// `scale` = **头部大小档**（`ArrowHead::k()`：0.75 / 1.0 / 1.35），只作用在
+/// **端点装饰本身**的尺寸上：
+/// · 圆头：半径 × `scale`；
+/// · 平头：横杠半长 × `scale`；
+/// · 三角 / 无：与档位无关（三角形那一支是"实心楔形"自己的头，不走这里）。
+///
+/// `scale = 1.0`（中档）时与 R11 之前的公式**逐像素相同** —— 老观感一个字没变。
+///
+/// **为什么要有这一档**（QA R11 · P2-2）：owner 要"箭头头部大小单独调"，而
+/// 圆头 / 平头的"头"**就是那个端点装饰** —— 不跟着变的话，切档位在这两种样式上
+/// **一个像素都不动**（QA 实测 Round 三档都是 925 个墨点），那是项目自己写的
+/// 坑 #46（"能点但点了没反应，比不显示更糟"）。
+pub(super) fn end_shape_scaled(
+    tip: (i32, i32),
+    dir: (f32, f32),
+    w: i32,
+    style: EndStyle,
+    scale: f32,
+) -> Option<EndShape> {
     let w = w.max(1);
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     /* 方向兜底：两点重合（点一下没拖）时 `dir` 可能是 (0,0)，按"向右"处理 ——
        否则下面除 0 会得到 NaN，`as i32` 变成 0，箭头会缩到看不见。 */
     let (mut ux, mut uy) = dir;
@@ -1619,7 +2186,11 @@ pub(super) fn end_shape(
                与平头（`2w+6` 的 T 形横杠）量级相近但形状完全不同，一眼可分；
                `w ≥ 6` 时直径/线宽 ≤ 2.0（`b8_arrow_round_head_scales_with_width`
                有上界断言，防止以后又被调肥）。 */
-            let r = (w as f32 * 0.65 + 1.0).round() as i32;
+            let base = (w as f32 * 0.65 + 1.0).round() as i32;
+            /* **R11 · P2-2：头部大小档（`scale`）作用在圆盘半径上** ——
+               圆头的"头"就是这个圆盘，不跟着档位变的话切档位**一个像素都不动**
+               （QA 实测三档墨量一模一样），那是坑 #46（能点但点了没反应）。 */
+            let r = ((base as f32 * scale).round() as i32).max(w / 2 + 1);
             /* 兜底：圆盘半径绝不能 ≤ w/2，否则方头会从侧面戳出去（上面的公式
                在 w≥1 时恒不触发，留着是为了把这条不变量写进代码而不是注释里）。 */
             let r = r.max(w / 2 + 1);
@@ -1627,7 +2198,9 @@ pub(super) fn end_shape(
         }
         EndStyle::Square => {
             /* 横杠长度 = 2×线宽 + 6（下限 8），两端各探出线身一点点才像"平头" */
-            let half = ((w * 2 + 6).max(8) / 2) as f32;
+            let base = ((w * 2 + 6).max(8) / 2) as f32;
+            /* **R11 · P2-2：头部大小档（`scale`）作用在横杠长度上**（同上）。 */
+            let half = (base * scale).round().max(4.0);
             Some(EndShape::Bar(
                 (
                     (x1 + px * half) as i32,
@@ -1638,6 +2211,134 @@ pub(super) fn end_shape(
                     (y1 - py * half) as i32,
                 ),
             ))
+        }
+    }
+}
+
+/// "线身 + 端点装饰"这套画法的**几何**（纯函数）。
+///
+/// 绘制（`draw_arrow_with_ends`）与外接框（`op_rect`）/命中（`op_hit`）读**同一份** ——
+/// 这样"框"与"画出来的东西"不可能对不上（QA R11 · P2-1：后三型若照实心楔形算框，
+/// 直线的框会比那条线宽一大圈 —— QA 实测 6.67×）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct SlimArrow {
+    /// 线身起点（已按 `shaft_backoff` 退让）
+    s: (i32, i32),
+    /// 线身终点（已按 `shaft_backoff` 退让）
+    e: (i32, i32),
+    /// 起点端的装饰（`None` = 不画）
+    head: Option<EndShape>,
+    /// 终点端的装饰
+    tail: Option<EndShape>,
+}
+
+impl SlimArrow {
+    /// 这条箭头画出来占的**外接矩形**（紧的）。
+    ///
+    /// 线身按 `pline` 的方章算（`w×w` 的方块沿 Bresenham 铺），所以两侧各探
+    /// `w/2`；端点装饰按它自己的顶点算。**不加抗锯齿余量** —— 这三型画的是
+    /// 整数原语（`pline` / `pdisc`），本来就没有半像素。
+    fn bbox(&self, w: i32) -> [i32; 4] {
+        let lw = w.max(1);
+        let h = lw / 2;
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for p in [self.s, self.e] {
+            x0 = x0.min(p.0 - h);
+            y0 = y0.min(p.1 - h);
+            x1 = x1.max(p.0 - h + lw - 1);
+            y1 = y1.max(p.1 - h + lw - 1);
+        }
+        for sh in [self.head.as_ref(), self.tail.as_ref()].into_iter().flatten() {
+            match sh {
+                EndShape::Triangle(p) => {
+                    for q in p.iter() {
+                        x0 = x0.min(q.0);
+                        y0 = y0.min(q.1);
+                        x1 = x1.max(q.0);
+                        y1 = y1.max(q.1);
+                    }
+                }
+                EndShape::Disc(cx, cy, r) => {
+                    x0 = x0.min(cx - r);
+                    y0 = y0.min(cy - r);
+                    x1 = x1.max(cx + r);
+                    y1 = y1.max(cy + r);
+                }
+                EndShape::Bar(a, b) => {
+                    x0 = x0.min(a.0.min(b.0));
+                    y0 = y0.min(a.1.min(b.1));
+                    x1 = x1.max(a.0.max(b.0));
+                    y1 = y1.max(a.1.max(b.1));
+                }
+            }
+        }
+        if x1 < x0 {
+            return [0, 0, 0, 0];
+        }
+        [x0, y0, x1 - x0 + 1, y1 - y0 + 1]
+    }
+}
+
+/// 算"线身 + 端点装饰"的几何（纯函数；绘制 / 外接框 / 命中共用）。
+///
+/// `scale` = 头部大小档（`ArrowHead::k()`），只作用在端点装饰的尺寸上。
+pub(super) fn slim_arrow(
+    p0: (i32, i32),
+    p1: (i32, i32),
+    w: i32,
+    head: EndStyle,
+    tail: EndStyle,
+    scale: f32,
+) -> SlimArrow {
+    let (x0, y0) = p0;
+    let (x1, y1) = p1;
+    let (dx, dy) = ((x1 - x0) as f32, (y1 - y0) as f32);
+    let len = (dx * dx + dy * dy).sqrt();
+    let (ux, uy) = if len > 1e-3 {
+        (dx / len, dy / len)
+    } else {
+        (1.0, 0.0)
+    };
+    let mut b0 = shaft_backoff(head, w, len);
+    let mut b1 = shaft_backoff(tail, w, len);
+    /* 短线两端都有装饰时，退让量之和可能吃光线身：按比例压，
+       保住中间至少 2px 的线身（两端装饰允许互相贴住，不再强求分离）。 */
+    let total = b0 + b1;
+    if total > 0.0 && total > len - 2.0 {
+        let k = ((len - 2.0) / total).max(0.0);
+        b0 *= k;
+        b1 *= k;
+    }
+    SlimArrow {
+        s: (
+            (x0 as f32 + ux * b0).round() as i32,
+            (y0 as f32 + uy * b0).round() as i32,
+        ),
+        e: (
+            (x1 as f32 - ux * b1).round() as i32,
+            (y1 as f32 - uy * b1).round() as i32,
+        ),
+        head: end_shape_scaled(p0, (-dx, -dy), w, head, scale),
+        tail: end_shape_scaled(p1, (dx, dy), w, tail, scale),
+    }
+}
+
+/// 点落在某个端点装饰里吗？（命中判据；与绘制同一套几何）
+fn end_shape_hit(sh: &EndShape, x: f32, y: f32, w: i32) -> bool {
+    match sh {
+        EndShape::Triangle(p) => {
+            let f: Vec<(f32, f32)> = p.iter().map(|(a, b)| (*a as f32, *b as f32)).collect();
+            point_in_poly(x, y, &f)
+        }
+        EndShape::Disc(cx, cy, r) => {
+            let dx = x - *cx as f32;
+            let dy = y - *cy as f32;
+            let rr = *r as f32 + 1.0;
+            dx * dx + dy * dy <= rr * rr
+        }
+        EndShape::Bar(a, b) => {
+            dist_seg(x, y, a.0 as f32, a.1 as f32, b.0 as f32, b.1 as f32)
+                <= (w.max(1) as f32 * 0.5) + 1.0
         }
     }
 }
@@ -1822,7 +2523,7 @@ enum LongGrab {
     Failed,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Op {
     /// 矩形 / 椭圆最后那个 bool = 形状填充（当前色 20%，不遮底图文字）
     Rect([i32; 4], u32, i32, bool),
@@ -1842,7 +2543,31 @@ enum Op {
     /// 现在各自可选「箭头 / 圆头 / 平头 / 无」，`无 + 无` 就是一条直线。
     /// 样式**必须落进 op**（和 `Op::Text` 的 `TextStyle` 同一个理由）：撤销 / 重做
     /// 搬的是 op 本身，只读 `Ctx::arrow_*` 的话，改完头尾样式再撤销，旧箭头会跟着变形。
-    Arrow((i32, i32), (i32, i32), u32, i32, EndStyle, EndStyle),
+    ///
+    /// **AM-0007 · R8 起多了第 7 个字段 `kind`**：实心 / 线框两种箭头类型。
+    /// 为什么不能挤进 `EndStyle`：见 `ArrowKind` 的注释（那是一个"端点装饰器"维度，
+    /// 而这里是"整个箭头长什么样"）。`kind` 只影响两件事 —— 杆怎么画、`Arrow` 那一档
+    /// 的头是实心三角 / 两笔闭合线条 / 两笔张开的 V（R9 三型）；`Round` / `Square`
+    /// 的老语义一个字没动。
+    ///
+    /// 迁移口径：`Op` **不参与序列化**（它只在撤销栈 / 会话内存里活着，本文件里
+    /// 没有任何 `#[derive(Serialize)]` 的 op），所以不需要 serde 默认值；
+    /// 旧代码里构造 `Op::Arrow` 的地方补一个 `ArrowKind::Solid` 即与改造前逐像素一致。
+    ///
+    /// **R10 起多了第 8 个字段 `head_size`**：箭头头部大小三档（小/中/大）。
+    /// 与 `kind` 同一个理由必须落进 op —— 只读 `Ctx::arrow_head_size` 的话，
+    /// 改完档位再撤销，**旧箭头的头会跟着变大变小**。中档 = 改造前的头长，
+    /// 所以老 op 只要补 `ArrowHead::Normal` 就与 R9 的像素一致。
+    Arrow(
+        (i32, i32),
+        (i32, i32),
+        u32,
+        i32,
+        EndStyle,
+        EndStyle,
+        ArrowKind,
+        ArrowHead,
+    ),
     Pen(Vec<(i32, i32)>, u32, i32),
     Marker(Vec<(i32, i32)>, u32, i32),
     Mosaic([i32; 4]),
@@ -1884,7 +2609,11 @@ enum Op {
 
 /// 插入图片的载荷。`px` 用 `Arc` 共享：`Op` 是 `Clone` 的，撤销/重做栈来回搬时
 /// 不该把几十 MB 的像素缓冲复制一遍。
-#[derive(Clone)]
+///
+/// `PartialEq` 是 AM-0007 加的：`sync_edit_style` 靠 `op == op` 判断"样式真变了没有"，
+/// 而它要能编译就得整条 `Op` 树都是 `PartialEq`。图片这一支**永远走不到比较**
+/// （那个分支直接 `return`），所以 `Arc<Vec<u8>>` 的深比较不会被触发。
+#[derive(Clone, PartialEq)]
 struct ImgOp {
     x: i32,
     y: i32,
@@ -1933,8 +2662,9 @@ fn stamp_color(kind: Stamp, ink: u32) -> u32 {
 
 /// 文字标注的样式（`Op::Text` 的第 5 个字段）
 ///
-/// `family` 存的是 `FONTS` 里的**字体名**而不是下标：撤销/重做栈里的 op 会跟着
-/// `Ops` 一起搬来搬去，存下标的话以后往 `FONTS` 里插一个字体，旧 op 的字体会整体错位。
+/// `family` 存的是**字体族名**而不是下标：撤销/重做栈里的 op 会跟着
+/// `Ops` 一起搬来搬去，存下标的话以后往字体列表里插一个字体，旧 op 的字体会整体错位。
+/// （AM-0007 · R1 之后候选来自系统枚举，这条理由更硬：换台机器下标就不一样了。）
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct TextStyle {
     /// 实际像素高（由二级条的档位经 `text_px()` 换算而来）
@@ -1942,6 +2672,18 @@ struct TextStyle {
     bold: bool,
     italic: bool,
     family: &'static str,
+    /// **描边字**（`true` = 空心 / 描边，`false` = 实心填充）。AM-0007 · R2。
+    ///
+    /// 为什么状态要落进 op 而不是只放在 `Ctx` 里：撤销 / 重做搬的是 op 本身 ——
+    /// 只读 `Ctx::text_stroke` 的话，切换两态再撤销，**旧文字会跟着变形**。
+    /// 默认 `false`（= 改造前的观感），所以老 op / 老截图不受影响。
+    stroke: bool,
+    /// 文本框的**旋转角度**（度，0..359，屏幕坐标系顺时针）。AM-0007 · R4。
+    ///
+    /// 为什么用 `i32` 而不是 `f32`：`TextStyle` 必须 `Eq`（`sync_edit_style` 靠
+    /// `Op == Op` 判断"样式真变了没有"），`f32` 不满足 `Eq`；整数度对"肉眼看得出的
+    /// 旋转"完全够用（1° 的分辨率已经细于拖动本身的手抖）。
+    angle: i32,
 }
 
 impl Default for TextStyle {
@@ -1950,7 +2692,10 @@ impl Default for TextStyle {
             size: text_px(TEXT_SEL_DEF),
             bold: false,
             italic: false,
-            family: FONTS[0],
+            family: DEFAULT_FONT,
+            /* 默认填充字 / 不旋转 —— 与改造前逐像素一致（AC-02 的"旧文字不被追溯改"） */
+            stroke: false,
+            angle: 0,
         }
     }
 }
@@ -1968,9 +2713,13 @@ impl Op {
                 let pad = w + 2;
                 [r[0] - pad, r[1] - pad, r[2] + pad * 2, r[3] + pad * 2]
             }
-            Op::Arrow(p0, p1, _, w, _, _) => {
+            Op::Arrow(p0, p1, _, w, _, _, _, hs) => {
                 let r = norm4(*p0, *p1);
-                let pad = w + 2;
+                /* R10：楔形最宽处是**头底**（0.52×头长×档位），粗线 + 大档下远大于 w。
+                   只按 `w + 2` 给 pad 的话，擦除 / 移动箭头会在头两侧留下残影 ——
+                   脏矩形必须真的包住画出来的东西。 */
+                let len = seg_len(*p0, *p1);
+                let pad = (arrow_max_half(*w, hs.k(), len).ceil() as i32).max(*w) + 2;
                 [r[0] - pad, r[1] - pad, r[2] + pad * 2, r[3] + pad * 2]
             }
             Op::Number(x, y, _, _) => [*x - 14, *y - 14, 28, 28],
@@ -2026,6 +2775,20 @@ enum Drag {
     Draw,
     /// 拖动已插入的图片（Select 点中图片本体时）；下标指向 `ops`。
     MoveImg(usize),
+    /// R4：拖文本框的旋转角度（松开 = 落定）
+    Rotate,
+    /// **R10-4：拖箭头的一个端点**（owner：「二次调整要可以随意拖动头部和尾部的」）。
+    /// 第一个参数 = `ops` 里的下标，第二个 = 拖哪一端（`0` = 尾 p0、`1` = 头 p1）。
+    ///
+    /// 为什么不复用 `Resize`：那套是"改选区的某个角"，几何在 `resize_sel` 里按矩形算；
+    /// 箭头的端点是一个**带方向的点**，既不是角也不是中点，套进去只会让两边都变模糊。
+    ArrowEnd(usize, u8),
+    /// R12：拖动**元素本体**（第一个真正可平移的手势）。
+    /// 与 `MoveImg` 的区别：那个是 Select 点中图片的**既有**手势（尤其别动它，
+    /// 它的 `img0` 记账与 `image_at` 命中是一套的）；这个是"任意可调态元素"。
+    /// 下标指向 `ops`；拖动期间只有 `op_move_to` 会改它，松手时由 `commit_move_op`
+    /// 结算成一条撤销。
+    MoveOp(usize),
 }
 
 /// 一次交付的结果：覆盖层 → 会话线程 → `am_snip_finish`。
@@ -2054,6 +2817,19 @@ impl Done {
             from: None,
         }
     }
+}
+
+/// 一次文字框旋转拖拽的现场（AM-0007 · R4）
+///
+/// 三个字段各管一件事，缺一个都会有具体坏处：
+/// · `i`：改的是哪个 op（拖到一半元素被删 / 撤销 → 下标失效，用之前必须重新核对）；
+/// · `a0`：**进入旋转态那一刻的角度** —— Esc 要能一次退回这里（不是退 1°）；
+/// · `undo`：这次拖拽有没有往 `el_undo` 里记过一笔（Esc 取消时按它决定要不要撤回）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RotDrag {
+    i: usize,
+    a0: i32,
+    undo: bool,
 }
 
 struct Ctx {
@@ -2090,6 +2866,18 @@ struct Ctx {
     color: u32,
     width: i32,
     drag: Drag,
+    /// **"抓过鼠标还没还"的记账**（R12-B14）：`grab_mouse` 置 true，
+    /// `release_drag_capture` 置 false。
+    ///
+    /// 为什么要一个字段：`SetCapture` / `ReleaseCapture` 是**全局**副作用，漏还一次的
+    /// 后果是"整块屏幕的鼠标都归我们、别的程序点不动"，而这种泄漏在别处没有任何信号 ——
+    /// 离屏测试里 `CUR == 0`，`SetCapture` 根本不发生，只能靠记账把它变成一个
+    /// 可断言的布尔量（见用例 `r12_right_click_during_a_drag_releases_the_mouse_capture`）。
+    ///
+    /// 口径：它记的是**意图**（"我们抓过"），不是 `GetCapture() == 我们的窗口`
+    /// —— 后者要真窗口才成立。判"该不该 ReleaseCapture"时与 `drag` 的类型取或
+    /// （见 `release_drag_capture`）：任一条成立就还回去，多还一次无害。
+    capture_held: bool,
     anchor: (i32, i32),
     cur: (i32, i32),
     pts: Vec<(i32, i32)>,
@@ -2117,20 +2905,53 @@ struct Ctx {
     /// 箭头的**头（起点）/ 尾（终点）**样式（owner ③）。
     ///
     /// 0.6.11 这里是 `arrow_style: u8`（0/1 两种"样式"，其实画出来一模一样），
-    /// 现在换成两端各自可选的 `EndStyle`；二级条那两格点的就是它俩。
-    /// 默认 `头 = 无 / 尾 = 箭头`，落库出来的 op 与 0.6.11 的像素一致。
+    /// 现在换成两端各自可选的 `EndStyle`；**AM-0007 · R8 起二级条不再暴露它俩的
+    /// 循环**（那两格改成选箭头类型），但字段保留：
+    /// · 它是 `Op::Arrow` 的落库来源，`b4_arrow_styles_are_frozen_into_the_op` 钉着；
+    /// · 默认 `头 = 无 / 尾 = 箭头`，落库出来的 op 与 0.6.11 的像素一致。
+    /// UI 改类型时会**强制**把这对值设回 `(None, Arrow)`（见 `ArrowKind::ends`），
+    /// 于是"另一端不留任何标记"是结构性的，不靠"用户别乱点"。
     arrow_head: EndStyle,
     arrow_tail: EndStyle,
+    /// 箭头的**类型**（AM-0007 · R8）：实心 / 线框。二级条那两格选的就是它。
+    ///
+    /// 与 `arrow_head` / `arrow_tail` 的分工：那两个是"端点装饰器"（还带着
+    /// 圆头 / 平头这些老能力），这个决定**整个箭头长什么样**（杆怎么画、头是实心还是两笔）。
+    /// 点类型格时会把 head/tail 强制设成 `(None, Arrow)`，于是"只有一头有箭头"成立。
+    arrow_kind: ArrowKind,
+    /// 箭头**头部大小档**（R10，owner：「要像 Snipaste 那样单独调」）。
+    ///
+    /// 与 `width` 相互独立：`width`（滚轮 / `[` `]`）决定杆的粗细与所有楔形尺寸的基数，
+    /// `arrow_head_size` 只是头长的乘数（`ArrowHead::k`）。两者都生效，
+    /// 且落库时**一起写进 `Op::Arrow`**（第 8 个字段，撤销 / 重做不变形）。
+    arrow_head_size: ArrowHead,
     /// 文字：粗体 / 斜体 / 字体族下标 / 字号档位下标
     bold: bool,
     italic: bool,
     font: usize,
     text_sel: usize,
+    /// 文字二级条 `A` 钮的**描边字 / 填充字**两态（AM-0007 · R2）。
+    ///
+    /// 为什么是独立字段、不复用 `fill`：`fill` 是**形状**的填充开关（`F` 键 / 形状
+    /// 二级条那格），owner 明确说「只作用文字（描边字/填充字）」、形状的 `F` 不许动。
+    /// 两个状态混用一个字段的话，切个文字就会把形状的填充也一起改掉。
+    /// 新打的字按它落库（`TextStyle::stroke`），**已存在的旧文字不被追溯改**。
+    text_stroke: bool,
+    /// 字体族候选（AM-0007 · R1：`font_families()` 枚举的系统字体，会话开始时拷一份）。
+    ///
+    /// 缓存进 `Ctx` 而不是每次开下拉都枚举：`EnumFontFamiliesExW` 是同步回调式枚举，
+    /// 一次要建上百个 `String`；挂在"点开下拉"这条路上就是肉眼可见的卡顿。
+    /// `font` 是这个列表的下标，`drop_items(Font)` / `drop_current` / `drop_apply`
+    /// 全都读它（**唯一真源**）。
+    fonts: Vec<&'static str>,
     /// 打开中的下拉（字体 / 字号）与它的几何、悬停项。
     /// **同一时刻只允许一个**，且几何由 `drop_layout` 算一次、绘制与命中共用。
     drop: Option<DropKind>,
     drop_hover: Option<usize>,
     drop_rect: [i32; 4],
+    /// 下拉的**滚动偏移**（第一个可见项的真实下标）。R1 起字体可能 100+ 项，
+    /// 列表只显示 `DROP_MAX_ROWS` 行，其余靠滚轮（`drop_scroll_by`）。
+    drop_scroll: usize,
     /// 橡皮擦半径（二级条"大小"格在 4 档里轮换；默认 17，与实拍悬停提示一致）
     eraser_r: i32,
     /* ---------- 荧光笔「本笔内每像素只混一次」的遮罩（AM-0008） ----------
@@ -2245,6 +3066,82 @@ struct Ctx {
     sel_op: Option<usize>,
     /// 拖图片时，按下那一刻的原矩形；移动量 = 当前点 - `anchor`。
     img0: [i32; 4],
+    /* ---------- 二次编辑 / 删除 / 旋转（AM-0007 · R4 / R6） ---------- */
+    /// **当前工具画出来的最后一个元素**的下标（"当前元素"）。
+    ///
+    /// 这是 R6 门禁的载体：owner 的原话是「只能二次操作当前画的内容，切换工具后
+    /// 就不可再次操作」。所以可调范围**不是**"所有元素"，而是"这一个 + 工具没换过"：
+    /// · 每 push 一个 op 就把它指过去（`note_new_op`）；
+    /// · `set_tool` / `bar_tool_click` 一律清成 `None`（切工具 = 交还可调性）。
+    cur_op: Option<usize>,
+    /// 正处在**可调态**的那个元素（点中 `cur_op` 才进来，见 `pick_edit_at`）。
+    /// 同一时刻最多一个；画着虚线选框 + 两个浮层按钮（`draw_edit_sel`）。
+    edit_op: Option<usize>,
+    /// 文字框的**旋转拖拽态**（R4）：`Some(..)` = 正在拖角度，Esc 取消。
+    rot_drag: Option<RotDrag>,
+    /// **元素级撤销栈**（R4 / R6）：`(位置, 改动之前那里的 op)`。
+    ///
+    /// `None` 表示"这个位置本来是空的"（= 一次**插入**，典型场景是删除之后的撤销：
+    /// 撤销把 op 插回去，重做时那个位置又该变空）。这一对 `Some/None` 让
+    /// "删一条 / 改一条"共用同一套 push/pop，不需要再养一个枚举。
+    ///
+    /// 为什么不能只靠 `ops` / `redo` 那一对栈：那是"撤销最后一笔"的语义
+    /// （`ops.pop()` → `redo.push()`），而删除 / 改属性动的是**中间**某一个 op ——
+    /// 只把它塞进 `redo` 的话，Ctrl+Z 弹的是 `ops` 的末尾，被删的那个永远回不来。
+    el_undo: Vec<(usize, Option<Op>)>,
+    el_redo: Vec<(usize, Option<Op>)>,
+    /// 选中元素的浮层按钮矩形（删除 / 旋转）。0 宽 = 不画（与 `menu` 同一套惯例）。
+    el_acts: [i32; 4],
+    /* ---------- 箭头端点把手（R10-4） ---------- */
+    /// 箭头两个端点的**命中矩形**：`[0]` = 尾（p0）、`[1]` = 头（p1）。
+    ///
+    /// 全 0 = 没有把手（未选中 / 选中的不是箭头）。判据与 `el_acts` 同一套惯例
+    /// （宽 ≤ 0 就当它不存在），所以"看不见的把手永远点不中"在结构上成立。
+    /// 只在 `draw_el_ends` 里写、在 `el_end_hit` 里读 —— 绘制与命中共用一份几何。
+    el_ends: [[i32; 4]; 2],
+    /// 端点拖拽的**拖动前快照**（`Drag::ArrowEnd` 按下时记，松手时结算）。
+    ///
+    /// 为什么要它：owner 要"拖完松手才一步入撤销栈"，而拖动过程是逐帧改 `ops[i]` 的
+    /// —— 没有起点就既算不出"这一步该不该记"，也做不到"长度 < 2px 时退回原样"。
+    end_before: Option<Op>,
+    /// R12：**元素本体拖动**的拖动前快照 + 下标（`Drag::MoveOp` 按下时记，松手时结算）。
+    ///
+    /// 与 `end_before` 同一套纪律，只是多带了"改的是哪个下标"：
+    /// · 拖动是**逐帧改 `ops[i]`**，位移必须从**按下那一刻**的几何起算（`op_move_to`
+    ///   拿这份快照算 bbox）—— 逐帧累加会被"夹在画布内"的取整慢慢磨偏；
+    /// · 一次手势只该入**一条**撤销，所以起点必须留着，松手时才能判"到底动了没有"
+    ///   （`commit_move_op`）；没有它，按一下没拖也会往撤销栈里塞空步骤；
+    /// · 带下标的理由与 `end_before` 的孪生兄弟 `el_ends` 一致：拖到一半元素被删 /
+    ///   撤销，下标会指向**别的**元素，用之前必须能发现对不上。
+    move_from: Option<(usize, Op)>,
+    /// **文字输入框的矩形**（R5：1px 黑边跟着它画）。
+    ///
+    /// 为什么要单独存：`editing` 只是"文字锚点 = 点击点"（与 `Op::Text` 的落点一致），
+    /// 而输入框自己是被夹过屏幕、加了内距的另一个矩形 —— 用锚点画边框会错位。
+    edit_rect: [i32; 4],
+    /// **上一次左键按下**的时刻与位置（R11-5.1 的双击判定）。
+    ///
+    /// 为什么自己判而不用 `WM_LBUTTONDBLCLK`：覆盖层的窗口类是 `style: 0` 注册的，
+    /// **没有 `CS_DBLCLKS`**，系统根本不发那条消息；而那个类名是固定的
+    /// （`AMSnipNative`）、一个进程里只注册一次 —— 给它补 `CS_DBLCLKS` 只在
+    /// **第一次**注册时有效，之后每一场截图都拿不到双击消息。
+    /// 所以双击必须**自己判**：两次按下间隔在系统双击时间内、且落点足够近。
+    ///
+    /// ⚠ **R11 · P3-2：这一项必须在**每一次**左键按下时刷新**（哪怕那一按
+    /// 点在工具条上、走了 early return）。以前只在"走到双击判定那一步"才记，
+    /// 于是"点文字 → 点工具条 → 再点文字"会因为中间那次没记而被**误判成双击**
+    /// → 误开行内编辑。刷新点见 `on_mouse` 的最前段。
+    last_click: Option<(std::time::Instant, i32, i32)>,
+    /// 上一次判定**是不是**双击（Windows 口径：`DOWN / DBLCLK / DOWN`）。
+    ///
+    /// 没有它的话，同一处连点三下会连着判成两次双击（第二下、第三下都算），
+    /// 而系统只把**第二下**当双击。多一个字段换来与 Windows 一致的手感。
+    dbl_pending: bool,
+    /// **正在被行内编辑的那条文字**（`ops` 的下标）；`None` = 新打一条。
+    ///
+    /// R11-5.1：双击一条已存在的文字 → 打开输入框改**它**（而不是新推一条）。
+    /// 提交时走 `finish_text_commit` 的"原地改"那一支（进撤销栈、可 Ctrl+Z）。
+    reedit_op: Option<usize>,
     /// 一次性提示（插入失败等）：文案 + 出现时刻。到点自动消失。
     notice: Option<(String, std::time::Instant)>,
     /// 提示条的**落点**（AM-0006）。`Some(p)` = 浮在光标 `p` 旁边的小胶囊
@@ -2399,6 +3296,58 @@ struct Ctx {
 unsafe impl Send for Ctx {}
 
 static CTX: Mutex<Option<Box<Ctx>>> = Mutex::new(None);
+
+/// **单测之间共用全局 `CTX` 时的串行锁**（只在 `cfg(test)` 下存在）。
+///
+/// `on_mouse` / `on_move` / `wnd_proc` 走的是**全局** `CTX`（真机上就是全局的），
+/// 于是"把 ctx 塞进全局、再驱动它"的那些用例**必须互斥** ——
+/// 否则两个用例会互相把对方的 ctx 换掉 / 取走：
+/// 症状是 `expect("ctx 还在")` 当场炸掉，更糟的情况是**断言的是别人的 ctx**
+/// （断言照样绿，但验的根本不是自己摆的那个场景）。
+///
+/// 为什么以前没炸：并行测试的调度恰好把它们错开了；代码一改（哪怕只是多了几行绘制）
+/// 调度就变了，两条用例撞在一起 —— 这属于**测试自身的隔离缺陷**，
+/// 不是产品代码的缺陷，但它会让整条 `cargo test` 变红，所以必须修。
+///
+/// **R11 · P3-5**：锁本身是**私有**的，外部只能通过 `TestCtxGuard::new()` /
+/// `with_test_ctx()` 拿到它 —— 于是"忘了拿锁"在**用法层面**就不可能发生。
+#[cfg(test)]
+static CTX_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// 测试里"独占全局 `CTX`"的守卫（R11 · P3-5 的构造式封装）。
+///
+/// 用法：`let _ctx_guard = TestCtxGuard::new();` —— 守卫必须活到用例结束。
+/// 类型名自带说明，review 时一眼能看出它在那儿（以前是一行裸的
+/// `CTX_TEST_LOCK.lock()...`，忘了写就**静默**地和别的用例抢全局 ctx）。
+#[cfg(test)]
+struct TestCtxGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestCtxGuard {
+    /// 握住全局 `CTX` 的独占权。
+    fn new() -> Self {
+        TestCtxGuard {
+            _lock: CTX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+}
+
+/// 握住全局 `CTX` 的独占权，把 `c` 装进全局，跑 `f`，再把 ctx 取回来。
+///
+/// **这是"碰全局 ctx"的推荐入口** —— 独占权在这一句里就握住了，
+/// 调用方不可能"忘了拿锁"（不经过这里就拿不到装进全局的那个 ctx）。
+/// `f` 里可以调 `on_mouse` / `on_move` 那些走全局 ctx 的生产函数。
+#[cfg(test)]
+fn with_test_ctx<R>(c: Box<Ctx>, f: impl FnOnce() -> R) -> (Box<Ctx>, R) {
+    let _guard = TestCtxGuard::new();
+    *CTX.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+    let r = f();
+    let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+    let c = g.take().expect("ctx 还在");
+    (c, r)
+}
 static CUR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /* ---------- 文字输入框的配色（AM-0007 修 2 ①） ----------
@@ -2419,6 +3368,17 @@ static CUR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new
 static EDIT_INK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x1A1A18);
 static EDIT_KEY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xF2F2F2);
 static EDIT_BRUSH: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// **插入符的固定颜色**（AM-0007 · R5）：owner 原话「在输入的时候会有黑色描边，
+/// 并且光标也是黑色的（默认情况下，颜色按用户选的颜色来决定）」。
+///
+/// 读法：**输入态**（边框 + 插入符）恒为黑；**提交后的字形**仍用用户选的颜色
+/// （`Op::Text` 的 `c` = `self.color`，这一条一个字都没动）。
+/// 用常量而不是字面量 `0x000000`：单测能直接钉住"插入符不是用户色"这件事。
+const EDIT_CARET_INK: u32 = 0x000000;
+
+/// 输入框那圈 1px 黑边的颜色（R5，与插入符同色 —— 输入态是一套视觉）
+const EDIT_BORDER_INK: u32 = 0x000000;
 
 /* ---------- 插入符（owner ②） ----------
 
@@ -2551,8 +3511,16 @@ static HOOK_BTN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 static HOOK_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static HOOK_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// 钩子回调叫醒主循环用的私有消息（`WM_APP` 之上，本文件没有别的 `WM_APP` 用户）。
+/// 钩子回调叫醒主循环用的私有消息（`WM_APP` 之上）。
 const WM_APP_LONGCLICK: u32 = 0x8001;
+/// "上一次 `EN_CHANGE` 没抢到 `CTX` 锁，延后再做一次"的私有消息。
+///
+/// 为什么需要它（R9 输入框自适应宽度）：`EN_CHANGE` 是 EDIT 发给父窗口的通知，
+/// 正常情况下由消息循环派发、锁是空的；但万一哪天有人在**持锁区间**里对 EDIT 做了
+/// `SetWindowText`，这一记就会同步重入 `wnd_proc` —— 那时再 `lock()` 就是自死锁
+/// （`EDIT_INK` 注释里那笔账）。所以 `WM_COMMAND` 里用 `try_lock`，
+/// 抢不到就投这一记消息，等那一层锁放开后从消息循环回来再算宽度，语义完全一样。
+const WM_APP_EDITFIT: u32 = 0x8002;
 
 const WH_MOUSE_LL: i32 = 14;
 const LL_M_DOWN: [u32; 3] = [0x0201, 0x0204, 0x0207]; // 左 / 右 / 中 按下
@@ -3190,6 +4158,13 @@ const ICONS: &[(&str, &[(u8, f32, &str)])] = &[
         (0, 1.0, "M5.2 13.4v6.4h13.6v-6.4"),
     ]),
     ("close", &[(0, 1.0, "M6.4 6.4l11.2 11.2M17.6 6.4L6.4 17.6")]),
+    /* ---- AM-0007 · R4：文本框的两个操作按钮 ----
+       「旋转」画成**带箭头的开口圆环**（不是实心圆）：语义是"绕着转"，圆环是唯一
+       一眼能读出来的形状；「删除」用标准垃圾桶（桶身 + 两道竖线 + 桶盖）。
+       两者都不含中文，所以 `draw_icon` 的像素直绘就能画。 */
+    /* 旋转：开口圆环 + 箭头（同一个字符串里的三个子路径，`svg_polys` 按 M 切） */
+    ("rotate", &[(0, 1.0, "M18.6 12A6.6 6.6 0 1 1 12 5.4 M12 5.4l3.1-2.1 M12 5.4l3.2 2.4")]),
+    ("trash", &[(0, 1.0, "M5.5 7.2H18.5 M9.6 7.2V5.1H14.4V7.2 M7.2 7.2l1 11.8h7.6l1-11.8 M10.5 10.4V16.1 M13.5 10.4V16.1")]),
     /* 橡皮擦（Snipaste 主条第 7 格）：斜放的橡皮块 + 一条分界线。
        造型照 `.workbuddy/s-left.png` 的第 6 颗图标：左下是刃口、右上是擦头，
        中间那道斜线是"橡皮擦了半截"的特征线。 */
@@ -3239,6 +4214,30 @@ fn norm4(a: (i32, i32), b: (i32, i32)) -> [i32; 4] {
 
 fn inside(r: [i32; 4], x: i32, y: i32) -> bool {
     x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
+}
+
+/// 两点之间的欧氏长度（箭头那几处几何都要"线长"当输入）。
+///
+/// 单独抽出来的理由：`arrow_len` / `shaft_backoff` / `wedge_arrow_poly` 全都要它，
+/// 每处各写一遍 `((dx*dx+dy*dy) as f32).sqrt()` 迟早有一处漏了 `as f32`（整数溢出）。
+pub(super) fn seg_len(p0: (i32, i32), p1: (i32, i32)) -> f32 {
+    let (dx, dy) = ((p1.0 - p0.0) as f32, (p1.1 - p0.1) as f32);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// 箭头在**垂直于线身**方向上的最大半宽（R10 实心箭头是填充楔形）。
+///
+/// 最宽处是**头底**：`0.52 × 头长 × 档位`。它比 `w/2` 大得多（w=24、大档时
+/// 头长 108 → 半宽 56，而 w/2 只有 12），所以：
+/// · `Op::bbox`（脏矩形）不按它算 → 擦除 / 移动箭头会在头两侧留下残影；
+/// · `op_hit`（命中）不按它算 → "点头部"点不中，R6 的可调态进不去。
+/// 线框 / 开口两型也共用这个上界（它们的头用的是同一套 `arrow_len` 比例，
+/// 0.42×头长 ≤ 0.52×头长），所以一条式子覆盖三型。
+pub(super) fn arrow_max_half(w: i32, head_scale: f32, line_len: f32) -> f32 {
+    let wf = w.max(1) as f32;
+    let tail = wf * 0.22;
+    let head = arrow_len(w, line_len) * head_scale.max(0.1) * 0.52;
+    head.max(tail).max(wf * 0.5)
 }
 
 /// 插入图片的长边上限：屏幕短边的 80%。留出余量，图片才不会顶到屏幕边、
@@ -3760,6 +4759,346 @@ fn resize_sel(sel0: [i32; 4], i: usize, anchor: (i32, i32), cur: (i32, i32)) -> 
 /// 只在第一条上打，正常使用不会把日志刷满。
 static WHEEL_LOG_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/* ==================== 二次编辑 / 旋转的几何（纯函数，好单测） ====================
+
+   这一组都不碰 `Ctx` / GDI —— 测试可以直接断言"转 0° 不移动""转 90° 中心不变"
+   "掩码膨胀出来的是一圈空心环"。像素级的绘制（`draw_text_op`）读它们。 */
+
+/// 角度归一化到 `0..=359`（负数 / 超 360 都收进来）
+///
+/// 为什么需要：拖拽算出来的是 `atan2` 的 `-180..180`，而 op 里存的是 0..359 ——
+/// 不归一化的话同一个方向会存成两个值，`sync_edit_style` 的 `op == op` 判据
+/// 就会在"角度没变"时也判成变了（每帧都往撤销栈里塞一笔）。
+fn norm_deg(deg: i32) -> i32 {
+    let d = deg % 360;
+    if d < 0 {
+        d + 360
+    } else {
+        d
+    }
+}
+
+/// 以 `center` 为轴、指向 `(x, y)` 的方向角（度，0..359，屏幕坐标系：y 向下 = 顺时针正）
+fn angle_from_center(cx: i32, cy: i32, x: i32, y: i32) -> i32 {
+    let dx = (x - cx) as f32;
+    let dy = (y - cy) as f32;
+    if dx == 0.0 && dy == 0.0 {
+        return 0;
+    }
+    norm_deg(dy.atan2(dx).to_degrees().round() as i32)
+}
+
+/// 一段 `w×h` 的文字绕**自身中心**转 `deg` 度之后，`DrawTextW` 的起点该落在哪。
+///
+/// 推导：GDI 的 `lfEscapement` 让文字绕**排列起点**转，而不是绕中心。
+/// 设起点为 `S`，未旋转时文字中心相对 `S` 是 `(w/2, h/2)`；旋转 θ 之后这个偏移
+/// 变成 `R(θ)·(w/2, h/2)`。要让"转完看起来还长在原处"，就得让旋转后的中心落回
+/// 原来的中心 `(cx, cy)`，于是 `S = (cx, cy) - R(θ)·(w/2, h/2)`。
+///
+/// 测试钉住三条：θ=0 → 就是左上角；θ=180 → 中心不变（起点跑到右下）；
+/// 任意 θ 下 `S + R(θ)·(w/2,h/2)` 恒等于 `(cx, cy)`。
+fn rotated_text_origin(cx: i32, cy: i32, w: i32, h: i32, deg: i32) -> (i32, i32) {
+    let t = (norm_deg(deg) as f32).to_radians();
+    let (sin, cos) = (t.sin(), t.cos());
+    let hw = w as f32 / 2.0;
+    let hh = h as f32 / 2.0;
+    let dx = hw * cos - hh * sin;
+    let dy = hw * sin + hh * cos;
+    ((cx as f32 - dx).round() as i32, (cy as f32 - dy).round() as i32)
+}
+
+/// 一段 `w×h` 的文字转 `deg` 度之后的**外接矩形**尺寸（`(宽, 高)`）。
+///
+/// 用途：描边字要在离屏位图上取掩码，位图必须装得下**转完**的字形。
+fn rot_bounds(w: i32, h: i32, deg: i32) -> (i32, i32) {
+    let t = (norm_deg(deg) as f32).to_radians();
+    let (sin, cos) = (t.sin().abs(), t.cos().abs());
+    let rw = (w as f32 * cos + h as f32 * sin).round() as i32;
+    let rh = (w as f32 * sin + h as f32 * cos).round() as i32;
+    (rw.max(1), rh.max(1))
+}
+
+/// 一个 `w×h` 的矩形绕**自身中心**转 `deg` 度之后的**四个角**（纯函数，好单测）。
+///
+/// 角度口径与 `rotated_text_origin` / `angle_from_center` **完全一致**：
+/// 屏幕坐标系 y 向下 = **顺时针为正**，旋转矩阵是
+/// ```text
+///   (dx, dy) → (dx·cos − dy·sin, dx·sin + dy·cos)
+/// ```
+/// （`rotated_text_origin` 的推导里用的就是这一个矩阵 —— 所以"文字怎么转"
+/// 与"选框怎么转"永远是同一套口径，不会出现"框比字歪了 90°"这种事）。
+///
+/// 返回的四个点依次是**局部坐标里的**左上 → 右上 → 右下 → 左下旋转之后的位置 ——
+/// 所以 `corners[1]` 恒是"右上角"，选中框的按钮就跟着它走（`el_acts_rect_at`）。
+///
+/// 单测钉四件事：0° 时就是原来的四个角；90° 时宽高互换；
+/// 负角度与 `360 − |deg|` 等价；中心永远不动（四个角到中心的距离恒定）。
+fn rot_rect_corners(cx: f32, cy: f32, w: f32, h: f32, deg: i32) -> [(f32, f32); 4] {
+    let t = (norm_deg(deg) as f32).to_radians();
+    let (sin, cos) = (t.sin(), t.cos());
+    let hw = w / 2.0;
+    let hh = h / 2.0;
+    /* 局部坐标里的四个角：左上、右上、右下、左下 */
+    let local = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+    let mut out = [(0.0f32, 0.0f32); 4];
+    for (i, (lx, ly)) in local.iter().enumerate() {
+        out[i] = (cx + lx * cos - ly * sin, cy + lx * sin + ly * cos);
+    }
+    out
+}
+
+/// 字形掩码的**空心环**：`mask` 里"外扩 1px 之后、但不在原掩码里"的那些像素。
+///
+/// 这就是 R2「描边字 = 空心」的像素级定义：只画字形**外沿那一圈**，内部一个像素都不填，
+/// 于是字的内部透出底图（真正的空心），外沿是当前标注色。
+///
+/// 单测（`outline_ring_of_one_pixel_is_its_eight_neighbours`）：一个孤立像素的外环
+/// 恰好是它八邻域那 8 个格子 —— 这个断言同时钉住了"是 8 邻域（不是 4）"和
+/// "原像素自己不在环里（内部不填）"。
+fn outline_ring(mask: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; mask.len()];
+    for y in 0..h {
+        for x in 0..w {
+            if mask[y * w + x] != 0 {
+                continue;
+            }
+            let mut near = false;
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    if mask[ny as usize * w + nx as usize] != 0 {
+                        near = true;
+                        break;
+                    }
+                }
+                if near {
+                    break;
+                }
+            }
+            if near {
+                out[y * w + x] = 1;
+            }
+        }
+    }
+    out
+}
+
+/// 箭头的两个端点 `(尾 p0, 头 p1)`；不是箭头就是 `None`（R10-4 的端点把手只认箭头）。
+///
+/// 为什么单拎一个函数：端点拖拽、把手版式、松手校验（长度 < 2px 要退回）三处都要取它，
+/// 各写一遍 `match op { Op::Arrow(p0, p1, ..) => .. }` 时，只要有一处写成 `(p1, p0)`
+/// 就会变成"拖头却动了尾"，而画面上看起来只是"方向不对"，极难定位。
+fn arrow_ends_of(op: &Op) -> Option<((i32, i32), (i32, i32))> {
+    match op {
+        Op::Arrow(p0, p1, ..) => Some((*p0, *p1)),
+        _ => None,
+    }
+}
+
+/// 一个 op 对应的工具（R6 门禁的判据："这个元素是不是当前工具画的那一类"）
+fn op_tool(op: &Op) -> Option<Tool> {
+    match op {
+        Op::Rect(..) => Some(Tool::Rect),
+        Op::Ellipse(..) => Some(Tool::Ellipse),
+        Op::Line(..) => Some(Tool::Line),
+        Op::Arrow(..) => Some(Tool::Arrow),
+        Op::Pen(..) => Some(Tool::Pen),
+        Op::Marker(..) => Some(Tool::Marker),
+        Op::Mosaic(..) | Op::MosaicPath(..) => Some(Tool::Mosaic),
+        Op::Blur(..) | Op::BlurPath(..) => Some(Tool::Blur),
+        Op::Text(..) => Some(Tool::Text),
+        Op::Number(..) => Some(Tool::Number),
+        Op::Block(..) => Some(Tool::Block),
+        Op::Callout(..) => Some(Tool::Callout),
+        Op::Stamp(_, _, _, Stamp::Check) => Some(Tool::Check),
+        Op::Stamp(_, _, _, Stamp::Cross) => Some(Tool::Cross),
+        Op::Stamp(_, _, _, Stamp::Smiley) => Some(Tool::Sticker),
+        Op::Image(..) => Some(Tool::Image),
+        Op::Erase(..) => Some(Tool::Eraser),
+    }
+}
+
+/// 这个元素能不能进"二次调整"（R12：橡皮擦永远不行）。
+///
+/// 为什么需要这条门禁（owner 原话：「橡皮擦不需要二次调整，直接作用上去的」）：
+/// 橡皮擦每画完一笔都会 `note_new_op` 把 `cur_op` 指到刚生成的那条 `Op::Erase`，
+/// 而 `op_tool(Op::Erase(..)) == Some(Tool::Eraser)`、`op_hit` 对擦痕走的是
+/// "紧外框"那一支（`op_rect` → `bbox()`）—— 于是**第二笔只要落进上一次擦过的
+/// 区域**（擦痕的 bbox 就是命中区）就被 `pick_edit_at` 判成"点中元素"，
+/// `on_mouse` 直接 `return`，这一笔什么都没擦掉。用户看到的表现正是
+/// "橡皮擦要再点一下 / 二次调整才擦得动"。
+///
+/// 同一条门禁在 `Tool::Select` 里更关键：擦痕是**看不见的** op、又排在最上层，
+/// `find_map` 从顶层往下找 ⇒ 擦过的区域会**盖住**下面的文字 / 形状，点不中它们。
+///
+/// 语义上它也不该可调：擦痕是"一次性把这块像素还原成冻结帧"的动作，不是一个能改
+/// 属性的元素 —— 没有颜色、没有线宽、没有可拖的端点，"虚线框 + 删除/旋转按钮 +
+/// 拖本体"对它全都没有意义。
+fn op_editable(op: &Op) -> bool {
+    !matches!(op, Op::Erase(..))
+}
+
+/// 把一条 op 整体平移 `(dx, dy)`（R12：拖动元素本体用的纯函数）。
+///
+/// 为什么**穷举所有变体、不写 `_ =>`**：以后加新工具（新 op 变体）时，这里会在
+/// **编译期**报错提醒"新元素也得能拖"；写成 `_ => op.clone()` 的话，新元素拖动
+/// 会"点了没反应"—— 画面上完全没有线索，只能等用户报。
+///
+/// 各变体的"位置"在哪（必须与 `op_rect` / `draw_op` 的坐标系一致，抄错就是整体偏移）：
+/// · 矩形类（Rect / Ellipse / Mosaic / Blur / Block / Callout）动 `[0]` / `[1]`（左上角）；
+/// · 直线 / 箭头动**两个端点**（它们有方向，不存在"左上角"这回事）；
+/// · 笔迹类（Pen / Marker / MosaicPath / BlurPath / Erase）逐点平移；
+/// · 点类（Number / Stamp / Text）动 `x, y`；
+/// · 图片动 `x, y`：`px` 是 `Arc`，clone 只加一次引用计数，**绝不复制像素缓冲**。
+fn shift_op(op: &Op, dx: i32, dy: i32) -> Op {
+    if dx == 0 && dy == 0 {
+        return op.clone();
+    }
+    match op {
+        Op::Rect(r, c, w, f) => Op::Rect([r[0] + dx, r[1] + dy, r[2], r[3]], *c, *w, *f),
+        Op::Ellipse(r, c, w, f) => Op::Ellipse([r[0] + dx, r[1] + dy, r[2], r[3]], *c, *w, *f),
+        Op::Line(p0, p1, c, w) => Op::Line(
+            (p0.0 + dx, p0.1 + dy),
+            (p1.0 + dx, p1.1 + dy),
+            *c,
+            *w,
+        ),
+        Op::Arrow(p0, p1, c, w, h, t, k, hs) => Op::Arrow(
+            (p0.0 + dx, p0.1 + dy),
+            (p1.0 + dx, p1.1 + dy),
+            *c,
+            *w,
+            *h,
+            *t,
+            *k,
+            *hs,
+        ),
+        Op::Pen(pts, c, w) => Op::Pen(shift_pts(pts, dx, dy), *c, *w),
+        Op::Marker(pts, c, w) => Op::Marker(shift_pts(pts, dx, dy), *c, *w),
+        Op::Mosaic(r) => Op::Mosaic([r[0] + dx, r[1] + dy, r[2], r[3]]),
+        Op::MosaicPath(pts, r) => Op::MosaicPath(shift_pts(pts, dx, dy), *r),
+        Op::BlurPath(pts, r) => Op::BlurPath(shift_pts(pts, dx, dy), *r),
+        Op::Blur(r) => Op::Blur([r[0] + dx, r[1] + dy, r[2], r[3]]),
+        Op::Number(x, y, n, c) => Op::Number(x + dx, y + dy, *n, *c),
+        Op::Text(s, x, y, c, st) => Op::Text(s.clone(), x + dx, y + dy, *c, *st),
+        Op::Block(r, c) => Op::Block([r[0] + dx, r[1] + dy, r[2], r[3]], *c),
+        Op::Stamp(x, y, c, k) => Op::Stamp(x + dx, y + dy, *c, *k),
+        Op::Callout(r, c, s) => {
+            Op::Callout([r[0] + dx, r[1] + dy, r[2], r[3]], *c, s.clone())
+        }
+        /* 擦痕永远拖不动（`op_editable` 在 `move_op_begin` 就拦掉了），这一支只为
+           "穷举"存在：留着它，以后谁把门禁挪走也不会掉进 `_ =>` 的静默分支。 */
+        Op::Erase(pts, r) => Op::Erase(shift_pts(pts, dx, dy), *r),
+        /* 图片：**只改 x/y**，`px` 直接 clone `Arc`（见本函数的注释） */
+        Op::Image(im) => {
+            let mut m = im.clone();
+            m.x += dx;
+            m.y += dy;
+            Op::Image(m)
+        }
+    }
+}
+
+/// 把一串笔迹点整体平移（`shift_op` 的笔迹分支共用，避免四处各写一遍 `map`）
+fn shift_pts(pts: &[(i32, i32)], dx: i32, dy: i32) -> Vec<(i32, i32)> {
+    pts.iter().map(|&(x, y)| (x + dx, y + dy)).collect()
+}
+
+/// 把"原位移 `raw`"夹到**画布内**（R12 拖动元素本体用）；`pos/len` = 快照的左上角与宽高。
+///
+/// 为什么必须夹：op 存的是画布坐标，元素被拖到画布外面之后用户在屏幕上再也找不回来
+/// —— 与 `arrow_end_to` 把端点夹在 `0 ..= w-1 / h-1` 是同一条理由。
+///
+/// 元素比画布还大时（很长的文字 / 很大的图片）`len > extent`，于是 `lo > hi`：
+/// 两边的**严格**约束（左边缘 ≥ 0 且右边缘 ≤ extent）不可能同时满足。这一支按
+/// **"至少保留 1px 重叠"**兜底 —— 判据 `0 - len < pos + raw < extent`，
+/// 即 `[-(pos+len)+1, extent-1-pos]`（恒非空：`len + extent ≥ 2`）。
+/// ⚠ 这里是 R12-B8b 修掉的缺陷：上一版写 `raw.max(lo)`，只夹左/上，右/下的位移
+/// **原样放行** —— 一条比画布宽的 120 汉字文字往右一拖就整个跑到画布外：画面上什么
+/// 都不剩、虚线框没了、鼠标再也点不到，只能 Ctrl+Z 找回（比"拖不动"更刺眼）。
+fn clamp_op_shift(raw: i32, pos: i32, len: i32, extent: i32) -> i32 {
+    let lo = -pos;
+    let hi = extent - (pos + len);
+    if lo > hi {
+        return raw.clamp(-(pos + len) + 1, extent - 1 - pos);
+    }
+    raw.clamp(lo, hi)
+}
+
+/// 从 op 里取"文字样式"（只有 `Op::Text` 有）。给测试和 `rotate_*` 用。
+fn text_style_of(op: &Op) -> Option<TextStyle> {
+    match op {
+        Op::Text(_, _, _, _, st) => Some(*st),
+        _ => None,
+    }
+}
+
+/// 元素浮层上的两个操作（R4：都是**作用于文本框**的）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ElAct {
+    /// 绿框语义 = 删除这个文本框
+    Delete,
+    /// 红框语义 = 360° 旋转这个文本框
+    Rotate,
+}
+
+/// **双击一条文字**的判定结果（R11-5.1）。
+///
+/// 抽成枚举是为了让"判定"与"动作"分开：**判定是纯逻辑**（能单测），
+/// 动作要开真窗口（测试里造不出来）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TextDbl {
+    /// 可以行内编辑 → 开输入框改 `ops[i]`（`angle == 0`）
+    Edit(usize),
+    /// 转过角度 → 只说一句「旋转过的文字不能行内编辑」
+    Rotated(usize),
+}
+
+/// 快捷键面板的**唯一真源**（AM-0007 · R7）：`(键帽, 说明, 次级说明)`。
+///
+/// 为什么必须抽成常量：以前这份数组埋在 `draw_keys` 里面，改实现的人很容易
+/// 忘了同步它 —— 而"面板上写着有、按下去没反应"比不写更糟（本项目的坑 #46）。
+/// 抽出来之后有单测 `keys_panel_lists_every_new_shortcut` 逐条对着实现念，
+/// 也有 `keys_panel_height_follows_row_count` 钉住"面板高度永远跟着行数走"。
+///
+/// 逐条对应的实现位置（改键时必须同时改这里与那三处之一）：
+/// · 滚轮 / `[` `]` → `wheel_at` 与 `WM_KEYDOWN 0xDB|0xDD`
+/// · `F` 形状填充 → `WM_KEYDOWN 0x46`
+/// · `F1` 重新截图 → `WM_KEYDOWN 0x70` → `Ctx::restart_snip`
+/// · 右键移除当前块 → `WM_RBUTTONDOWN` → `Ctx::right_click_rollback`
+/// · `A`（文字工具）描边/填充 → `WM_KEYDOWN 0x41 if !ctrl && tool == Text`
+/// · `Ctrl+R` 旋转 → `WM_KEYDOWN 0x52 if ctrl` → `Ctx::rotate_enter`
+/// · `Del` 删除选中元素 → `WM_KEYDOWN 0x2E` → `Ctx::delete_edit_op`
+/// · `Ctrl+A` / `Ctrl+C` / `Ctrl+S` / `Ctrl+Z` / `Esc` / 中键 → 老键位，未改
+const KEYS_ROWS: [(&[&str], &str, &str); 12] = [
+    (&["框外拖"], "再框一块（多框选）", "拼接方向 Tab"),
+    (&["再点工具"], "回到选框（可拖选区）", "二级条里改样式"),
+    (&["滚轮"], "线条粗细（Shift 4px）", "[ ] 也能调"),
+    (&["F"], "形状填充", "二级条可切矩形 / 椭圆"),
+    (&["F1"], "重新截图（清空标注）", "覆盖层不退出"),
+    (&["右键"], "移除当前块（没选区就取消）", "还有块就接着调"),
+    (&["A"], "描边字 / 填充字", "只在文字工具下"),
+    (&["Ctrl", "R"], "旋转选中的文本框", "拖动调角度 · Esc 取消"),
+    (&["Del"], "删除选中的元素", "Ctrl+Z 可撤销"),
+    (&["Ctrl", "A"], "选中整屏", "↑↓←→ 微调"),
+    (&["Ctrl", "C"], "复制到剪贴板", "Ctrl+S 存到截图库"),
+    (&["Esc"], "取消", "中键 贴图　　Ctrl+Z 撤销"),
+];
+
+/// 快捷键面板的总高（`draw_keys` 与单测共用的**唯一公式**）
+fn keys_panel_h(rows: usize) -> i32 {
+    const ROW_H: i32 = 24;
+    const PAD: i32 = 12;
+    PAD * 2 + ROW_H * rows as i32
+}
+
 impl Ctx {
     fn put(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
         if x < 0 || y < 0 || x >= self.w || y >= self.h {
@@ -3984,35 +5323,111 @@ impl Ctx {
                 self.pellipse(cx, cy, r[2] / 2, r[3] / 2, *w, *c)
             }
             Op::Line(p0, p1, c, w) => self.pline(p0.0, p0.1, p1.0, p1.1, *w, *c),
-            Op::Arrow(p0, p1, c, w, head, tail) => {
-                /* 起点、终点直接用，方向由它们算 —— 别在这里套 norm4（见 `Op::Arrow` 的注释）。 */
-                let (x0, y0) = *p0;
-                let (x1, y1) = *p1;
-                let (dx, dy) = ((x1 - x0) as f32, (y1 - y0) as f32);
-                let len = (dx * dx + dy * dy).sqrt();
-                /* **线身给装饰让位**（owner 2026-12-02：「尖头是钝的最难受」）。
-                   老画法线身一路铺到端点，w×w 方头把三角尖顶平、从圆盘背面戳出去；
-                   现在带装饰的那端先按 `shaft_backoff` 往回缩，方头藏进装饰里，
-                   尖端只剩三角自己的一个像素宽（越粗越明显的问题就是它）。 */
-                let (ux, uy) = if len > 1e-3 { (dx / len, dy / len) } else { (1.0, 0.0) };
-                let mut b0 = shaft_backoff(*head, *w, len);
-                let mut b1 = shaft_backoff(*tail, *w, len);
-                /* 短线两端都有装饰时，退让量之和可能吃光线身：按比例压，
-                   保住中间至少 2px 的线身（两端装饰允许互相贴住，不再强求分离）。 */
-                let total = b0 + b1;
-                if total > 0.0 && total > len - 2.0 {
-                    let k = (((len - 2.0) / total).max(0.0));
-                    b0 *= k;
-                    b1 *= k;
+            Op::Arrow(p0, p1, c, w, head, tail, kind, head_size) => {
+                /* 三种类型各一套画法，**穷尽 `match`**（`label` / 二级条图标也是 match）：
+                   以后加第四种类型时编译器会在这一处当场拦下，而不是悄悄按 `Solid` 画
+                   （R9b：这条分支原来是 `if Outline / else if Open / else = Solid`，
+                   是全文件唯一一处"漏了新变体也不报错"的地方）。 */
+                match kind {
+                    /* **线框（空心）**：杆是双线轮廓、头是两笔线条，整条轮廓一次画完。
+                       ⚠ 这一支**不读** op 的 `head` / `tail`：线框箭头的终点形状是**类型**
+                       的一部分（永远画），起点端是轮廓自己的平口封边。UI 层 `ends()` 恒为
+                       `(None, Arrow)`，所以"忽略两端装饰"与数据自洽；真有人把
+                       `(Round, Square)` 塞进线框 op，画出来仍是线框箭头 —— 刻意的，
+                       端点装饰器只服务 `Solid` 那一支。 */
+                    ArrowKind::Outline => {
+                        /* R10-5：头部尺寸吃 `head_size`（只影响 hl），杆的双线与起点平口封边
+                           一个像素不变 */
+                        let poly = outline_arrow_poly(*p0, *p1, *w, head_size.k());
+                        let stroke = kind.outline_stroke(*w);
+                        for i in 0..poly.len() {
+                            let a = poly[i];
+                            let b = poly[(i + 1) % poly.len()];
+                            self.pline_aa(a.0, a.1, b.0, b.1, stroke, *c);
+                        }
+                    }
+                    /* **开口（燕尾）** = 实心细杆一路铺到尖端 + 末端两笔张开的 V。
+                       三条要点：
+                       ① 杆**不退让**（`shaft_backoff` 在这里不参与）—— V 的顶点就在尖端，
+                          杆退让会在顶点前面留一段空白，看起来像"箭头断了"；
+                       ② 两笔线**吃线宽**（`open_stroke`），与杆同粗，接缝处才不会出现细脖子；
+                       ③ 终点那两笔 V **就是**这一型的头，永远画，**不读 `tail`**
+                          （`tail` 与类型在数据层天然一致：`ends()` 恒为 `(None, Arrow)`）。
+                          起点端的 `head` 仍按 op 数据画（`draw_arrow_end`）：数据层要求
+                          两头有标记时画面上就该看得到 —— 单头约束由 `ArrowKind::ends` 保证，
+                          而不是靠绘制层偷偷吞掉数据（那样"两头都有头"的探针会失灵）。 */
+                    ArrowKind::Open => {
+                        self.pline(p0.0, p0.1, p1.0, p1.1, *w, *c);
+                        let stroke = kind.open_stroke(*w);
+                        let [a, b] = open_arrow_barbs(*p0, *p1, *w, head_size.k());
+                        self.pline_aa(p1.0 as f32, p1.1 as f32, a.0, a.1, stroke, *c);
+                        self.pline_aa(p1.0 as f32, p1.1 as f32, b.0, b.1, stroke, *c);
+                        let (sx0, sy0) = *p0;
+                        let (sx1, sy1) = *p1;
+                        self.draw_arrow_end(
+                            (sx0, sy0),
+                            ((sx0 - sx1) as f32, (sy0 - sy1) as f32),
+                            *w,
+                            *c,
+                            *head,
+                        );
+                    }
+                    /* **实心**：R10 起 = **一个填充楔形**（杆与头连成一体）。
+                       三件事：
+                       ① `tail == Arrow` 时整条箭头由 `wedge_arrow_poly` 一次填充
+                          （杆从尾到头线性变宽、头是宽三角，中间没有缺口）；
+                       ② 起点端若数据层要求有标记，**照画**（`draw_arrow_end`）——
+                          单头约束由 `ArrowKind::ends` 保证，绘制层不许偷偷吞数据，
+                          否则"两头都有标记"的探针（`second_head_ink` 的阳性对照）会失灵；
+                       ③ `tail` 不是箭头（无 / 圆头 / 平头）时退回**老画法**：
+                          线身 + 两端 `EndStyle` 装饰器 —— 圆头 / 平头那几档的像素
+                          表现一个字节都没变（`b8_arrow_round_*` 守着）。 */
+                    ArrowKind::Solid => {
+                        /* 起点、终点直接用，方向由它们算 —— 别在这里套 norm4
+                           （见 `Op::Arrow` 的注释）。 */
+                        let (x0, y0) = *p0;
+                        let (x1, y1) = *p1;
+                        let (dx, dy) = ((x1 - x0) as f32, (y1 - y0) as f32);
+                        if *tail == EndStyle::Arrow {
+                            /* 楔形：一次 `ppoly_aa` 填充（抗锯齿），头长吃头部档位 */
+                            let poly = wedge_arrow_poly(*p0, *p1, *w, head_size.k());
+                            self.ppoly_aa(&poly, *c);
+                            /* 起点端的装饰（数据层要就有） */
+                            self.draw_arrow_end((x0, y0), (-dx, -dy), *w, *c, *head);
+                        } else {
+                            /* **线身给装饰让位**（owner 2026-12-02：「尖头是钝的最难受」）。
+                               老画法线身一路铺到端点，w×w 方头把三角尖顶平、从圆盘背面戳出去；
+                               现在带装饰的那端先按 `shaft_backoff` 往回缩，方头藏进装饰里。 */
+                            self.draw_arrow_with_ends(
+                                *p0,
+                                *p1,
+                                *c,
+                                *w,
+                                *head,
+                                *tail,
+                                head_size.k(),
+                            );
+                        }
+                    }
+                    /* **R11-2 新增的三型**（圆头 / 平头 / 直线）：**复用已有的
+                       `EndStyle` 绘制路径** —— 线身 + 终点那一个装饰，起点端干净。
+                       `draw_arrow_with_ends` 就是 0.6.11 那条"线身 + 两端装饰"的老画法
+                       （`Solid` 的非箭头分支走的也是它），所以这三型不需要新几何，
+                       图标与落笔也天然同源。
+
+                       终点用 `kind.ends().1`（类型自己说了算）而不是 op 里的 tail 字段：
+                       对这三型来说"类型"**就是**那个端点装饰，两者本来就该一致；
+                       起点端仍按 op 的 `head` 画（数据层要就有），
+                       而 `ends().0` 恒为 `None` —— 于是"起点永远干净"成立。
+
+                       **R11 · P2-2**：头部大小档（`head_size.k()`）传进去 ——
+                       圆头放大圆盘、平头拉长横杠（直线没有头，那一格已被置灰，
+                       见 `subbar_hit`）。 */
+                    ArrowKind::Round | ArrowKind::Flat | ArrowKind::Straight => {
+                        let (_, t) = kind.ends();
+                        self.draw_arrow_with_ends(*p0, *p1, *c, *w, *head, t, head_size.k());
+                    }
                 }
-                let sx = (x0 as f32 + ux * b0).round() as i32;
-                let sy = (y0 as f32 + uy * b0).round() as i32;
-                let ex = (x1 as f32 - ux * b1).round() as i32;
-                let ey = (y1 as f32 - uy * b1).round() as i32;
-                self.pline(sx, sy, ex, ey, *w, *c);
-                /* 方向：从线身指向端点。头用 `-(p1-p0)`、尾用 `(p1-p0)`（见 `end_shape`）。 */
-                self.draw_arrow_end((x1, y1), (dx, dy), *w, *c, *tail);
-                self.draw_arrow_end((x0, y0), (-dx, -dy), *w, *c, *head);
             }
             Op::Pen(p, c, w) => {
                 for i in 1..p.len() {
@@ -4170,46 +5585,229 @@ impl Ctx {
                     DeleteObject(f);
                 }
             }
-            Op::Text(s, x, y, c, st) => unsafe {
-                let size = st.size;
-                let tw = (s.chars().count() as i32 * size + 60).min(self.w);
-                self.force_alpha(*x, *y - size - 4, *x + tw, *y + size + 8);
-                /* 字体族、粗体、斜体全部来自 op 自己（见 `TextStyle` 的注释：
-                   撤销重做搬的是 op，样式必须跟着 op 走） */
-                let family: Vec<u16> = st.family.encode_utf16().chain(std::iter::once(0)).collect();
-                let f = CreateFontW(
-                    -size,
-                    0,
-                    if st.italic { 120 } else { 0 },
-                    0,
-                    if st.bold { FW_BOLD } else { FW_NORMAL },
-                    if st.italic { 1 } else { 0 },
-                    0,
-                    0,
-                    134,
-                    0,
-                    0,
-                    4,
-                    0,
-                    family.as_ptr(),
-                );
-                let old = SelectObject(self.mem, f);
-                SetBkMode(self.mem, TRANSPARENT);
-                SetTextColor(self.mem, rgb(*c));
-                let wide: Vec<u16> = s.encode_utf16().collect();
+            /* 文字：字形只能走 GDI。凭据全在 op 自己身上（字体 / 粗细 / 字号 /
+               R2 的描边填充 / R4 的旋转角度），所以撤销重做搬 op 就够了。 */
+            Op::Text(s, x, y, c, st) => self.draw_text_op(s, *x, *y, *c, st),
+            Op::Erase(p, r) => self.erase_path(p, *r),
+            Op::Image(im) => self.draw_image(im),
+        }
+    }
+
+    /* ---------------- 文字绘制（AM-0007 · R2 描边/填充 · R4 旋转） ----------------
+
+       三条纪律，都是踩过的：
+       ① 字的 x/y 是**点击点 / 基线左上角**（与 `Op::Text` 的定义一致），
+          不是"被夹过的框左上角"—— 提交前后位置必须逐像素相同；
+       ② 旋转走 GDI 的 `lfEscapement`（1/10 度），起点由 `rotated_text_origin`
+          反算，于是"绕文本框中心转"这件事是**几何**而不是"手动摆"；
+       ③ 描边字（空心）不能靠 GDI 直接画：`DrawTextW` 只会填实心。这里先把它
+          光栅化成掩码，再画"外扩 1px 减去原字形"的那一圈（`outline_ring`），
+          于是内部一个像素都不填 —— 底图直接透出来。 */
+
+    /// 画一条文字 op（脏矩形 / 压 alpha 的收口）
+    fn draw_text_op(&mut self, s: &str, x: i32, y: i32, c: u32, st: &TextStyle) {
+        let size = st.size.max(1);
+        let deg = norm_deg(st.angle);
+        /* 脏矩形：未旋转宽 + 旋转后的外接尺寸取大者。
+           旋转 90° 之后字会跑到"原来的右边"，只按未旋转宽度压 alpha 会留下
+           一片 alpha=0 的字（真机上就是"字看不见"，因为 ULW 按 alpha 合成）。 */
+        let w0 = self.text_width(s, st);
+        let h0 = size + size / 3;
+        let (rw, rh) = rot_bounds(w0, h0, deg);
+        let bw = rw.max(w0) + 8;
+        let bh = rh.max(h0) + 8;
+        let cx = x + w0 / 2;
+        let cy = y + h0 / 2;
+        let dirty = [cx - bw / 2, cy - bh / 2, bw, bh];
+        self.force_alpha(dirty[0], dirty[1], dirty[0] + dirty[2], dirty[1] + dirty[3]);
+        if st.stroke {
+            self.draw_text_stroke(s, x, y, c, st);
+        } else {
+            self.draw_text_fill(s, x, y, c, st);
+        }
+        self.force_alpha(dirty[0], dirty[1], dirty[0] + dirty[2], dirty[1] + dirty[3]);
+    }
+
+    /// 填充字：老画法（`DrawTextW` + 当前色）+ 旋转支持
+    fn draw_text_fill(&mut self, s: &str, x: i32, y: i32, c: u32, st: &TextStyle) {
+        let size = st.size.max(1);
+        let deg = norm_deg(st.angle);
+        let face: Vec<u16> = st.family.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        /* 非旋转时**沿用老写法**（斜体用 escapement 120 冒充，观感与改造前一致）；
+           旋转时 escapement 换成角度×10，斜体交给 `lfItalic` 参数管。
+
+           ⚠ **符号必须是负的**：`lfEscapement` 按"从 x 轴逆时针"计，而屏幕坐标
+           y 向下 —— 正的 300 画出来是"往右上翘"（= 视觉上的逆时针），
+           与"角度 = 顺时针"（`angle_from_center` 的定义、也是用户拖动的手感）
+           正好相反。不加这个负号，转 30° 的字会跑到框外被位图裁掉一半
+           （实测：0° 描边 1632px、+30° 只剩 497px）。 */
+        let esc = if deg != 0 {
+            -(deg * 10)
+        } else if st.italic {
+            120
+        } else {
+            0
+        };
+        unsafe {
+            let f = CreateFontW(
+                -size,
+                0,
+                esc,
+                0,
+                if st.bold { FW_BOLD } else { FW_NORMAL },
+                if st.italic { 1 } else { 0 },
+                0,
+                0,
+                134,
+                0,
+                0,
+                4,
+                0,
+                face.as_ptr(),
+            );
+            let old = SelectObject(self.mem, f);
+            SetBkMode(self.mem, TRANSPARENT);
+            SetTextColor(self.mem, rgb(c));
+            if deg == 0 {
                 let mut rc = RectPos {
-                    left: *x,
-                    top: *y,
+                    left: x,
+                    top: y,
                     right: self.w,
                     bottom: self.h,
                 };
                 DrawTextW(self.mem, wide.as_ptr(), wide.len() as i32, &mut rc, 0);
-                self.force_alpha(*x, *y - size - 4, *x + tw, *y + size + 8);
-                SelectObject(self.mem, old);
-                DeleteObject(f);
-            },
-            Op::Erase(p, r) => self.erase_path(p, *r),
-            Op::Image(im) => self.draw_image(im),
+            } else {
+                /* 绕中心转：起点由纯函数反算（见 `rotated_text_origin` 的推导）。
+                   `0x0100 = DT_NOCLIP`：不夹的话旋转后的字形会被布局矩形切掉。 */
+                let w0 = self.text_width(s, st);
+                let h0 = size + size / 3;
+                let (ox, oy) = rotated_text_origin(x + w0 / 2, y + h0 / 2, w0, h0, deg);
+                let mut rc = RectPos {
+                    left: ox,
+                    top: oy,
+                    right: ox + w0 * 2 + size * 2,
+                    bottom: oy + h0 * 2 + size * 2,
+                };
+                DrawTextW(
+                    self.mem,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    &mut rc,
+                    0x20 | 0x0100,
+                );
+            }
+            SelectObject(self.mem, old);
+            DeleteObject(f);
+        }
+    }
+
+    /// 描边字（空心）：掩码 → 外扩环 → 只把环写成当前色。
+    ///
+    /// 为什么不在主画布上直接"画两遍错位"冒充描边：那是**加粗**不是**空心**，
+    /// 内部依然是实心的，和 owner 要的「描边 / 填充两态」看不出区别。
+    fn draw_text_stroke(&mut self, s: &str, x: i32, y: i32, c: u32, st: &TextStyle) {
+        let size = st.size.max(1);
+        let deg = norm_deg(st.angle);
+        let w0 = self.text_width(s, st);
+        let h0 = size + size / 3;
+        let (rw, rh) = rot_bounds(w0, h0, deg);
+        /* 留 4px 余量：环形本身有 1px 厚，贴着边会被位图裁掉 */
+        let (bw, bh) = ((rw + 8).max(8), (rh + 8).max(8));
+        let mut bi = BitmapInfo::default();
+        bi.header.bi_size = std::mem::size_of::<BitmapInfoHeader>() as u32;
+        bi.header.bi_width = bw;
+        bi.header.bi_height = -bh;
+        bi.header.bi_planes = 1;
+        bi.header.bi_bit_count = 32;
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bmp = unsafe { CreateDIBSection(0, &bi, 0, &mut bits, 0, 0) };
+        if bmp == 0 || bits.is_null() {
+            /* 位图建不出来就退回填充字 —— 宁可"不是空心"，也不能"什么都没画" */
+            self.draw_text_fill(s, x, y, c, st);
+            return;
+        }
+        let dc = unsafe { CreateCompatibleDC(0) };
+        let oldb = unsafe { SelectObject(dc, bmp) };
+        /* 底刷纯黑：掩码判据是"非黑即字形"，不需要 alpha */
+        unsafe {
+            let px = std::slice::from_raw_parts_mut(bits as *mut u8, (bw * bh * 4) as usize);
+            px.fill(0);
+        }
+        let face: Vec<u16> = st.family.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        /* 负号理由见 `draw_text_fill` 里那段（escapement 逆时针 vs 屏幕 y 向下） */
+        let esc = if deg != 0 {
+            -(deg * 10)
+        } else if st.italic {
+            120
+        } else {
+            0
+        };
+        let (ox, oy) = rotated_text_origin(bw / 2, bh / 2, w0, h0, deg);
+        unsafe {
+            let f = CreateFontW(
+                -size,
+                0,
+                esc,
+                0,
+                if st.bold { FW_BOLD } else { FW_NORMAL },
+                if st.italic { 1 } else { 0 },
+                0,
+                0,
+                134,
+                0,
+                0,
+                4,
+                0,
+                face.as_ptr(),
+            );
+            let oldf = SelectObject(dc, f);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, 0xFFFFFF);
+            /* ⚠ 布局矩形必须**远大于**位图，并带 `DT_NOCLIP`
+               （0x0100）：`lfEscapement` 只旋转字形，**不旋转布局矩形** ——
+               给一个刚好等于位图的矩形会把旋转后的字裁成一小块
+               （真机上看到的就是"转完之后字变小 / 缺半边"）。
+               真正的裁剪交给位图自己（它本来就是"旋转后的外接框 + 8px"）。 */
+            let mut rc = RectPos {
+                left: ox,
+                top: oy,
+                right: ox + bw.max(w0) * 3,
+                bottom: oy + bh.max(h0) * 3,
+            };
+            DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut rc, 0x20 | 0x0100);
+            SelectObject(dc, oldf);
+            DeleteObject(f);
+        }
+        /* 取掩码：亮度阈值 40 用来吃掉抗锯齿的极淡边缘，
+           否则环会"浮"在字形外一个像素的地方，看着像双影。 */
+        let mut mask = vec![0u8; (bw * bh) as usize];
+        unsafe {
+            let px = std::slice::from_raw_parts(bits as *const u8, (bw * bh * 4) as usize);
+            for (i, m) in mask.iter_mut().enumerate() {
+                let o = i * 4;
+                let lum = px[o] as u32 + px[o + 1] as u32 + px[o + 2] as u32;
+                if lum / 3 > 40 {
+                    *m = 1;
+                }
+            }
+        }
+        let ring = outline_ring(&mask, bw as usize, bh as usize);
+        /* 环的坐标系 → 画布坐标系：位图中心 = 文本框中心 */
+        let cx0 = x + w0 / 2 - bw / 2;
+        let cy0 = y + h0 / 2 - bh / 2;
+        for j in 0..bh {
+            for i in 0..bw {
+                if ring[(j * bw + i) as usize] != 0 {
+                    self.put_blend(cx0 + i, cy0 + j, c, 1.0);
+                }
+            }
+        }
+        unsafe {
+            SelectObject(dc, oldb);
+            DeleteDC(dc);
+            DeleteObject(bmp);
         }
     }
 
@@ -4493,6 +6091,8 @@ impl Ctx {
         };
         self.ops.push(Op::Stamp(x, y, stamp_color(kind, self.color), kind));
         self.redo.clear();
+        let i = self.ops.len() - 1;
+        self.note_new_op(i);
     }
 
     /* ---------- 线宽（W）与"生效笔宽"的换算 ----------
@@ -4574,17 +6174,36 @@ impl Ctx {
             Tool::Rect => Some(Op::Rect(r, self.color, self.width, self.fill)),
             Tool::Ellipse => Some(Op::Ellipse(r, self.color, self.width, self.fill)),
             Tool::Line => Some(Op::Line(a, b, self.color, self.width)),
-            /* 头 / 尾样式在这里**固化进 op**（owner ③）：
+            /* 头 / 尾样式 + 箭头类型在这里**固化进 op**（owner ③ / R8）：
                撤销 / 重做搬的是 op，不是当前工具状态 —— 只读 `self.arrow_*` 的话，
-               点完二级条再撤销，早先画的那条箭头会跟着一起变头变尾。 */
-            Tool::Arrow => Some(Op::Arrow(
-                a,
-                b,
-                self.color,
-                self.width,
-                self.arrow_head,
-                self.arrow_tail,
-            )),
+               点完二级条再撤销，早先画的那条箭头会跟着一起变头变尾。
+
+               **R9b：点一下不拖不许落库**。以前没有长度门禁，零长度箭头会留下
+               一枚"残渣"，而且三型的残渣长得还不一样：
+                 · 实心 → 三角兜底，看得见一个怪黑块；
+                 · 线框 → 5 个顶点全塌在一点，什么都看不见（用户以为没反应）；
+                 · 开口 → 两须塌到尖端，只剩一个 w×w 方块。
+               用户"点一下"得到的是莫名其妙的东西。判据与 `Mosaic` / `Block` 同一套
+               写法（太短就 `None`）；落库那侧 `on_mouse` 的 `Drag::Draw` 本来就是
+               `if let Some(op)`，`None` 天然等于"这一下什么都没画"，
+               不需要在 `on_mouse` 里新增任何分支。 */
+            Tool::Arrow => {
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                if dx * dx + dy * dy < ARROW_MIN_LEN * ARROW_MIN_LEN {
+                    None
+                } else {
+                    Some(Op::Arrow(
+                        a,
+                        b,
+                        self.color,
+                        self.width,
+                        self.arrow_head,
+                        self.arrow_tail,
+                        self.arrow_kind,
+                        self.arrow_head_size,
+                    ))
+                }
+            }
             Tool::Pen => Some(Op::Pen(pts.to_vec(), self.color, self.width)),
             /* 荧光笔：生效笔宽走 `marker_w`（档位 ×2+6），详见那张换算表 */
             Tool::Marker => Some(Op::Marker(pts.to_vec(), self.color, self.marker_w())),
@@ -4652,6 +6271,1620 @@ impl Ctx {
         let (x, y, w, h) = (im.x, im.y, im.w, im.h);
         let c = self.pal.accent;
         self.pframe(x - 1, y - 1, x + w + 1, y + h + 1, 1, c);
+    }
+
+    /* ==================== 二次编辑 · 删除 · 旋转（AM-0007 · R4 / R6） ====================
+
+       三条语义（owner 已逐条确认，别再自行发挥）：
+       · R6「直接点那个元素」= 点中**当前工具画出来的那个**元素 → 进入可调态；
+         切换工具立刻失去可调性（门禁在 `set_tool` / `bar_tool_click` 里）；
+       · R4 的两个操作**只作用于文本框**：删除（进撤销栈）/ 360° 旋转（角度存进 op）；
+       · 可调态要有可见标识（虚线选框 + 两个浮层按钮，见 `draw_edit_sel`）。 */
+
+    /// 记下"当前元素 = 第 i 个 op"（每 push 一个 op 都要调）。
+    ///
+    /// 顺手清掉可调态与旋转态：刚画完一笔就进入"上一笔的可调态"是反直觉的 ——
+    /// 用户此刻想的是"再画一笔"，不是"改刚才那笔"。要改，按 R6 点它一次即可。
+    fn note_new_op(&mut self, i: usize) {
+        self.cur_op = Some(i);
+        self.edit_op = None;
+        self.rot_drag = None;
+    }
+
+    /// 清掉可调性（**切工具的唯一门禁**，R6：切工具后旧元素不可再改）
+    fn reset_edit(&mut self) {
+        self.cur_op = None;
+        self.edit_op = None;
+        self.rot_drag = None;
+        self.el_acts = [0; 4];
+        /* R10-4：端点把手与"拖动前快照"必须一起清 —— 留着 `end_before` 会让下一次
+           端点拖拽拿一个过期的旧 op 去比长度，甚至把已经换掉的元素写回去。 */
+        self.el_ends = [[0; 4]; 2];
+        self.end_before = None;
+        /* R12：元素本体拖动的"拖动前快照"同理必须一起清 —— 留着它会让下一次拖动
+           拿一个过期的旧 op 去算位移，甚至把已经换掉的元素写回去（`op_move_to`
+           虽然会核对下标，但快照本身已经没有意义了）。 */
+        self.move_from = None;
+    }
+
+    /// 量一段文字的像素宽（按 op 自己的字体 / 字号 / 粗细量，旋转不影响宽度）
+    fn text_width(&self, s: &str, st: &TextStyle) -> i32 {
+        let size = st.size.max(1);
+        if s.is_empty() {
+            return size;
+        }
+        let face: Vec<u16> = st.family.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let f = CreateFontW(
+                -size,
+                0,
+                0,
+                0,
+                if st.bold { FW_BOLD } else { FW_NORMAL },
+                if st.italic { 1 } else { 0 },
+                0,
+                0,
+                134,
+                0,
+                0,
+                4,
+                0,
+                face.as_ptr(),
+            );
+            let old = SelectObject(self.mem, f);
+            let (w, _h) = self.text_metrics(&wide);
+            SelectObject(self.mem, old);
+            DeleteObject(f);
+            w.max(1)
+        }
+    }
+
+    /// 元素的**紧外框**（用于命中测试、虚线选框、浮层按钮定位）。
+    ///
+    /// 为什么不能直接用 `Op::bbox()`：那个是**脏矩形**，文字那一支给的是
+    /// `size * 40` 的宽（"按 40 个字算"的保守值）—— 拿它画选框会拖出一条
+    /// 比字长 10 倍的虚线，用户根本认不出框的是谁。这里文字按实际字形量。
+    fn op_rect(&self, op: &Op) -> [i32; 4] {
+        match op {
+            /* ⚠ `Op::Text` 的 `(x, y)` 是**文字行框左上角**（`DrawTextW` 的 DT_TOP）：
+               字形从 y 往下长，所以紧外框的顶边就是 y，不是 y - size。
+               （`Op::bbox()` 那个脏矩形是另一回事：它按"往上多留一档"的保守值算。） */
+            Op::Text(s, x, y, _, st) => {
+                let w = self.text_width(s, st);
+                let h = st.size.max(1) + st.size.max(1) / 3;
+                [*x, *y, w, h]
+            }
+            /* 序号 / 图章是"圆"，但框用方框更清楚（也更好点） */
+            Op::Number(x, y, ..) => [*x - 15, *y - 15, 30, 30],
+            Op::Stamp(x, y, ..) => [*x - 16, *y - 16, 32, 32],
+            /* R10：箭头用**画出来的那个多边形**的外接框，不是 `bbox()` 的脏矩形。
+               脏矩形为了擦除安全对整条线段**四边**都外扩（含尾端），拿它画虚线框会让
+               框在尾巴那一侧多出一大截（QA-R10-i1 就是把它当成"箭头被平移了"）。
+               多边形外接框是紧的：尾端就是 p0，只有头部那一侧才宽出来。
+               三型共用楔形的外接框（线框 / 开口的头半宽 0.42×头长 ≤ 0.52×头长）。
+
+               **R11 · P2-2**：后三型（圆头 / 平头 / 直线）画出来的是
+               "线身 + 端点装饰"，**比楔形窄得多** —— 照楔形算框的话，直线的框
+               会比那条线宽一大圈（QA 实测：w=3 时直线墨迹高 3px、框高 20px = 6.67×）。
+               所以这三型按**真实墨迹**算（与绘制读同一份几何：`slim_arrow`）。 */
+            Op::Arrow(p0, p1, _, w, head, _tail, kind, hs) => match kind {
+                ArrowKind::Solid | ArrowKind::Outline | ArrowKind::Open => {
+                    let poly = wedge_arrow_poly(*p0, *p1, *w, hs.k());
+                    let (mut x0, mut y0, mut x1, mut y1) =
+                        (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                    for (x, y) in poly {
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                    }
+                    /* ±1 给抗锯齿边（`ppoly_aa` 的覆盖率会落到框外一像素） */
+                    let x0 = x0.floor() as i32 - 1;
+                    let y0 = y0.floor() as i32 - 1;
+                    let x1 = x1.ceil() as i32 + 1;
+                    let y1 = y1.ceil() as i32 + 1;
+                    [x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)]
+                }
+                ArrowKind::Round | ArrowKind::Flat | ArrowKind::Straight => {
+                    let (_, t) = kind.ends();
+                    slim_arrow(*p0, *p1, *w, *head, t, hs.k()).bbox(*w)
+                }
+            },
+            _ => op.bbox(),
+        }
+    }
+
+    /// 命中测试：这个点算不算"点在这个元素上"（R6）。
+    ///
+    /// 每一类用自己的几何：线 / 箭头 / 笔迹按**到线段的距离**（不能只判包围盒 ——
+    /// 一条斜线的包围盒是一整个矩形，按框判会把"点空白"也算命中）；
+    /// 圆形的（序号 / 图章）按圆判；其余按紧外框（带 4px 容差）。
+    fn op_hit(&self, op: &Op, x: i32, y: i32) -> bool {
+        let pad = 4i32;
+        let (fx, fy) = (x as f32, y as f32);
+        match op {
+            Op::Line(p0, p1, _, w) => {
+                let lim = (w / 2 + pad).max(4) as f32;
+                dist_seg(fx, fy, p0.0 as f32, p0.1 as f32, p1.0 as f32, p1.1 as f32) <= lim
+            }
+            Op::Arrow(p0, p1, _, w, head, _tail, kind, hs) => {
+                /* R10：实心箭头是**填充楔形**，头比线身宽得多 —— 只按"到线段距离"
+                   判的话，"点头部的两翼"点不中（R6 的可调态进不去）。所以两条判据：
+                   ① 到线段的距离（覆盖细杆那一段）；
+                   ② 落进楔形多边形里（覆盖整个头）。
+
+                   **R11 · P2-2**：后三型（圆头 / 平头 / 直线）的墨迹是
+                   "线身 + 端点装饰"，楔形多边形对它们**完全不对**
+                   （直线根本没有头，楔形却画出一大片）—— 所以这三型改用
+                   **与框同一套几何**（`slim_arrow`）：线身按距离判，端点装饰按形状判。
+                   这样"框在哪"与"点得中"不会各说各话。 */
+                let lim = (w / 2 + pad).max(4) as f32;
+                match kind {
+                    ArrowKind::Solid | ArrowKind::Outline | ArrowKind::Open => {
+                        dist_seg(fx, fy, p0.0 as f32, p0.1 as f32, p1.0 as f32, p1.1 as f32) <= lim
+                            || point_in_poly(
+                                fx,
+                                fy,
+                                &wedge_arrow_poly(*p0, *p1, *w, hs.k()),
+                            )
+                    }
+                    ArrowKind::Round | ArrowKind::Flat | ArrowKind::Straight => {
+                        let (_, t) = kind.ends();
+                        let g = slim_arrow(*p0, *p1, *w, *head, t, hs.k());
+                        dist_seg(fx, fy, p0.0 as f32, p0.1 as f32, p1.0 as f32, p1.1 as f32) <= lim
+                            || g.tail
+                                .as_ref()
+                                .map_or(false, |sh| end_shape_hit(sh, fx, fy, *w))
+                            || g.head
+                                .as_ref()
+                                .map_or(false, |sh| end_shape_hit(sh, fx, fy, *w))
+                    }
+                }
+            }
+            Op::Pen(pts, _, w) | Op::Marker(pts, _, w) => {
+                let lim = (w / 2 + pad).max(4) as f32;
+                match pts.len() {
+                    0 => false,
+                    1 => (fx - pts[0].0 as f32).abs() <= lim && (fy - pts[0].1 as f32).abs() <= lim,
+                    _ => pts.windows(2).any(|seg| {
+                        dist_seg(
+                            fx,
+                            fy,
+                            seg[0].0 as f32,
+                            seg[0].1 as f32,
+                            seg[1].0 as f32,
+                            seg[1].1 as f32,
+                        ) <= lim
+                    }),
+                }
+            }
+            Op::MosaicPath(pts, r) | Op::BlurPath(pts, r) => {
+                let lim = (*r + pad) as f32;
+                pts.iter()
+                    .any(|p| (fx - p.0 as f32).hypot(fy - p.1 as f32) <= lim)
+            }
+            Op::Number(cx, cy, ..) => {
+                (fx - *cx as f32).hypot(fy - *cy as f32) <= 16.0
+            }
+            Op::Stamp(cx, cy, ..) => {
+                (fx - *cx as f32).hypot(fy - *cy as f32) <= 18.0
+            }
+            _ => {
+                let r = self.op_rect(op);
+                x >= r[0] - pad && y >= r[1] - pad && x < r[0] + r[2] + pad && y < r[1] + r[3] + pad
+            }
+        }
+    }
+
+    /// 点中元素就进入可调态。返回 `true` = 已经进入，调用方**不要新建**。
+    ///
+    /// 两条入口有不同的选择范围（AM-0007 真机修复）：
+    /// · `Select`：从顶层到底层找第一个命中的 op，不再要求它属于某个绘制工具；
+    /// · 绘制工具：仍只认 `cur_op` 且 op 类型必须等于当前工具，保留 R6 的二次编辑门禁。
+    /// 切工具时 `reset_edit()` 清状态的语义不变；旋转手势在换选时一律作废。
+    ///
+    /// **R12**：两条入口都要过 `op_editable` 这道门禁 —— 擦痕（`Op::Erase`）不许被点中。
+    /// 以前只判"命中"，于是橡皮擦的第二笔只要落在上一次擦过的区域里，就被判成
+    /// "点中元素"而整笔作废（见 `op_editable` 的注释）。
+    fn pick_edit_at(&mut self, x: i32, y: i32) -> bool {
+        let picked = if self.tool == Tool::Select {
+            self.ops
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, op)| (op_editable(op) && self.op_hit(op, x, y)).then_some(i))
+        } else {
+            let Some(i) = self.cur_op else { return false };
+            match self.ops.get(i) {
+                Some(op)
+                    if op_editable(op)
+                        && op_tool(op) == Some(self.tool)
+                        && self.op_hit(op, x, y) =>
+                {
+                    Some(i)
+                }
+                Some(_) => None,
+                None => {
+                    self.cur_op = None;
+                    None
+                }
+            }
+        };
+        let Some(i) = picked else { return false };
+        /* 换选另一个元素时，上一次没落定的旋转手势作废（否则它会继续改旧下标） */
+        self.rot_drag = None;
+        self.cur_op = Some(i);
+        self.edit_op = Some(i);
+        true
+    }
+
+    /* ==================== R12 · 拖动元素本体 ====================
+
+       owner：「文字二次调整没有办法拖动到任意地方」。
+       以前全仓只有四种几何手势（`MoveImg` / `Resize` 选区 / `ArrowEnd` / `Rotate`），
+       没有"拖元素本体"—— `pick_edit_at` 之后 `on_mouse` 只是 render + return，
+       点中之后再怎么拖都没反应。下面四个方法就是补这一块，语义边界很窄：
+       **只新增"点中元素之后能拖着走"**，其余（端点把手 / 选区 8 个把手 / 图片
+       `MoveImg` / 双击行内编辑 / 旋转按钮 / 切工具失去可调性）一个字都不动。 */
+
+    /// 开始拖**元素本体**：记拖动前快照 + 下标，置手势。返回是否真能拖。
+    ///
+    /// `false` = 不可拖（橡皮擦的擦痕、下标越界），调用方**不要**抓鼠标 ——
+    /// 抓了之后这个手势永远走不到"松手"，整块屏幕的鼠标都会被我们抢着。
+    fn move_op_begin(&mut self, i: usize, x: i32, y: i32) -> bool {
+        let Some(before) = self.ops.get(i).cloned().filter(|op| op_editable(op)) else {
+            return false;
+        };
+        /* 上一次手势的残留快照一律覆盖：一个时刻只有一个拖动 */
+        self.move_from = Some((i, before));
+        self.drag = Drag::MoveOp(i);
+        /* 位移的**原点**：按下那一刻的鼠标位置（不是上一帧 —— 逐帧累加会被夹取磨偏） */
+        self.anchor = (x, y);
+        true
+    }
+
+    /// 拖动中逐帧把第 `i` 个元素搬到鼠标位置对应的偏移上。
+    ///
+    /// 返回是否真的改了（`false` 时调用方可以省掉这一帧重绘）。
+    ///
+    /// 四条守卫，缺一条都会出具体的事故：
+    /// · `drag == Drag::MoveOp(i)`：手势必须还在（`retain_ops_over` 会把作废的手势
+    ///   清成 `Drag::None`，见 R12-B11）；
+    /// · `edit_op == Some(i)`：与 `arrow_end_to` 同一纪律 —— 拖到一半 Ctrl+Z / 删除会
+    ///   把 `edit_op` 清掉，不判的话位移会落到**另一个**元素上（画面上只是"某处突然
+    ///   跳了一下"，几乎查不出来）；
+    /// · `move_from` 的下标必须也是 `i`：`ops` 被 `retain_ops_over` 搬过家之后，
+    ///   快照对应的已经不是同一个元素了；
+    /// · 位移一律从**快照的几何**起算，并且夹在画布内（见 `clamp_op_shift`）。
+    fn op_move_to(&mut self, i: usize, x: i32, y: i32) -> bool {
+        /* ① **手势必须还在**：`Drag::MoveOp` 且下标一致。
+           R12-B11 之后 `retain_ops_over` 会搬快照的下标、同时把手势清成 `Drag::None`
+           （那次拖动已经被"右键移除一块"作废了），此时鼠标仍在动的那些帧
+           **一帧都不许改元素**。判"有没有手势"比判"下标对不对"更根本：
+           下标搬过家之后可能正好撞上另一个元素，只看下标会让位移写到别人身上。 */
+        if !matches!(self.drag, Drag::MoveOp(k) if k == i) {
+            return false;
+        }
+        if self.edit_op != Some(i) {
+            return false;
+        }
+        let Some((j, base)) = self.move_from.as_ref() else {
+            return false;
+        };
+        if *j != i {
+            return false;
+        }
+        let base = base.clone();
+        let r = self.op_rect(&base);
+        let dx = clamp_op_shift(x - self.anchor.0, r[0], r[2], self.w);
+        let dy = clamp_op_shift(y - self.anchor.1, r[1], r[3], self.h);
+        let next = shift_op(&base, dx, dy);
+        if self.ops.get(i) == Some(&next) {
+            return false;
+        }
+        self.ops[i] = next;
+        true
+    }
+
+    /// 元素本体拖动收尾（松手）：结算这一步该不该进撤销栈。
+    ///
+    /// 四条分支，与 `commit_arrow_end` / `rotate_settle` 同一口径（"松手才落库"）：
+    /// · 没有快照（没进入拖动 / 已被 `reset_edit` 清掉）→ 什么都不做；
+    /// · 下标对不上（拖到一半元素被删、`ops` 前移）→ **丢弃快照、不记**：
+    ///   记了就等于把旧 op 写到别的元素上（比"撤销不了"更坏）；
+    /// · 位置没变（按了一下没拖）→ 不记，免得撤销栈里攒一堆空步骤；
+    /// · 其余 → 把"拖动前那份 op"压进元素级撤销栈，**一次手势正好一条**。
+    ///
+    /// 注意：这里**不动** `edit_op` / `cur_op` —— 松手之后虚线框与两个浮层按钮
+    /// 要继续跟着元素走（owner 确认过的可调态语义）。
+    fn commit_move_op(&mut self, i: usize) {
+        let Some((j, before)) = self.move_from.take() else {
+            return;
+        };
+        if j != i {
+            return;
+        }
+        let Some(cur) = self.ops.get(i) else {
+            return;
+        };
+        if *cur == before {
+            return;
+        }
+        self.push_el_undo(i, before);
+    }
+
+    /// 抓住鼠标（R12：拖动类手势按下时用）。
+    ///
+    /// 为什么必须抓：元素可以被拖到画布最边上，抓不住的话指针一离开窗口就收不到
+    /// `WM_MOUSEMOVE`，手势会"卡住不动"（与 `Drag::ArrowEnd` 按下那一支同一段道理）。
+    /// 松开时**必须**走 `release_drag_capture`（`grab_mouse` 的唯一配对释放点）——
+    /// 漏了它，整块屏幕的鼠标都还归我们，别的程序点不动。
+    ///
+    /// `capture_held` 与真正的 `SetCapture` **分开记**：离屏测试里 `CUR == 0`，
+    /// `SetCapture` 不会发生，但"抓过就该还"这条不变量照样要能被断言。
+    fn grab_mouse(&mut self) {
+        self.capture_held = true;
+        let cur = CUR.load(std::sync::atomic::Ordering::SeqCst);
+        if cur != 0 {
+            unsafe {
+                SetCapture(cur);
+            }
+        }
+    }
+
+    /// 放掉拖拽期间抓的鼠标（**`grab_mouse` 的唯一配对释放点**）。
+    ///
+    /// ⚠ **顺序是硬约束**：任何"把 `drag` 清成 `None`"的地方都必须**先**调这一道。
+    /// 判据里带着 `drag` 的类型，`drag` 一旦先变成 `None` 就再也进不来 ——
+    /// 而捕获泄漏的后果极重：整块屏幕的鼠标都归我们的覆盖层、别的程序点不动，
+    /// 松手也救不回来（`on_mouse` 抬起只在 `Drag::MoveOp(i)` / `ArrowEnd` 分支里释放，
+    /// `Drag::None` 走 `_ => {}`），只能等下一次别的拖拽或退出会话。
+    ///
+    /// 这已经是**同一处栽的第二次**：第一次是 F1 的 `reset_snip_state`（QA · P3-2，
+    /// `ArrowEnd` 同病），第二次是 R12-B14 的"拖拽中右键移除一块"。所以判据里多带了
+    /// `capture_held` 记账：即使哪天又冒出一条"先清 drag 再想释放"的路径，也能放掉。
+    fn release_drag_capture(&mut self) {
+        if self.capture_held || matches!(self.drag, Drag::ArrowEnd(..) | Drag::MoveOp(..)) {
+            unsafe {
+                ReleaseCapture();
+            }
+            self.capture_held = false;
+        }
+    }
+
+    /// 把当前工具栏状态写回**可调态**的那个元素（R6：属性再改 = 改这个元素）。
+    ///
+    /// 只写"这个元素真的拥有"的属性，其它一律不碰（`_ => return`）：
+    /// 给一张图片改"线宽"没有任何意义，硬写反而是数据污染。
+    ///
+    /// 撤销：改动前把旧 op 压进 `el_undo`，并且**同一元素的连续微调合并成一步**
+    /// （拖色轮 / 滚轮改线宽会每帧调一次 `sync_edit_style`，不合并的话一次拖动
+    /// 就能把撤销栈塞满 300 条，Ctrl+Z 得按 300 下才能退回一笔）。
+    fn sync_edit_style(&mut self) {
+        let Some(i) = self.edit_op else { return };
+        let Some(old) = self.ops.get(i).cloned() else {
+            self.edit_op = None;
+            return;
+        };
+        let mut new = old.clone();
+        match &mut new {
+            Op::Rect(_, c, w, f) => {
+                *c = self.color;
+                *w = self.width;
+                *f = self.fill;
+            }
+            Op::Ellipse(_, c, w, f) => {
+                *c = self.color;
+                *w = self.width;
+                *f = self.fill;
+            }
+            Op::Line(_, _, c, w) => {
+                *c = self.color;
+                *w = self.width;
+            }
+            Op::Arrow(_, _, c, w, h, t, k, hs) => {
+                *c = self.color;
+                *w = self.width;
+                *h = self.arrow_head;
+                *t = self.arrow_tail;
+                /* R8：箭头类型也是"元素的属性" —— 可调态下点二级条那两格，
+                   改的是这个箭头，不会留着旧类型 */
+                *k = self.arrow_kind;
+                /* R10：头部大小档同理 —— 可调态下点「头部」那一格，改的是这个箭头 */
+                *hs = self.arrow_head_size;
+            }
+            Op::Pen(_, c, w) | Op::Marker(_, c, w) => {
+                *c = self.color;
+                *w = self.width;
+            }
+            Op::Number(_, _, _, c) => *c = self.color,
+            Op::Block(_, c) => *c = self.color,
+            Op::Stamp(_, _, c, k) => *c = stamp_color(*k, self.color),
+            Op::Callout(_, c, _) => *c = self.color,
+            Op::Text(_, _, _, c, st) => {
+                *c = self.color;
+                st.bold = self.bold;
+                st.italic = self.italic;
+                st.size = text_px(self.text_sel);
+                st.family = self.font_family();
+                st.stroke = self.text_stroke;
+                /* `angle` 不在这里改：旋转只有 `rotate_to` 一个写点 */
+            }
+            /* 马赛克 / 模糊 / 橡皮 / 图片：没有"当前工具栏能改的属性"，
+               整支跳过（也就没有撤销记录） */
+            _ => return,
+        }
+        if new == old {
+            return;
+        }
+        self.push_el_undo(i, old);
+        self.ops[i] = new;
+    }
+
+    /// 记一笔元素级撤销（同一元素连续改动**合并**，见 `sync_edit_style`）
+    fn push_el_undo(&mut self, i: usize, old: Op) {
+        self.push_el_snapshot(i, Some(old));
+    }
+
+    /// 往元素级撤销栈里压一份快照（`None` = 这个位置本来是空的）
+    fn push_el_snapshot(&mut self, i: usize, before: Option<Op>) {
+        match self.el_undo.last_mut() {
+            /* 同一个元素：保留**最早**那份快照，于是"一次连续微调"撤销一步就回到起点 */
+            Some((j, _)) if *j == i => {}
+            _ => self.el_undo.push((i, before)),
+        }
+        /* 栈上限：元素级改动都是几十字节的 op，给 64 条足够（再多用户体验上也没意义） */
+        while self.el_undo.len() > 64 {
+            self.el_undo.remove(0);
+        }
+        self.el_redo.clear();
+    }
+
+    /// 删掉可调态的那个元素（R4 绿框按钮 / Delete 键）。返回是否真删了。
+    ///
+    /// **进撤销栈**：owner 明确要求「要进撤销栈，Ctrl+Z 能回来」——
+    /// 老代码里图片的 Delete 是"删了就没了"（`ops.remove` + `redo.clear()`），
+    /// 那是另一个语义，这一条不许照抄。
+    fn delete_edit_op(&mut self) -> bool {
+        let Some(i) = self.edit_op else { return false };
+        if i >= self.ops.len() {
+            self.edit_op = None;
+            return false;
+        }
+        let op = self.ops.remove(i);
+        /* `Some(op)` = "这个位置本来是它"，撤销时按这个插回去（Ctrl+Z 能回来） */
+        self.push_el_snapshot(i, Some(op));
+        self.edit_op = None;
+        /* 元素没了，"当前元素"也就失效了 —— 留着它会让下一次点画布命中一个空位 */
+        self.cur_op = None;
+        self.rot_drag = None;
+        true
+    }
+
+    /// Ctrl+Z：**元素级改动优先**，没有就退回"撤销最后一笔"。
+    ///
+    /// 为什么优先元素级：用户刚点了删除 / 改了颜色，Ctrl+Z 该先撤回那一下；
+    /// 反过来先弹掉最后一笔的话，被删的元素永远回不来（见 `el_undo` 的注释）。
+    fn undo_one(&mut self) {
+        if let Some((i, before)) = self.el_undo.pop() {
+            let i = i.min(self.ops.len());
+            /* 当前位置的 op（可能是 `None` —— 删除之后的撤销，那个位置是空的） */
+            let cur = if i < self.ops.len() {
+                Some(self.ops.remove(i))
+            } else {
+                None
+            };
+            if let Some(b) = before {
+                self.ops.insert(i, b);
+            }
+            self.el_redo.push((i, cur));
+            self.edit_op = None;
+            self.rot_drag = None;
+            return;
+        }
+        if let Some(op) = self.ops.pop() {
+            self.redo.push(op);
+        }
+        self.reset_edit();
+    }
+
+    /// Ctrl+Y：元素级重做优先（与 `undo_one` 严格镜像）
+    fn redo_one(&mut self) {
+        if let Some((i, target)) = self.el_redo.pop() {
+            let i = i.min(self.ops.len());
+            let cur = if i < self.ops.len() {
+                Some(self.ops.remove(i))
+            } else {
+                None
+            };
+            if let Some(t) = target {
+                self.ops.insert(i, t);
+            }
+            self.el_undo.push((i, cur));
+            self.edit_op = None;
+            self.rot_drag = None;
+            return;
+        }
+        if let Some(op) = self.redo.pop() {
+            self.ops.push(op);
+            let i = self.ops.len() - 1;
+            self.note_new_op(i);
+        }
+    }
+
+    /// **F1：重新截一张**（AM-0007 · R3；R10 补上"真的重抓一帧"）。
+    ///
+    /// 语义（owner 逐字）：「当已经截图后，可以在按F1再次截图」——
+    /// 有选区 / 有标注时按 F1 = 回到"框选态"重新框一张。
+    ///
+    /// **R10（owner）**：「按下F1截图后，可以在按下F1再次重新截图（**按下前屏幕界面
+    /// 什么样子就保留什么样子**）」。所以 F1 不只是清状态 —— 它必须**重新抓一帧**，
+    /// 否则再框的时候底图还是上一轮那张冻结帧，用户在两次 F1 之间切了窗口也看不出来。
+    ///
+    /// 四条纪律：
+    /// ① **覆盖层不退出**：只把状态清回开局，`render` 里"没选区就不画工具栏"；
+    /// ② 输入框先**提交**再清（owner：「若当前正有文字输入框，先提交/关闭输入框再重截」）：
+    ///    直接 `DestroyWindow` 会把焦点留在外面，下一帧键盘就不响应了；
+    /// ③ `done` 保持 `None` —— 这是"重来"，不是"取消"；
+    /// ④ **抓帧的时序**（R10）：先把状态清干净 → **藏覆盖层** → 抓整块虚拟桌面 →
+    ///    换底图 → **先 render 再 show**（`long_show_after_capture` 内部就是这个顺序，
+    ///    反了会先贴旧帧再换新帧，屏幕上闪两下）。
+    ///    抓不到就退化为"只清状态"（保持 R9 的行为）并提示一句，不许留半截状态。
+    unsafe fn restart_snip(&mut self) {
+        self.commit_text();
+        self.drop_long();
+        /* BUG-1（QA 第 1 轮）：`drop_long` 只撤穿透/钩子，不清 `long_on` ——
+           不补这一行，F1 之后所有点击仍落进"长截图模式不能再框选"分支，
+           永远框不出新选区（`exit_long` 是 Esc 那条路，不走这里）。 */
+        self.long_on = false;
+        /* ① **状态先清**：清完之后的那次 `render`（在 `recapture_base` 里、`show` 之前）
+           看到的就是"新底图 + 空状态"，不会先把旧标注贴到新画面上闪一下。 */
+        self.reset_snip_state();
+        /* ② 跟随光标的临时态：它们都指向**旧画面**的坐标，抓帧前一律复位 */
+        self.hover = None;
+        self.press = None;
+        self.subbar_hover = None;
+        self.mouse = None;
+        self.win_hit = None;
+        self.press_win = None;
+        self.moved = false;
+        self.notice_at = None;
+        /* ③ 重抓一帧现在的屏幕（`cfg(test)` 下只走状态部分，见 `recapture_base`） */
+        let captured = self.recapture_base();
+        self.finish_restart(captured);
+        self.render();
+    }
+
+    /// F1 的**收尾**（抓帧成功 / 失败共用，且**唯一入口**）。
+    ///
+    /// 抽出来的原因（QA 指出）：抓屏本身被 `#[cfg(not(test))]` 挡着，失败那条分支
+    /// 在单测里根本走不到 —— 而"失败只提示、不半截状态"是需求写死的一条。
+    /// 把"成功/失败"当参数传进来之后，`captured = false` 这条**在进程内可测**，
+    /// 生产路径依旧只有 `restart_snip` 一个调用点（不会有人忘了调）。
+    ///
+    /// 失败时底图保持原样（= R9 的行为），但必须明说一句 ——
+    /// 否则用户会以为"重截过了"，其实框的还是上一轮的画面。
+    fn finish_restart(&mut self, captured: bool) {
+        if !captured {
+            self.show_notice("重新抓屏失败：底图仍是上一帧，可再按 F1 重试".to_string());
+        }
+    }
+
+    /// F1 要清的那一整段状态（**从 R3 的 `restart_snip` 原样搬出来**，一个字没删）。
+    ///
+    /// 为什么抽成独立方法：R10 起 `restart_snip` = "清状态 + 重抓 + 先 render 再 show"，
+    /// 而"重抓"在测试构建里跑不了（`capture_virtual` 会真的抓整屏）。
+    /// 把**可测的那一半**（清状态）单独留在方法里，单测就能直接断言
+    /// "重截之后必须成立的那些不变量"（ops / sel / areas / tool / edit_op / 浮层）。
+    fn reset_snip_state(&mut self) {
+        self.sel = None;
+        self.sel0 = [0; 4];
+        self.areas.clear();
+        self.ops.clear();
+        self.redo.clear();
+        self.el_undo.clear();
+        self.el_redo.clear();
+        self.preview = None;
+        self.sel_op = None;
+        /* R12-B14（原先的 QA · P3-2）：F1 这条路径以前直接清手势、**没人放鼠标**。
+           与右键移除一块是同一处栽的第二次，既然 helper 已经在了就在这里合流 ——
+           顺序同样是先释放、后清手势（`release_drag_capture` 的判据依赖 `drag`）。 */
+        self.release_drag_capture();
+        self.drag = Drag::None;
+        self.tool = Tool::Select;
+        self.reset_edit();
+        /* 浮层一律收起（F1 之后用户要的是"干净的一张屏"） */
+        self.menu_open = false;
+        self.menu_hover = None;
+        self.sub_open = None;
+        self.sub_hover = None;
+        self.more_open = false;
+        self.more_row = None;
+        self.drop = None;
+        self.drop_hover = None;
+        self.drop_scroll = 0;
+        self.color_open = false;
+        self.color_drag = None;
+        self.color_hsv = None;
+        self.done = None;
+    }
+
+    /// **重抓一帧虚拟桌面并替换底图**（R10）。返回 `false` = 没抓到（底图保持不变）。
+    ///
+    /// 顺序是硬约束（见 `long_hide_for_capture` / `long_show_after_capture` 的注释）：
+    /// 藏 → 抓 → 换底图 → **先 render 再 show**。反过来会先贴旧帧再换新帧（闪两下）。
+    ///
+    /// `cfg(test)`：真抓屏在单测里既慢又依赖"跑测试时屏幕上是什么"，所以测试构建里
+    /// 只做"抓到成功"这件事（不碰底图），让 `restart_snip` 的状态语义可测。
+    #[cfg(not(test))]
+    unsafe fn recapture_base(&mut self) -> bool {
+        self.long_hide_for_capture();
+        let ok = match screen::capture_virtual() {
+            Ok(shot) => self.adopt_shot(&shot),
+            Err(_) => false,
+        };
+        /* 不管抓没抓到都要把覆盖层显示回来（否则藏起来就再没人显示它了） */
+        self.long_show_after_capture();
+        ok
+    }
+
+    #[cfg(test)]
+    unsafe fn recapture_base(&mut self) -> bool {
+        /* 单测里不抓屏：底图保持夹具里的那块，只验状态（见 `reset_snip_state`） */
+        true
+    }
+
+    /// 把新抓到的帧**换进**底图（`base` / `dim`），并复位所有依赖旧底图的缓存。
+    ///
+    /// 尺寸可能变（改分辨率 / 插拔显示器）：那时 DIB、窗口尺寸、荧光笔遮罩都要重建，
+    /// 否则整块画布会错位（`bits` 还是旧尺寸，`fill_base` 按新 `w` 写 → 越界）。
+    ///
+    /// 逐字节与 `run` 里初始化那一段**同一套算法**（RGBA → BGRA、dim = base × 45%）：
+    /// 两处各写一份的话，"重截之后画面比第一次亮/暗一档"这种 bug 会永远查不出来。
+    #[cfg(not(test))]
+    unsafe fn adopt_shot(&mut self, shot: &screen::Shot) -> bool {
+        let (nw, nh) = (shot.w as i32, shot.h as i32);
+        if nw <= 0 || nh <= 0 {
+            return false;
+        }
+        if shot.rgba.len() < (nw as usize) * (nh as usize) * 4 {
+            return false;
+        }
+        if nw != self.w || nh != self.h {
+            /* ---- 尺寸变了：重建 DIB + 窗口尺寸 ---- */
+            let mut bi = BitmapInfo::default();
+            bi.header.bi_size = std::mem::size_of::<BitmapInfoHeader>() as u32;
+            bi.header.bi_width = nw;
+            bi.header.bi_height = -nh;
+            bi.header.bi_planes = 1;
+            bi.header.bi_bit_count = 32;
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(self.mem, &bi, 0, &mut bits, 0, 0);
+            if bmp == 0 || bits.is_null() {
+                return false;
+            }
+            /* 先选新的，再删旧的（旧的此刻已经被挤出去，删它不会让 DC 选着野句柄） */
+            let old = SelectObject(self.mem, bmp);
+            if old != 0 {
+                DeleteObject(old);
+            }
+            self.bits = bits as *mut u8;
+            self.w = nw;
+            self.h = nh;
+            /* 荧光笔遮罩按新尺寸重开（旧的内容本来也只在"本笔"内有效） */
+            self.marker_mask = vec![0u8; (nw as usize) * (nh as usize)];
+            self.marker_touched.clear();
+            let cur = CUR.load(std::sync::atomic::Ordering::SeqCst);
+            if cur != 0 {
+                SetWindowPos(
+                    cur,
+                    0,
+                    shot.x,
+                    shot.y,
+                    nw,
+                    nh,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        self.ox = shot.x;
+        self.oy = shot.y;
+        let n = (nw as usize) * (nh as usize);
+        let mut base = vec![0u8; n * 4];
+        for i in 0..n {
+            let o = i * 4;
+            base[o] = shot.rgba[o + 2];
+            base[o + 1] = shot.rgba[o + 1];
+            base[o + 2] = shot.rgba[o];
+            base[o + 3] = 255;
+        }
+        let mut dim = base.clone();
+        for p in dim.chunks_exact_mut(4) {
+            p[0] = ((p[0] as u32 * 45) / 100) as u8;
+            p[1] = ((p[1] as u32 * 45) / 100) as u8;
+            p[2] = ((p[2] as u32 * 45) / 100) as u8;
+        }
+        self.base = base;
+        self.dim = dim;
+        /* ---- 依赖旧底图的缓存全部复位 ---- */
+        /* 长截图：整张成品是**旧画面**拼出来的，换底图之后必须作废（否则交付一张
+           前后两屏拼在一起的图，用户完全看不出哪里接错了）。 */
+        self.long_shot = None;
+        self.long_live_prev = None;
+        self.long_step = None;
+        self.long_hole = None;
+        self.long_miss = 0;
+        self.long_capped = false;
+        self.long_maxh_told = false;
+        self.long_render_at = None;
+        self.long_rect = [0; 4];
+        /* 模糊 / 马赛克的取样源就是 `base` —— 换掉它之后，旧的 `preview` 已经无意义 */
+        self.preview = None;
+        true
+    }
+
+    /// **右键 / Esc 的最后一档：一次退到底**（AM-0007 · R3）。
+    ///
+    /// owner：「右键取消后就和正常取消截图一样直接取消（而不是取消当前截图，
+    /// 然后之前截图还可以调整，用户只需要取消一次）」。
+    /// 所以这里**不删块、不留中间态** —— 直接写 `done = cancel`，会话结束。
+    /// 旧行为（右键 = 移除当前块、其余块留着继续调）按 owner 指示作废。
+    ///
+    /// ⚠ **R11-1 起这一档只剩两个入口**：Esc 的最后一档、以及**右键在没有选区时**
+    /// （见 `right_click_rollback`）。有选区时右键走的是"移除当前块"。
+    fn cancel_session(&mut self) {
+        self.done = Some(Done::cancel());
+    }
+
+    /* ================================================================================
+       R11-1 · 右键 = **移除当前块**（恢复 0.6.8 语义）
+
+       owner 原话：「右键回退不对，要和老版本 0.6.8 版本一样的」。
+
+       0.6.8 的 `WM_RBUTTONDOWN` 分支（`git show v0.6.8:src-tauri/src/snip_native.rs`）
+       **逐句照抄**，不自己发明：
+
+       ```text
+       if c.sel.is_some() {
+           if let Some(cur) = c.sel {
+               c.areas.retain(|&a| a != cur);            // ① 移除当前块
+               let rest = c.areas.clone();
+               c.ops.retain(|op| rest.iter().any(|&a| overlap4(a, op.bbox()))); // ②
+               c.redo.clear();                            // ③
+           }
+           if c.areas.is_empty() { c.done = cancel; return; }  // ④
+           c.sel = c.areas.last().copied();              // ⑤ 工具条不许闪掉
+           c.open = None; c.tray_hover = None; c.palette = false; c.hover_due = None;
+           c.render();
+       } else {
+           c.done = cancel;                              // ⑥ 没选区 = 一次退到底
+       }
+       ```
+
+       **② 的判据是"包围盒与还剩下的块有交叠"，不是"每个采样点都在选区里"** ——
+       一笔横跨两块的长线整体都在场，删掉一块时它必须留下（否则用户看到的是
+       "明明只删了一块，另一块里的半截线也没了"）。这是本轮最容易写错的一条。
+
+       **① 的块与"当前块"用同一个矩形**：`sel` 就是 `areas` 里的活动块，
+       `retain(|&a| a != cur)` 删掉的正是它。
+       ================================================================================ */
+
+    /// 右键：0.6.8 语义的「移除当前块、其余块留着继续调」。
+    ///
+    /// 返回 `true` = 会话还在继续（调用方需要重算指针）。
+    fn right_click_rollback(&mut self) -> bool {
+        let Some(cur) = self.sel else {
+            /* ⑥ 没有选区 = 一次退到底（与 Esc 同一档） */
+            self.cancel_session();
+            self.close_all_overlays();
+            self.reset_interaction_scene();
+            return false;
+        };
+        /* ① 移除当前块 */
+        self.areas.retain(|&a| a != cur);
+        /* ② 只保留与"还剩下的块"有交叠的元素（0.6.8 判据：bbox + overlap4）。
+           跨块的笔迹靠这条活下来 —— 改成"删掉选区里的所有 op"会误删它。 */
+        let rest = self.areas.clone();
+        self.retain_ops_over(&rest);
+        /* ③ 全局重做栈清空（0.6.8 同款） */
+        self.redo.clear();
+        /* ④ 块全没了 = 一次退到底 */
+        if self.areas.is_empty() {
+            self.cancel_session();
+            self.close_all_overlays();
+            self.reset_interaction_scene();
+            return false;
+        }
+        /* ⑤ 活动块落到最后一个还剩的块上 —— 工具条不许闪掉 */
+        self.sel = self.areas.last().copied();
+        self.sel0 = self.sel.unwrap_or(self.sel0);
+        /* 浮层全收 + 交互现场复位（R11-5.3） */
+        self.close_all_overlays();
+        self.reset_interaction_scene();
+        self.render();
+        true
+    }
+
+    /// 关掉**所有**浮层（下拉 / 取色面板 / 主菜单 / 「更多」面板 / 二级面板）。
+    ///
+    /// 0.6.8 里对应的是 `c.open = None; c.tray_hover = None; c.palette = false;`
+    /// —— 那一版的浮层只有托盘与调色板两样，这一版多了好几个，**一个都不许留在屏幕上**：
+    /// 右键的作用域是"当前块"，浮层却是全场共用的，留着就会指着已经不存在的块。
+    fn close_all_overlays(&mut self) {
+        self.drop = None;
+        self.drop_hover = None;
+        self.color_open = false;
+        self.color_drag = None;
+        self.color_hsv = None;
+        self.menu_open = false;
+        self.menu_hover = None;
+        self.more_open = false;
+        self.more_row = None;
+        self.more_hover = false;
+        self.sub_open = None;
+        self.sub_hover = None;
+    }
+
+    /// **复位交互现场**（R11-5.3）：右键移除一块之后，上一块留下的
+    /// 悬停高亮 / 按下态 / 拖拽手势 / 窗口识别框必须一起清掉。
+    ///
+    /// 为什么必须清：`hover` / `press` 决定主条那一格画成"亮着/按着"，
+    /// `win_hit` 决定画不画窗口识别框，`drag` 决定指针形状与后续手势分派 ——
+    /// 它们都是**上一块**留下的现场，不清的话会出现"块没了，指针还指着它、
+    /// 主条还亮着、窗口框还挂在屏幕上"。
+    fn reset_interaction_scene(&mut self) {
+        /* 拖拽期间抓的鼠标必须先还回去（R12-B14：判据与 `ReleaseCapture` 都搬进了
+           `release_drag_capture`，行为与以前一致，只是多清了 `capture_held` 记账）。 */
+        self.release_drag_capture();
+        self.drag = Drag::None;
+        self.hover = None;
+        self.press = None;
+        self.win_hit = None;
+        self.press_win = None;
+        self.moved = false;
+        self.sel_op = None;
+        self.preview = None;
+        self.pts.clear();
+        self.slider_drag = false;
+        self.color_drag = None;
+        /* 旋转拖拽态与端点快照属于"某个元素的一次手势"，元素可能刚被删掉 */
+        self.rot_drag = None;
+        self.end_before = None;
+        /* R12：元素本体拖动的"拖动前快照"同理必须一起清 —— 留着它会让下一次拖动
+           拿一个过期的旧 op 去算位移，甚至把已经换掉的元素写回去（`op_move_to`
+           虽然会核对下标，但快照本身已经没有意义了）。 */
+        self.move_from = None;
+        self.el_acts = [0; 4];
+        self.el_ends = [[0; 4]; 2];
+        /* ⚠ `cur_kind` **不要动**：它是"上一次真正 `SetCursor` 下去的是什么"的缓存，
+           动它等于谎报现场 —— 下一次 `sync_cursor` 会以为"没变"，指针就停在旧形状上。
+           指针形状本身靠 `drag` 复位（`Drag::None`）来改变，`sync_cursor` 自然会跟上。 */
+    }
+
+    /// 按 0.6.8 的判据剔除元素，并把**所有记着元素下标的地方**一起搬家。
+    ///
+    /// 返回值：旧下标 → 新下标的映射（被剔除的元素记 `usize::MAX`）。
+    ///
+    /// 为什么必须搬家：`el_undo` / `el_redo` 记的是 `(下标, 改动前的 op)`，
+    /// 而 `ops` 一旦 `retain` 就整体前移 —— 下标不搬的话，Ctrl+Z 会把改动
+    /// 施加到**另一个元素**上（比"撤销不了"更坏）。
+    /// 指向**已被剔除的那个元素**的条目直接丢掉：那一条撤销的内容已经不在场了，
+    /// 留着它等于"撤销 = 让已经删掉的元素复活"，与"移除这块"直接矛盾。
+    fn retain_ops_over(&mut self, areas: &[[i32; 4]]) -> Vec<usize> {
+        let keep: Vec<usize> = (0..self.ops.len())
+            .filter(|&i| {
+                let bb = self.ops[i].bbox();
+                areas.iter().any(|&a| overlap4(a, bb))
+            })
+            .collect();
+        let mut map: Vec<usize> = vec![usize::MAX; self.ops.len()];
+        if keep.len() == self.ops.len() {
+            for (new_i, &old_i) in keep.iter().enumerate() {
+                map[old_i] = new_i;
+            }
+            return map;
+        }
+        let mut ops_new: Vec<Op> = Vec::with_capacity(keep.len());
+        for (new_i, &old_i) in keep.iter().enumerate() {
+            map[old_i] = new_i;
+            ops_new.push(self.ops[old_i].clone());
+        }
+        self.ops = ops_new;
+        /* 元素级撤销栈：丢掉指向已剔除元素的条目，其余按下标搬家 */
+        self.el_undo = Self::remap_el_stack(&self.el_undo, &map);
+        self.el_redo = Self::remap_el_stack(&self.el_redo, &map);
+        /* 当前元素 / 可调态元素 / 选中的图片 / **正在被行内编辑的那条文字**：同样要搬家。
+           `reedit_op` 漏了会出事（QA R11 · P1）：双击文字 A → 输入框开着 →
+           右键删掉一块 → `ops` 前移 → 提交时按**过期下标**落库 →
+           **写到另一条文字上**，而 A 一个字没变。 */
+        let remap = |v: Option<usize>| -> Option<usize> {
+            v.and_then(|i| map.get(i).copied()).filter(|&n| n != usize::MAX)
+        };
+        self.cur_op = remap(self.cur_op);
+        self.edit_op = remap(self.edit_op);
+        self.sel_op = remap(self.sel_op);
+        self.reedit_op = remap(self.reedit_op);
+        /* R12-B11：**"拖动元素本体"的快照**也要搬家。
+           今天唯一的调用点（`right_click_rollback`）紧跟 `reset_interaction_scene()`
+           把它清掉了，所以走不到这里 —— 但那是"靠调用点纪律"的不变量，不符合本仓
+           "结构上成立"的口径。补法与上面 `reedit_op` 同源：被剔除（`usize::MAX`）
+           就清掉，活下来的按下标搬家。
+           **`drag` 必须跟着一起处理**：只搬快照不搬手势，会留下
+           "`Drag::MoveOp(旧下标)` + 快照指向新下标"这种组合态，之后每一帧
+           `on_move` → `op_move_to` 都拿旧下标去核对 `edit_op`，表现是"手势卡住不动"
+           —— 比直接清掉更难查。 */
+        self.move_from = self
+            .move_from
+            .take()
+            .and_then(|(i, before)| remap(Some(i)).map(|n| (n, before)));
+        /* ⚠ R12-B14：**先放鼠标、后清手势**（顺序反了就等于没放）。
+           `release_drag_capture` 的判据带着 `drag` 的类型，`drag` 先变成 `None` 之后
+           紧接着的 `reset_interaction_scene` 就再也进不去 —— 捕获泄漏：整块屏幕的鼠标
+           仍归我们，别的程序点不动，松手也救不回来（`on_mouse` 抬起只在
+           `Drag::MoveOp(i)` 分支里释放，此时 `d == Drag::None` 走 `_ => {}`）。
+           只影响"≥2 个块、拖动中按右键"这条路径：1 个块时走 `cancel_session` +
+           窗口销毁，系统会替我们放掉。 */
+        self.release_drag_capture();
+        if matches!(self.drag, Drag::MoveOp(..)) {
+            self.drag = Drag::None;
+        }
+        map
+    }
+
+    /// 元素级撤销栈的下标搬家（`None` = 被剔除的元素 → 这条丢掉）。
+    fn remap_el_stack(stack: &[(usize, Option<Op>)], map: &[usize]) -> Vec<(usize, Option<Op>)> {
+        stack
+            .iter()
+            .filter_map(|(i, before)| {
+                let n = map.get(*i).copied().unwrap_or(usize::MAX);
+                if n == usize::MAX {
+                    None
+                } else {
+                    Some((n, before.clone()))
+                }
+            })
+            .collect()
+    }
+
+    /// 这个文字元素还能不能**行内编辑**（R4 的第二个选项：旋转后禁用行内编辑）。
+    ///
+    /// 为什么这么选：输入态是**真 WIN32 EDIT 控件**（一个 `WS_POPUP` 分层窗），
+    /// 它的几何是轴对齐的矩形 —— 让它在旋转坐标里"看起来对"需要给它套一个旋转矩阵，
+    /// 而 Win32 的 EDIT 没有这个能力（只能整窗旋转，色键/插入符/输入法全会跟着坏）。
+    /// 所以选简单且自洽的那条：**转过的不许行内编辑**，直接用绘制态呈现
+    /// （`draw_text_op` 自己会按 `st.angle` 转），要改内容就转回 0° 或删了重打。
+    fn text_can_inline_edit(&self, i: usize) -> bool {
+        match self.ops.get(i) {
+            Some(Op::Text(.., st)) => norm_deg(st.angle) == 0,
+            _ => false,
+        }
+    }
+
+    /* ==================== R11-5.1：双击文字 → 行内编辑 ==================== */
+
+    /// 这一记按下是不是"双击的第二下"？
+    ///
+    /// 判据用**系统自己的**双击参数（`GetDoubleClickTime` + `SM_CX/CYDOUBLECLICK`），
+    /// 与 Windows 的手感一致（用户在系统里改了双击速度 / 距离，这里跟着改）。
+    ///
+    /// **调用点必须在 `on_mouse` 的最前段**（R11 · P3-2）：判定要对照
+    /// `last_click`（**上一次**按下），而 `last_click` 由 `note_click` 在每一记
+    /// 左键按下时刷新 —— 哪怕那一按点在工具条上、走了 early return 也要刷新，
+    /// 否则"点文字 → 点工具条 → 再点文字"会被误判成双击。
+    ///
+    /// `dbl_pending` 让三击与 Windows 一致（`DOWN / DBLCLK / DOWN`）：
+    /// 上一记已经判成双击的话，这一记就**不算**双击。
+    fn is_double_click(&mut self, x: i32, y: i32) -> bool {
+        let now = std::time::Instant::now();
+        let ms = unsafe { GetDoubleClickTime() };
+        let (dx, dy) = self.double_click_dist();
+        let near = match self.last_click {
+            Some((t, px, py)) => {
+                let dt = now
+                    .checked_duration_since(t)
+                    .map(|d| d.as_millis() as u32)
+                    .unwrap_or(u32::MAX);
+                dt <= ms && (px - x).abs() <= dx && (py - y).abs() <= dy
+            }
+            None => false,
+        };
+        let dbl = near && !self.dbl_pending;
+        self.dbl_pending = dbl;
+        dbl
+    }
+
+    /// 记下这一记左键按下（**每一记都记**，见 `is_double_click` 的注释）。
+    fn note_click(&mut self, x: i32, y: i32) {
+        self.last_click = Some((std::time::Instant::now(), x, y));
+    }
+
+    /// 双击的**距离阈值**（px，横向 / 纵向）。
+    ///
+    /// `GetSystemMetrics(SM_CXDOUBLECLICK)` 给的是**系统 DPI** 下的值；
+    /// 覆盖层可能落在 125% / 150% 的**另一块**显示器上 —— 那时实际的双击距离
+    /// （物理像素）比系统值大，用系统值当阈值会**判不出来**
+    /// （用户双击了，我们没反应）。
+    /// 所以按覆盖层所在显示器的 DPI 换算：`阈值 × dpi / 96`。
+    ///
+    /// **为什么不用 `GetDpiForWindow`**：它是 Win10 1607 才有的 API，
+    /// **静态导入**它会让整个程序在更老的 Windows 上**加载即失败**
+    /// （DLL 缺导出 → 进程起不来）。这里改用 `GetDeviceCaps(LOGPIXELSX)` ——
+    /// 它在所有 Windows 版本都有，零加载风险。
+    fn double_click_dist(&self) -> (i32, i32) {
+        let base_x = unsafe { GetSystemMetrics(SM_CXDOUBLECLICK) }.max(1);
+        let base_y = unsafe { GetSystemMetrics(SM_CYDOUBLECLK) }.max(1);
+        let dpi = self.window_dpi();
+        if dpi == 96 {
+            return (base_x, base_y);
+        }
+        let k = dpi as f32 / 96.0;
+        (
+            ((base_x as f32 * k).round() as i32).max(1),
+            ((base_y as f32 * k).round() as i32).max(1),
+        )
+    }
+
+    /// 覆盖层所在窗口的 DPI（每英寸点数；拿不到就按 96 = 100% 兜底）。
+    fn window_dpi(&self) -> u32 {
+        if self.hwnd == 0 {
+            /* 离屏测试没有真窗口 */
+            return 96;
+        }
+        unsafe {
+            let dc = GetDC(self.hwnd);
+            if dc == 0 {
+                return 96;
+            }
+            let dpi = GetDeviceCaps(dc, LOGPIXELSX);
+            ReleaseDC(self.hwnd, dc);
+            if dpi <= 0 {
+                96
+            } else {
+                dpi as u32
+            }
+        }
+    }
+
+    /// **双击落在"当前选中的那个元素"上**的判定（R11-5.1；纯逻辑，好单测）。
+    ///
+    /// · 选中的是**文字**且 `angle == 0` → `Edit(i)`（开输入框改它）；
+    /// · 选中的是**转过角度的文字** → `Rotated(i)`（只说一句）；
+    /// · 没选中 / 选中的不是文字 → `None`（**什么都不触发**）。
+    fn text_double_click(&self) -> Option<TextDbl> {
+        let i = self.edit_op?;
+        match self.ops.get(i) {
+            Some(Op::Text(..)) => {
+                if self.text_can_inline_edit(i) {
+                    Some(TextDbl::Edit(i))
+                } else {
+                    Some(TextDbl::Rotated(i))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// **双击一条已存在的文字 → 打开输入框改它**（R11-5.1）。
+    ///
+    /// 返回 true = 已经处理（开了输入框 / 说了那句话），调用方不要再走普通单击路径。
+    ///
+    /// 三条纪律：
+    /// ① **只有文字**才进来（别的元素、空白 → 返回 false，什么都不触发）；
+    /// ② **转过角度的文字不进行内编辑** —— 输入框是轴对齐的分层窗，套不进旋转坐标
+    ///    （理由见 `text_can_inline_edit`），所以只说一句；
+    /// ③ 二级条先**与这条文字对齐**（字号 / 粗斜 / 描边两态 / 字体族）——
+    ///    不然输入框里的字与画布上的字不是一个字号，改一个字整条都变样了。
+    fn reedit_text(&mut self, i: usize) -> bool {
+        let Some(Op::Text(s, x, y, _, st)) = self.ops.get(i).cloned() else {
+            return false;
+        };
+        if !self.text_can_inline_edit(i) {
+            self.show_notice("旋转过的文字不能行内编辑：旋转回 0° 或删了重打".into());
+            return true;
+        }
+        /* 二级条与这条文字对齐（颜色不动 —— 改字不该顺手把颜色也换了） */
+        self.sync_text_style_from(&st);
+        /* `start_text` 内部会先 `commit_text()`（把上一个输入框收掉），
+           所以 `reedit_op` 必须**在它之后**再置 —— 否则那次收尾会误当成"重编辑"落库。 */
+        unsafe {
+            self.start_text(x, y);
+        }
+        if self.editor == 0 {
+            /* 输入框没建起来（极端情况）：不许留下一个"等着被改"的幽灵下标 */
+            self.reedit_op = None;
+            return true;
+        }
+        self.reedit_op = Some(i);
+        /* 把原文字灌进输入框并**全选** —— 用户直接打字就是覆盖 */
+        let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            SendMessageW(self.editor, WM_SETTEXT, 0, wide.as_ptr() as isize);
+            SendMessageW(self.editor, EM_SETSEL, 0, -1isize);
+        }
+        true
+    }
+
+    /// 二级条的文字档位 ← 一条已存在的文字的样式（R11-5.1 用）。
+    ///
+    /// 只同步**文字相关**的四项（字号 / 粗 / 斜 / 描边两态）与字体族；
+    /// **颜色不动** —— 用户选的颜色是"下一笔"用的，改一个字不该把它换掉。
+    /// 字号 / 字体族对不上（老文字用了本机没有的字号档 / 字体）时**保持当前值**，
+    /// 不硬套一个错的。
+    fn sync_text_style_from(&mut self, st: &TextStyle) {
+        /* 字号是**档位下标** → 像素高（`text_px`）；这里反查：像素高对得上哪一档 */
+        if let Some(i) = (0..TEXT_SIZES.len()).find(|&i| text_px(i) == st.size) {
+            self.text_sel = i;
+        }
+        self.bold = st.bold;
+        self.italic = st.italic;
+        self.text_stroke = st.stroke;
+        if let Some(i) = self.fonts.iter().position(|f| *f == st.family) {
+            self.font = i;
+        }
+    }
+
+    /// 进入旋转态（R4 红框按钮 / Ctrl+R）。只对**文字元素**且已在可调态时生效。
+    fn rotate_enter(&mut self) -> bool {
+        let Some(i) = self.edit_op else { return false };
+        let Some(st) = self.ops.get(i).and_then(text_style_of) else {
+            return false;
+        };
+        self.rot_drag = Some(RotDrag {
+            i,
+            a0: norm_deg(st.angle),
+            undo: false,
+        });
+        true
+    }
+
+    /// 拖动改角度（以文本框中心为轴）。返回是否真的改了。
+    fn rotate_to(&mut self, x: i32, y: i32) -> bool {
+        let Some(mut rd) = self.rot_drag else {
+            return false;
+        };
+        let Some(op) = self.ops.get(rd.i).cloned() else {
+            self.rot_drag = None;
+            return false;
+        };
+        let r = self.op_rect(&op);
+        let (cx, cy) = (r[0] + r[2] / 2, r[1] + r[3] / 2);
+        let deg = angle_from_center(cx, cy, x, y);
+        let Some(old) = self.ops.get(rd.i).cloned() else {
+            return false;
+        };
+        if !rd.undo {
+            /* 一次旋转手势只记一笔撤销（Esc 取消时按这个标记撤回去） */
+            self.push_el_undo(rd.i, old);
+            rd.undo = true;
+            self.rot_drag = Some(rd);
+        }
+        let Some(Op::Text(_, _, _, _, st)) = self.ops.get_mut(rd.i) else {
+            return false;
+        };
+        if st.angle == deg {
+            return false;
+        }
+        st.angle = deg;
+        true
+    }
+
+    /// 结束旋转（松开鼠标 / 再按一次 Ctrl+R）= **落定**，角度留在 op 里。
+    fn rotate_settle(&mut self) -> bool {
+        self.rot_drag.take().is_some()
+    }
+
+    /// Esc：取消这次旋转，角度退回进入旋转态那一刻。
+    fn rotate_cancel(&mut self) -> bool {
+        let Some(rd) = self.rot_drag.take() else {
+            return false;
+        };
+        if let Some(Op::Text(_, _, _, _, st)) = self.ops.get_mut(rd.i) {
+            st.angle = rd.a0;
+        }
+        /* 这次手势记的那一笔撤销也撤掉（角度已经退回原处，留着会变成"撤销一次没变化"） */
+        if rd.undo {
+            if matches!(self.el_undo.last(), Some((j, _)) if *j == rd.i) {
+                self.el_undo.pop();
+            }
+        }
+        true
+    }
+
+    /// 选中元素浮层两个按钮的版式（`draw_edit_sel` 里算一次，命中读同一份）
+    ///
+    /// 位置：**贴着元素的右上角、压在它上方**；上方放不下就翻到元素下方。
+    /// 为什么右对齐而不是左对齐：选区左上角永远盖着 HUD 那块「宽 × 高」黑卡
+    /// （`draw_hud`），左对齐的按钮会被它整个挡住 —— 而"看不见的按钮"等于没有
+    /// （第一版预览图就是这么翻车的）。
+    fn el_acts_rect(&self, r: [i32; 4]) -> [i32; 4] {
+        self.el_acts_rect_at((r[0] + r[2]) as f32, r[1] as f32, (r[1] + r[3]) as f32)
+    }
+
+    /// 贴着**右上角**放两颗按钮（转过角度的文字用这个）。
+    ///
+    /// `right_x` = 框右上角的 x、`top_y` = 框右上角的 y、`bottom_y` = 框右下角的 y
+    /// （后者只在"上面放不下、要翻到框下面"时用）。
+    ///
+    /// 出屏的夹取规则与 `el_acts_rect` **一字不差**（那两条 `clamp`）——
+    /// 转到屏幕边上的文字，按钮必须还在屏幕里（"看不见的按钮等于没有"）。
+    fn el_acts_rect_at(&self, right_x: f32, top_y: f32, bottom_y: f32) -> [i32; 4] {
+        let bw = 28i32;
+        let gap = 4i32;
+        let w = bw * 2 + gap;
+        let x = ((right_x as i32) - w).clamp(4, (self.w - w - 4).max(4));
+        let above = (top_y as i32) - bw - 6;
+        let y = if above >= 4 {
+            above
+        } else {
+            ((bottom_y as i32) + 6).clamp(4, (self.h - bw - 4).max(4))
+        };
+        [x, y, w, bw]
+    }
+
+    /// 浮层按钮命中：左 = 旋转，右 = 删除
+    fn el_act_hit(&self, x: i32, y: i32) -> Option<ElAct> {
+        if self.el_acts[2] <= 0 || !inside(self.el_acts, x, y) {
+            return None;
+        }
+        let bw = 28;
+        /* BUG-2（QA 第 1 轮）：两颗卡之间那条 4px 空隙必须返回 None ——
+           旧判据 `d < 28 ? Rotate : Delete` 把空隙整段判成 Delete，
+           点视觉空白处会删掉文本框。改成"落在哪颗卡里才算命中"。 */
+        let d = x - self.el_acts[0];
+        if d < bw {
+            Some(ElAct::Rotate)
+        } else if d >= bw + 4 {
+            Some(ElAct::Delete)
+        } else {
+            None
+        }
+    }
+
+    /// 点浮层按钮
+    fn el_act_apply(&mut self, a: ElAct) {
+        match a {
+            ElAct::Delete => {
+                if self.delete_edit_op() {
+                    self.show_notice("已删除这个文本框（Ctrl+Z 可撤销）".into());
+                }
+            }
+            ElAct::Rotate => {
+                if self.rotate_enter() {
+                    self.show_notice("拖动旋转文本框 · Esc 取消".into());
+                } else {
+                    self.show_notice("先点中一个文本框，再旋转".into());
+                }
+            }
+        }
+    }
+
+    /* ---------------- 箭头端点把手（R10-4） ----------------
+
+       owner：「而且这个工具的二次调整要可以随意拖动头部和尾部的」。
+       语义：点中一条已画出的箭头（进入 `edit_op` 可调态）→ 起点 / 终点各出一个把手，
+       拖哪个就挪哪个端点（长度 / 方向 / 角度全跟着变），松手**一步入撤销栈**。
+
+       三条纪律：
+       ① 只对 `Op::Arrow` 生效（矩形 / 椭圆 / 笔迹这次不动）；
+       ② 文本的「旋转 / 删除」两颗按钮不变 —— 端点拖拽是**几何编辑**，不是旋转，两者不冲突；
+       ③ 命中优先级：**端点把手 > 元素本体 > 空白（移动选区）**，见 `on_mouse` 里的顺序。 */
+
+    /// 端点把手命中：`(op 下标, 0 = 尾 p0 / 1 = 头 p1)`。
+    ///
+    /// 只在 `edit_op` 指向一个箭头时才可能命中 —— `el_ends` 在其它情况下全是 `[0;4]`
+    /// （`draw_el_ends` 是唯一写点），所以"没选中也点得到把手"在结构上不可能发生。
+    fn el_end_hit(&self, x: i32, y: i32) -> Option<(usize, u8)> {
+        let i = self.edit_op?;
+        arrow_ends_of(self.ops.get(i)?)?;
+        for k in 0..2usize {
+            if self.el_ends[k][2] > 0 && inside(self.el_ends[k], x, y) {
+                return Some((i, k as u8));
+            }
+        }
+        None
+    }
+
+    /// 把第 `i` 条箭头的第 `which` 端（0 = 尾 p0 / 1 = 头 p1）挪到 `(x, y)`。
+    ///
+    /// · 端点**夹在画布内**（`0 ..= w-1 / h-1`）：拖出画布外面没有任何意义，
+    ///   而 op 存的是画布坐标，越界之后用户在屏幕上再也找不回那个端点；
+    /// · 拖动过程中**允许两端暂时重合**（实时显示，用户看得见自己在干嘛），
+    ///   落库口径由 `commit_arrow_end` 在松手时把门（长度 < 2px 整条退回）。
+    ///
+    /// 返回是否真的改了（`false` 时调用方不必重绘）。
+    fn arrow_end_to(&mut self, i: usize, which: u8, x: i32, y: i32) -> bool {
+        /* 拖到一半被撤销 / 删除（Ctrl+Z 会 `edit_op = None`）→ 立刻停手。
+           不判这一条的话，`i` 可能已经指向另一个元素，端点会挪到错的箭头上 ——
+           画面上只是"某条箭头突然跳了一下"，几乎查不出来。 */
+        if self.edit_op != Some(i) {
+            return false;
+        }
+        let cx = x.clamp(0, (self.w - 1).max(0));
+        let cy = y.clamp(0, (self.h - 1).max(0));
+        let Some(op) = self.ops.get_mut(i) else {
+            return false;
+        };
+        let Op::Arrow(p0, p1, ..) = op else {
+            return false;
+        };
+        let slot = if which == 0 { p0 } else { p1 };
+        if *slot == (cx, cy) {
+            return false;
+        }
+        *slot = (cx, cy);
+        true
+    }
+
+    /// 端点拖拽收尾（松手）：结算这一步该不该进撤销栈。
+    ///
+    /// 三条分支，与 `rotate_settle` / `Drag::Draw` 那套"松手才落库"的口径一致：
+    /// · 没变化（按了一下没动）→ 什么都不记；
+    /// · 长度 < `ARROW_END_MIN_LEN`（2px）→ **整条退回拖动前的样子**，也不记，
+    ///   并提示一句（owner：「箭头太短，已还原」—— 拖到两端重合时用户只会看到
+    ///   "箭头突然变回原样"，不说明就成了"程序把我拖的东西吃了"）；
+    /// · 其余 → 把"拖动前那份 op"压进元素级撤销栈，一次手势**正好一条**。
+    fn commit_arrow_end(&mut self, i: usize) {
+        let Some(before) = self.end_before.take() else { return };
+        let Some(cur) = self.ops.get(i).cloned() else { return };
+        if cur == before {
+            return;
+        }
+        let len = arrow_ends_of(&cur)
+            .map(|(p0, p1)| seg_len(p0, p1))
+            .unwrap_or(0.0);
+        if len < ARROW_END_MIN_LEN {
+            self.ops[i] = before;
+            self.show_notice("箭头太短，已还原".to_string());
+            return;
+        }
+        self.push_el_undo(i, before);
+    }
+
+    /// 画箭头两个端点的**可拖把手**（顺带写 `el_ends` 这份命中几何）。
+    ///
+    /// 画法与选区那 8 个角点同源（白圈在外 + 实心内块，9×9），颜色走 `pal.active`：
+    /// 白圈的理由与选区把手逐字相同 —— 它压在**任意**截图内容上，只有白在任何明暗
+    /// 背景上都能拉开边界。命中矩形比视觉大一圈（`END_HIT_R`），见常量的注释。
+    /// 画箭头两个端点的**可拖把手**（顺带写 `el_ends` 这份命中几何）。
+    ///
+    /// 由 `draw_edit_sel` 调用（**不是**在 `render` 里单独调）：`el_ends` 与 `el_acts`
+    /// 是同一类"可调态附属物"，必须在**同一次**几何计算里清零 + 重填，
+    /// 才不会出现"这一帧画的是箭头、命中矩形还是上一轮那个矩形"的错位。
+    ///
+    /// 画法与选区那 8 个角点同源（白圈在外 + 实心内块；白圈的理由与选区把手逐字相同
+    /// —— 它压在**任意**截图内容上，只有白在任何明暗背景上都能拉开边界）。
+    /// 内块颜色走 `pal.active`：它是"这个元素能这么改"的提示，与选区本身的紫要能分开。
+    /// 直径 9px（`END_HANDLE_R = 4`），命中热区 17×17（`END_HIT_R = 8`，比视觉大一倍）。
+    fn draw_el_ends(&mut self, i: usize) {
+        let Some((p0, p1)) = self.ops.get(i).and_then(arrow_ends_of) else {
+            return;
+        };
+        for (k, p) in [p0, p1].into_iter().enumerate() {
+            self.el_ends[k] = [
+                p.0 - END_HIT_R,
+                p.1 - END_HIT_R,
+                END_HIT_R * 2 + 1,
+                END_HIT_R * 2 + 1,
+            ];
+            let r = END_HANDLE_R;
+            self.pfill(p.0 - r, p.1 - r, p.0 + r + 1, p.1 + r + 1, 0xFFFFFF);
+            self.pfill(
+                p.0 - r + 1,
+                p.1 - r + 1,
+                p.0 + r,
+                p.1 + r,
+                self.pal.active,
+            );
+        }
+    }
+
+    /// 虚线框（选中元素的标识）。`on/off` 各 4px —— 比实线更像"编辑器选框"，
+    /// 也不会和选区自己的紫色实线框混淆。
+    fn dash_frame(&mut self, r: [i32; 4], c: u32) {
+        let (x0, y0) = (r[0], r[1]);
+        let (x1, y1) = (r[0] + r[2], r[1] + r[3]);
+        let mut x = x0;
+        while x < x1 {
+            let e = (x + 4).min(x1);
+            self.pfill(x, y0, e, y0 + 1, c);
+            self.pfill(x, y1 - 1, e, y1, c);
+            x += 8;
+        }
+        let mut y = y0;
+        while y < y1 {
+            let e = (y + 4).min(y1);
+            self.pfill(x0, y, x0 + 1, e, c);
+            self.pfill(x1 - 1, y, x1, e, c);
+            y += 8;
+        }
+    }
+
+    /// **任意方向**的虚线框：把多边形的每条边**逐段**画成虚线。
+    ///
+    /// 为什么要有它：`dash_frame` 只会画轴对齐的矩形 —— 转过 30° 的文字
+    /// 用它画出来的框仍然是**正着的**，用户看着就是"框没跟着字转"。
+    /// 这里沿边每 8px 画 4px（**与 `dash_frame` 同一套 dash 语汇**：4px 实 / 4px 空），
+    /// 线宽同样是 1px。
+    fn dash_poly(&mut self, pts: &[(f32, f32)], c: u32) {
+        if pts.len() < 2 {
+            return;
+        }
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            self.dash_seg(a, b, c);
+        }
+    }
+
+    /// 一条线段上的虚线（4 实 / 4 空，与 `dash_frame` 同一套参数）。
+    fn dash_seg(&mut self, a: (f32, f32), b: (f32, f32), c: u32) {
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.5 {
+            return;
+        }
+        let (ux, uy) = (dx / len, dy / len);
+        let mut t = 0.0f32;
+        while t < len {
+            let e = (t + 4.0).min(len);
+            self.pline_aa(a.0 + ux * t, a.1 + uy * t, a.0 + ux * e, a.1 + uy * e, 1.0, c);
+            t += 8.0;
+        }
+    }
+
+    /// 选中元素的可视标识（R6）+ 两个操作按钮（R4）+ 箭头端点把手（R10-4）。
+    ///
+    /// 按钮**只在文字元素上出现**：owner 的 R4 原话是「都是应用于文本框的」，
+    /// 所以形状 / 笔迹即使进了可调态也只有虚线框、没有这两个按钮
+    /// （"能点但点了没反应"比"不显示"更糟 —— 坑 #46）。
+    /// **R10-4 的端点把手只给箭头** —— 它不是"操作按钮"（不删除、不旋转），
+    /// 而是"这个元素的两个端点可以直接拖"，所以和那两颗按钮互不影响。
+    ///
+    /// **R11-3：旋转过的文字，虚线框必须跟着转**（按钮也跟着右上角走）。
+    /// `angle == 0` 时**一字不改地走原来的轴对齐路径**（`dash_frame` + `el_acts_rect`），
+    /// 只有 `angle != 0` 才进旋转那一支 —— 这样"没转过的字"逐像素不变。
+    fn draw_edit_sel(&mut self) {
+        /* 两个"可调态附属物"的几何都在这里清零：`el_acts`（按钮）与 `el_ends`（端点）。
+           同一处清、同一处填，于是"未选中 / 非箭头"时两者天然是 `[0;4]`，
+           命中判据（`el_act_hit` / `el_end_hit`）也天然返回 None —— 不需要第二处兜底。 */
+        self.el_acts = [0; 4];
+        self.el_ends = [[0; 4]; 2];
+        let Some(i) = self.edit_op else { return };
+        let Some(op) = self.ops.get(i).cloned() else {
+            self.edit_op = None;
+            return;
+        };
+        let r = self.op_rect(&op);
+        /* R11-5.2：留白从 3px 收到 **4px** —— 3px 时框几乎贴着字形，
+           看着像"字被框住了"；4px 才像"编辑器选中框"。 */
+        let pad = 4;
+        let box4 = [r[0] - pad, r[1] - pad, r[2] + pad * 2, r[3] + pad * 2];
+        /* R11-3：旋转过的文字 —— 框跟着转。
+           中心用的是**文字自己的中心**（`draw_text_op` 里的 `x + w0/2` / `y + h0/2`），
+           角度用的是 `norm_deg(st.angle)` —— 与 `rotated_text_origin` 同一套口径。 */
+        let ang = match &op {
+            Op::Text(_, _, _, _, st) => norm_deg(st.angle),
+            _ => 0,
+        };
+        let corners = if ang != 0 {
+            let cx = r[0] as f32 + r[2] as f32 / 2.0;
+            let cy = r[1] as f32 + r[3] as f32 / 2.0;
+            let cs = rot_rect_corners(
+                cx,
+                cy,
+                (r[2] + pad * 2) as f32,
+                (r[3] + pad * 2) as f32,
+                ang,
+            );
+            self.dash_poly(&cs, self.pal.active);
+            Some(cs)
+        } else {
+            self.dash_frame(box4, self.pal.active);
+            None
+        };
+        /* R10-4：箭头 → 两个可拖端点把手（其它元素这一句什么都不做，`el_ends` 保持全 0） */
+        self.draw_el_ends(i);
+        if !matches!(op, Op::Text(..)) {
+            return;
+        }
+        /* 按钮：轴对齐时贴框的右上角（老行为）；转过之后贴**旋转后的右上角**。 */
+        let acts = match corners {
+            Some(cs) => self.el_acts_rect_at(cs[1].0, cs[1].1, cs[2].1),
+            None => self.el_acts_rect(box4),
+        };
+        self.el_acts = acts;
+        let (bx, by, bw, bh) = (acts[0], acts[1], 28, acts[3]);
+        for (k, name) in [(0, "rotate"), (1, "trash")] {
+            let x = bx + k * (bw + 4);
+            /* 卡片底 + 描边：白底图标压在杂乱截图上也要认得出 */
+            self.pfill_round(x, by, x + bw, by + bh, 5, self.pal.edge_out);
+            self.pfill_round(x + 1, by + 1, x + bw - 1, by + bh - 1, 4, self.pal.bg);
+            let ink = if k == 1 {
+                self.pal.danger
+            } else {
+                self.pal.icon
+            };
+            self.draw_icon(
+                (x + bw / 2) as f32,
+                (by + bh / 2) as f32,
+                18.0,
+                name,
+                ink,
+            );
+        }
+    }
+
+    /// R5 + R11-4：输入框那圈 **1px 边框**（R11-4 起是**虚线**）。
+    ///
+    /// 为什么不给 EDIT 加 `WS_BORDER`：那圈边框会被 `LWA_COLORKEY` 一起抠掉或者
+    /// 变成系统色（深色主题下就是一道浅灰），而且会让客户端原点整体偏移 1px，
+    /// 打字时字的位置和提交后落下的位置对不上（`text_edit_rect` 的注释算过这笔账）。
+    /// 现在改成**在画布上画**：框内是色键透明的，画布像素能透出来 —— 边就在字外面。
+    ///
+    /// **R11-4：实线 → 虚线**。owner 的原话是"输入框的边框太重了"——
+    /// 一圈连续的黑线看着像"系统输入框"，虚线才像"这是我们画在截图上的临时框"。
+    /// dash 语汇与**选中态同一套**：4px 实 / 4px 空、1px 线宽（见 `dash_frame`），
+    /// 颜色仍是 `EDIT_BORDER_INK`（黑系）。
+    ///
+    /// ⚠ **必须用硬像素画，不能用抗锯齿版**：抗锯齿的 1px 线在白底上只有 50% 覆盖，
+    /// 出来的是**灰**色而不是 `EDIT_BORDER_INK` 那个黑 ——
+    /// "边框是黑的"这条契约（R5 的 `edit_caret_is_always_black`）就破了。
+    fn draw_edit_border(&mut self) {
+        if self.editor == 0 || self.edit_rect[2] <= 0 || self.edit_rect[3] <= 0 {
+            return;
+        }
+        let [x, y, w, h] = self.edit_rect;
+        /* 四条边**各自从自己的起点**开始画（顺时针一圈）：
+           于是每个角都是某一条边的**第一段实线**，四个角一定是实的 ——
+           虚线的节奏可能正好在角上留一个空档，那会让"框"看着缺了四个角。 */
+        self.dash_h(x, x + w, y, EDIT_BORDER_INK);
+        self.dash_v(y, y + h, x + w, EDIT_BORDER_INK);
+        self.dash_h(x + w, x, y + h, EDIT_BORDER_INK);
+        self.dash_v(y + h, y, x, EDIT_BORDER_INK);
+        self.solidify([x, y, w, h]);
+    }
+
+    /// 一条**水平**虚线（从 `x0` 画到 `x1`，方向可以是负的）。
+    ///
+    /// 与 `dash_frame` 同一套参数：4px 实 / 4px 空、1px 线宽；
+    /// 末段画不满就画短一点（**含端点**）—— 端点是四个角之一，必须是实的。
+    fn dash_h(&mut self, x0: i32, x1: i32, y: i32, c: u32) {
+        let step = if x1 >= x0 { 1 } else { -1 };
+        let mut x = x0;
+        while (x1 - x) * step >= 0 {
+            let e = if step > 0 {
+                (x + 4).min(x1)
+            } else {
+                (x - 4).max(x1)
+            };
+            if step > 0 {
+                self.pfill(x, y, e + 1, y + 1, c);
+            } else {
+                self.pfill(e, y, x + 1, y + 1, c);
+            }
+            x += 8 * step;
+        }
+    }
+
+    /// 一条**竖直**虚线（从 `y0` 画到 `y1`，方向可以是负的）。同 `dash_h`。
+    fn dash_v(&mut self, y0: i32, y1: i32, x: i32, c: u32) {
+        let step = if y1 >= y0 { 1 } else { -1 };
+        let mut y = y0;
+        while (y1 - y) * step >= 0 {
+            let e = if step > 0 {
+                (y + 4).min(y1)
+            } else {
+                (y - 4).max(y1)
+            };
+            if step > 0 {
+                self.pfill(x, y, x + 1, e + 1, c);
+            } else {
+                self.pfill(x, e, x + 1, y + 1, c);
+            }
+            y += 8 * step;
+        }
     }
 
     /// 弹一句一次性提示（插入失败等）。到点由 `tick` 清掉。
@@ -4899,6 +8132,11 @@ impl Ctx {
 
     /// 切到某个工具（**只改状态，不重绘**，重绘由调用方负责）
     fn set_tool(&mut self, t: Tool) {
+        /* ★ R6 门禁：**切工具 = 当前元素立刻失去可调性**。
+           放在最前面（而不是末尾）是因为下面几条分支会提前 return / 改状态，
+           任何一条漏掉就会留下"切了工具还能改上一个元素"的口子 ——
+           而 owner 的原话是「切换工具后就不可再次操作」。 */
+        self.reset_edit();
         /* 切工具就收面板（QA 复判 hold ②）：鼠标那条路是在 `on_mouse` 的 ⓪ 段
            "点面板外 = 收起"里收的，键盘这条路（字母键 → `pick_tool`）根本不经过那里，
            不在这里收就变成"鼠标切工具收、键盘切工具不收"两种行为 ——
@@ -4934,6 +8172,32 @@ impl Ctx {
         if self.tool == Tool::Marker && self.color == DEFAULT_INK {
             self.color = MARKER_INK;
         }
+        /* R8：进箭头工具就把两端装饰收敛成「一头有箭头」。
+           理由见 `set_arrow_kind`：`arrow_head` / `arrow_tail` 是老能力，
+           任何残留（例如同一场会话里升级前被循环成圆头 / 平头）都不该带进新箭头。 */
+        if self.tool == Tool::Arrow {
+            let k = self.arrow_kind;
+            self.set_arrow_kind(k);
+        }
+    }
+
+    /// 选箭头**类型**（AM-0007 · R8 的唯一写点）。
+    ///
+    /// 为什么类型和两端装饰必须一起写：owner 要「只能有一个方向的箭头」，
+    /// 而 `arrow_head` / `arrow_tail` 是**端点装饰器**，理论上还能被设成
+    /// 圆头 / 平头（老版本 UI 就这么干过）。只改 `arrow_kind` 不改这两个的话，
+    /// 同一场会话里的旧状态会留一条尾巴在画面上。所以这里一把设全：
+    /// ```text
+    /// kind = Solid   → 杆 = 单线、头 = 实心三角
+    /// kind = Outline → 杆 = 双线轮廓、头 = 两笔线条
+    /// 两端恒为 (None, Arrow) —— 起点永远什么都不画
+    /// ```
+    /// 单测 `arrow_types_only_decorate_one_end` 钉住"另一头是 None"这条不变量。
+    fn set_arrow_kind(&mut self, k: ArrowKind) {
+        self.arrow_kind = k;
+        let (h, t) = k.ends();
+        self.arrow_head = h;
+        self.arrow_tail = t;
     }
 
     /// 选工具（键盘用）。会自己重绘 —— 键盘那些 match 分支都是"改完就地重画"。
@@ -4957,6 +8221,8 @@ impl Ctx {
             /* 这条分支不走 `set_tool`，所以"切工具就收面板"这一条得自己补一次 ——
                否则"再点一次已选中的工具 = 回 Select"会把面板留在原地。 */
             self.close_color_panel();
+            /* 同上：这条分支也不走 `set_tool`，R6 的门禁要自己补 */
+            self.reset_edit();
             self.tool = Tool::Select;
         } else {
             self.set_tool(t);
@@ -4985,14 +8251,17 @@ impl Ctx {
                 v.extend(Self::color_tail());
                 v
             }
-            /* 箭头：**头 / 尾两个循环按钮**（owner ③）｜ 颜色。
-               0.6.11 这两格是"两种箭头样式"（其实画得一模一样），现在各自控制一端。 */
+            /* 箭头（R10）：**样式下拉格 + 头部大小格** ｜ 颜色。
+               样式以前是**三格平铺**（`ArrowStyle(0..2)`），owner 反馈"可选的变少了很多"，
+               所以改成 "当前样式图标 + ▾" 一格，点开是三行（实心 / 线框 / 开口，
+               顺序见 `ArrowKind::ALL`）。头部大小是这一轮新加的独立档位。
+               二级条因此从 370 缩到 336 —— 少了两格 40，多了一格 46。 */
             Tool::Arrow => {
                 let mut v = vec![
                     SubKind::Tip,
                     SubKind::Sep,
-                    SubKind::ArrowStyle(0),
-                    SubKind::ArrowStyle(1),
+                    SubKind::ArrowStyle,
+                    SubKind::ArrowHead,
                     SubKind::Sep,
                 ];
                 v.extend(Self::color_tail());
@@ -5051,10 +8320,13 @@ impl Ctx {
             SubKind::Sep => SEP_W,
             SubKind::Fill => BTN_W,
             SubKind::Shape(_) => BTN_W,
-            /* 箭头样式：第一个是下拉框（54），第二个是普通格（40） */
-            SubKind::ArrowStyle(0) => 54,
-            SubKind::ArrowStyle(_) => BTN_W,
             SubKind::MosaicCell => 32,
+            /* R10：箭头样式**下拉格**：图标（20）+ 4 + ▾（10）+ 右内距 —— 46 宽。
+               为什么不是 40（`BTN_W`）：这一格比普通格多一个 ▾，40 会把图标压到 14px，
+               三种样式（尤其线框 / 开口）就分不出来了。 */
+            SubKind::ArrowStyle => ARROW_CELL_W,
+            /* 头部大小格：三个示意楔形横排，`BTN_W` 够（每个 8~10px 宽） */
+            SubKind::ArrowHead => BTN_W,
             /* 实拍：马赛克那条总宽 246 = 40+40+5+4+32+10+83+10+22。
                滑块轨道给 83（原来 56，整条窄了 31px）。 */
             SubKind::Slider => 83,
@@ -5154,10 +8426,25 @@ impl Ctx {
         let (items, _) = self.subbar_items();
         for (k, r) in items {
             if lx >= r[0] && lx < r[0] + r[2] && ly >= r[1] && ly < r[1] + r[3] {
+                /* **R11 · P2-2**：直线（`ArrowKind::Straight`）根本没有头 ——
+                   那一格留着就是"点了没反应"（坑 #46：能点但点了没反应，比不显示更糟）。
+                   所以直线上它**不可命中**：点它会被二级条这一段整个吃掉（不会漏到画布上
+                   画一笔），但**什么都不发生**（不切档、不弹提示）。 */
+                if k == SubKind::ArrowHead && !self.arrow_head_cell_enabled() {
+                    return None;
+                }
                 return Some(k);
             }
         }
         None
+    }
+
+    /// 二级条那颗「箭头头部大小」格现在**可用**吗？（R11 · P2-2）
+    ///
+    /// 直线（`ArrowKind::Straight`）没有头 —— 头长对它没有意义（画出来的是一条直线）。
+    /// 那颗格在直线上必须**不可用**：不画成可用的样子、不可命中、点了不弹提示。
+    fn arrow_head_cell_enabled(&self) -> bool {
+        self.arrow_kind != ArrowKind::Straight
     }
 
     /// 色板整块那一格里，`(x,y)` 命中的颜色（落在 2px 缝里 = None）
@@ -5199,19 +8486,73 @@ impl Ctx {
     /* ---------- 下拉浮层（字体 / 字号） ---------- */
 
     /// 一个下拉里的候选项（**唯一定义处**：`drop_layout`/`drop_hit`/`draw_drop` 都读它）
+    ///
+    /// R1 之后字体这一路是**系统所有字体族**（`self.fonts`，进程内枚举一次、
+    /// 会话开始时拷进 `Ctx`），不再是 5 个硬编码 —— 所以这里的项数可能是 100+，
+    /// 列表必须能滚动（见 `DROP_MAX_ROWS`）。
     fn drop_items(&self, k: DropKind) -> Vec<String> {
         match k {
-            DropKind::Font => FONTS.iter().map(|f| f.to_string()).collect(),
+            DropKind::Font => self.fonts.iter().map(|f| f.to_string()).collect(),
             DropKind::Size => TEXT_SIZES.iter().map(|v| v.to_string()).collect(),
+            /* R10：三行 = 实心 / 线框 / 开口（顺序就是 `ArrowKind::ALL`，
+               于是"下拉里的第几行是哪一型"只有一个定义处 —— 图标 / 命中 / 落库同源） */
+            DropKind::Arrow => ArrowKind::ALL.iter().map(|a| a.label().to_string()).collect(),
         }
     }
 
     /// 当前值在下拉里的下标（用来高亮"现在是哪一项"）
     fn drop_current(&self, k: DropKind) -> usize {
         match k {
-            DropKind::Font => self.font.min(FONTS.len() - 1),
+            DropKind::Font => self.font.min(self.fonts.len().saturating_sub(1)),
             DropKind::Size => self.text_sel.min(TEXT_SIZES.len() - 1),
+            DropKind::Arrow => ArrowKind::ALL
+                .iter()
+                .position(|a| *a == self.arrow_kind)
+                .unwrap_or(0),
         }
+    }
+
+    /// 这个下拉**这一帧最多显示几行**（= min(项数, `DROP_MAX_ROWS`)）
+    fn drop_rows(&self, k: DropKind) -> usize {
+        self.drop_items(k).len().min(DROP_MAX_ROWS).max(1)
+    }
+
+    /// 打开一个下拉（**唯一的开点**）：顺手把滚动位置摆到"当前项可见"。
+    ///
+    /// 为什么必须在这里摆：字体列表 100+ 项时，当前字体完全可能在第 87 行 ——
+    /// 不摆的话用户点开下拉看到的是 Arial 打头的一屏，而"我现在用的是哪个"
+    /// 一个可见的标记都没有（这正是 R1 要的"当前选中项要有可见的状态"）。
+    fn drop_open(&mut self, k: DropKind) {
+        let n = self.drop_items(k).len();
+        let rows = n.min(DROP_MAX_ROWS).max(1);
+        let cur = self.drop_current(k);
+        self.drop = Some(k);
+        self.drop_hover = Some(cur);
+        /* 当前项居中：上留一半、下留一半；越界由 `clamp` 收 */
+        let want = cur.saturating_sub(rows / 2);
+        self.drop_scroll = want.min(n.saturating_sub(rows));
+    }
+
+    /// 滚轮滚下拉（返回"值变了没有"）
+    fn drop_scroll_by(&mut self, ticks: i32) -> bool {
+        let Some(k) = self.drop else { return false };
+        let n = self.drop_items(k).len();
+        let rows = n.min(DROP_MAX_ROWS).max(1);
+        let max = n.saturating_sub(rows);
+        let before = self.drop_scroll;
+        let next = (self.drop_scroll as i32 + ticks).clamp(0, max as i32) as usize;
+        if next == before {
+            return false;
+        }
+        self.drop_scroll = next;
+        /* 悬停项跟着滚，否则滚完还高亮着屏幕外的那一行 */
+        self.drop_hover = self.drop_hover.map(|h| {
+            let lo = self.drop_scroll;
+            let hi = lo + rows - 1;
+            h.clamp(lo, hi)
+        });
+        self.render();
+        true
     }
 
     /// 下拉的矩形：贴**那一格**的下沿、左对齐；下方放不下就翻到格子上方；
@@ -5222,18 +8563,21 @@ impl Ctx {
             self.drop_hover = None;
             return;
         };
-        /* 锚点 = 二级条里那一格（字体框 / 字号框 / A 钮）。找不到就不开。 */
+        /* 锚点 = 二级条里那一格（字体框 / 字号框 / A 钮 / 箭头样式格）。找不到就不开。 */
         let anchor = match k {
             DropKind::Font => self.sub_rect(SubKind::Font),
             DropKind::Size => self
                 .sub_rect(SubKind::FontSize)
                 .or_else(|| self.sub_rect(SubKind::SizeA)),
+            /* R10：箭头样式下拉挂在那一格下面（和字体框一样的贴法） */
+            DropKind::Arrow => self.sub_rect(SubKind::ArrowStyle),
         };
         let Some(a) = anchor else {
             self.drop = None;
             return;
         };
-        let n = self.drop_items(k).len();
+        /* 高度按**可见行数**算（不是项数）：字体可能 100+ 项，全摊开会比屏幕还高 */
+        let n = self.drop_rows(k);
         let h = drop_h(n);
         let w = DROP_W.min((self.w - 8).max(60));
         let x = a[0].max(4).min((self.w - w - 4).max(4));
@@ -5243,10 +8587,16 @@ impl Ctx {
         } else {
             (a[1] - 2 - h).max(4)
         };
+        /* 滚动位置每帧夹一次：项数变了（或刚换成字号那种短列表）时不许停在越界处 */
+        let total = self.drop_items(k).len();
+        self.drop_scroll = self.drop_scroll.min(total.saturating_sub(n));
         self.drop_rect = [x, y, w, h];
     }
 
-    /// 下拉命中：返回候选项下标（落在内距/缝上 = None）
+    /// 下拉命中：返回**候选项的真实下标**（落在内距/缝上 = None）。
+    ///
+    /// "真实下标 = 可见行号 + `drop_scroll`" 是滚动列表的唯一换算点：
+    /// 绘制与命中都走它，所以不会出现"看着点的是第 3 行、改的却是第 1 行"。
     fn drop_hit(&self, x: i32, y: i32) -> Option<usize> {
         let k = self.drop?;
         if self.drop_rect[2] <= 0 || !inside(self.drop_rect, x, y) {
@@ -5256,7 +8606,11 @@ impl Ctx {
         if rel < 0 {
             return None;
         }
-        let i = (rel / DROP_ITEM_H) as usize;
+        let row = (rel / DROP_ITEM_H) as usize;
+        if row >= self.drop_rows(k) {
+            return None;
+        }
+        let i = row + self.drop_scroll;
         if i >= self.drop_items(k).len() {
             return None;
         }
@@ -5264,11 +8618,14 @@ impl Ctx {
     }
 
     /// 选中下拉里的第 i 项并收起
+    ///
+    /// R10：箭头样式的三行也走这里 —— 命中 / 高亮 / 回写全在同一套 `drop_*` 上，
+    /// 所以"点第 2 行改的却是第 1 行"这种错在结构上不可能发生。
     fn drop_apply(&mut self, i: usize) {
         let Some(k) = self.drop else { return };
         match k {
             DropKind::Font => {
-                if i < FONTS.len() {
+                if i < self.fonts.len() {
                     self.font = i;
                 }
             }
@@ -5277,9 +8634,19 @@ impl Ctx {
                     self.text_sel = i;
                 }
             }
+            DropKind::Arrow => {
+                if let Some(kind) = ArrowKind::ALL.get(i).copied() {
+                    /* `set_arrow_kind` 是**唯一入口**：它顺带把两端装饰收成
+                       `(None, Arrow)` —— owner 的"只能一头有箭头"就靠这一句。 */
+                    self.set_arrow_kind(kind);
+                }
+            }
         }
         self.drop = None;
         self.drop_hover = None;
+        self.drop_scroll = 0;
+        /* R6：字体 / 字号 / 箭头样式都是"元素属性" —— 可调态下改的是那个元素，不是下一笔 */
+        self.sync_edit_style();
     }
 
     /// 画下拉：卡片底 + 每项一行（当前值高亮 + 左侧小圆点）
@@ -5292,16 +8659,50 @@ impl Ctx {
         self.bar_plate(x, y, w, h, 8);
         let items = self.drop_items(k);
         let cur = self.drop_current(k);
+        let rows = self.drop_rows(k);
+        let hidden = items.len() > rows;
+        /* R10：箭头样式那个下拉每一行**左边多一个图标**（该样式的真实小号画法），
+           所以文字整体右移 18px（图标区 20 + 缝）。其余两个下拉仍是"圆点 + 文字"。 */
+        let with_icon = k == DropKind::Arrow;
+        let text_left = if with_icon { x + 40 } else { x + 22 };
+        /* 有滚动条时文字的右边界收一点，避免字压在条上 */
+        let text_right = if hidden { w - DROP_SBAR_W - 12 } else { w - 10 };
         let face: Vec<u16> = "Microsoft YaHei ".encode_utf16().collect();
         let pal = self.pal;
-        for (i, label) in items.iter().enumerate() {
-            let iy = y + DROP_PAD + i as i32 * DROP_ITEM_H;
+        for row in 0..rows {
+            /* R1 滚动：只画可见的那几行。`i` 是**真实下标**（= 可见行 + 滚动偏移），
+               与 `drop_hit` 用的是同一个换算。 */
+            let i = row + self.drop_scroll;
+            let Some(label) = items.get(i) else { break };
+            let iy = y + DROP_PAD + row as i32 * DROP_ITEM_H;
             if Some(i) == self.drop_hover {
                 self.pfill_round(x + 4, iy, x + w - 4, iy + DROP_ITEM_H, 6, pal.hover);
             }
             if i == cur {
-                /* 当前值：左侧 3px 圆点 + 强调色字（和主菜单的"当前项"同一套语汇） */
-                self.pdisc_aa((x + 12) as f32, (iy + DROP_ITEM_H / 2) as f32, 3.0, pal.active);
+                /* 当前值：字体 / 字号用**左侧 3px 圆点**（老语汇，一个字没动）；
+                   箭头样式那一列左侧被图标占了，所以改用**右侧打勾** + 强调色字
+                   —— "打勾"正是下拉菜单里"当前选中"的通用语汇。 */
+                if with_icon {
+                    let ck = (x + w - 20) as f32;
+                    let cy2 = (iy + DROP_ITEM_H / 2) as f32;
+                    self.pline_aa(ck - 5.0, cy2, ck - 1.5, cy2 + 3.5, 1.6, pal.active);
+                    self.pline_aa(ck - 1.5, cy2 + 3.5, ck + 5.0, cy2 - 4.0, 1.6, pal.active);
+                } else {
+                    self.pdisc_aa((x + 12) as f32, (iy + DROP_ITEM_H / 2) as f32, 3.0, pal.active);
+                }
+            }
+            if with_icon {
+                /* 与二级条那一格、以及画布上的落笔**同一套几何**（`draw_arrow_kind_icon`） */
+                if let Some(kind) = ArrowKind::ALL.get(i).copied() {
+                    let c0 = if i == cur { pal.accent } else { pal.icon };
+                    self.draw_arrow_kind_icon(
+                        (x + 12) as f32,
+                        (x + 32) as f32,
+                        (iy + DROP_ITEM_H / 2) as f32,
+                        kind,
+                        c0,
+                    );
+                }
             }
             unsafe {
                 let f = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
@@ -5313,16 +8714,38 @@ impl Ctx {
                 );
                 let u: Vec<u16> = label.encode_utf16().collect();
                 let mut rc = RectPos {
-                    left: x + 22,
+                    left: text_left,
                     top: iy,
-                    right: x + w - 10,
+                    right: x + text_right,
                     bottom: iy + DROP_ITEM_H,
                 };
-                /* 0x20 = DT_SINGLELINE，0x4 = DT_VCENTER */
-                DrawTextW(self.mem, u.as_ptr(), u.len() as i32, &mut rc, 0x20 | 0x4);
+                /* 0x20 = DT_SINGLELINE，0x4 = DT_VCENTER，
+                   0x8000 = DT_END_ELLIPSIS（长族名不许漫出卡片） */
+                DrawTextW(
+                    self.mem,
+                    u.as_ptr(),
+                    u.len() as i32,
+                    &mut rc,
+                    0x20 | 0x4 | 0x8000,
+                );
                 SelectObject(self.mem, oldf);
                 DeleteObject(f);
             }
+        }
+        if hidden {
+            /* 滚动条：轨道 + 滑块（高度按"可见/总数"等比，位置按滚动偏移）。
+               没有它的话"列表里还有 90 个字体"这件事**完全看不出来**。 */
+            let track_x = x + w - DROP_SBAR_W - 4;
+            let (ty0, ty1) = (y + DROP_PAD, y + DROP_PAD + rows as i32 * DROP_ITEM_H);
+            self.pfill_round(track_x, ty0, track_x + DROP_SBAR_W, ty1, 2, pal.sep);
+            let track_h = (ty1 - ty0).max(1);
+            let thumb_h = ((track_h * rows as i32) / items.len() as i32)
+                .max(16)
+                .min(track_h);
+            let max_scroll = (items.len() - rows).max(1) as i32;
+            let span = (track_h - thumb_h).max(0);
+            let sy = ty0 + (span * self.drop_scroll as i32) / max_scroll;
+            self.pfill_round(track_x, sy, track_x + DROP_SBAR_W, sy + thumb_h, 2, pal.text3);
         }
         self.solidify([x, y, w, h]);
     }
@@ -5468,12 +8891,16 @@ impl Ctx {
         };
         self.color_hsv = Some((nh, ns, nv));
         self.color = hsv_to_rgb(nh, ns, nv);
+        /* R6：拖取色器改色时，可调态的那个元素跟着变（`push_el_undo` 会把
+           一次连续拖动合并成一笔撤销，所以这里每帧调用是安全的） */
+        self.sync_edit_style();
     }
 
     /// 直接设成某个 RGB（点预设格）：同步反算，否则面板上的取色环与色相标记会停在旧位置
     fn color_set_rgb(&mut self, c: u32) {
         self.color = c;
         self.color_hsv = Some(rgb_to_hsv(c));
+        self.sync_edit_style();
     }
 
     /// 画面板：卡片底 + SV 方块 + 色相条 + 当前色 / hex + 20 色预设格。
@@ -6418,8 +9845,34 @@ impl Ctx {
                         self.pring_aa(cx, cy, 8.5, 1.5, c);
                     }
                 }
-                SubKind::ArrowStyle(s) => {
-                    if hover {
+                SubKind::ArrowStyle => {
+                    /* **R10**：一格 = **当前样式图标 + ▾**，点开是 `DropKind::Arrow` 的三行。
+                       为什么不再平铺三格：owner 「箭头那里可选的变少了很多，可以用下拉框」
+                       —— 平铺把二级条撑到 370，再想加"头部大小"就没地方；
+                       而下拉里每行能画图标 + 中文名 + 选中标记，信息量更大。
+                       ⚠ 展开态的底色**不能写死浅灰**（QA-R10-① 实测）：深色主题的
+                       `pal.icon` 是 0xE6E6E2，压 0xE8E8E8 只差 2/255 —— 图标与 ▾ 直接
+                       消失在看板里。所以底色走 `pal.hover`（两套主题都与 icon 有对比），
+                       "这一格是开着的"改用 **1px 强调色描边**表达。 */
+                    if self.drop == Some(DropKind::Arrow) {
+                        self.pfill_round(
+                            ix + 1,
+                            iy + 2,
+                            ix + iw - 1,
+                            iy + ih - 2,
+                            BTN_RADIUS,
+                            self.pal.hover,
+                        );
+                        self.pstroke_round_a(
+                            ix + 1,
+                            iy + 2,
+                            ix + iw - 1,
+                            iy + ih - 2,
+                            BTN_RADIUS,
+                            self.pal.active,
+                            1.0,
+                        );
+                    } else if hover {
                         self.pfill_round(
                             ix + 2,
                             iy + 2,
@@ -6429,57 +9882,57 @@ impl Ctx {
                             self.pal.hover,
                         );
                     }
-                    /* **owner ③**：这两格不再是"两种箭头"，而是
-                       「头（起点）」和「尾（终点）」各自的**循环按钮** ——
-                       点一下在 `EndStyle::ALL` 里走一格，当前档直接画成图标。
-                       宽度沿用 0.6.11 的 54 / 40：版式实测过的数字不动
-                       （`sub_bar_widths_track_the_reference` 钉着它们）。 */
-                    let is_head = s == 0;
-                    let st = if is_head { self.arrow_head } else { self.arrow_tail };
-                    let cy = (iy + ih / 2) as f32;
-                    /* 线身两端各留 8px：端点装饰要画得下，且不许贴到格子边上 */
-                    let (lx, rx) = ((ix + 8) as f32, (ix + iw - 8) as f32);
-                    self.pline_aa(lx, cy, rx, cy, 1.5, ink);
-                    let tip = if is_head {
-                        (lx as i32, cy as i32)
-                    } else {
-                        (rx as i32, cy as i32)
-                    };
-                    /* 方向：头的装饰朝左、尾的朝右。
-                       ⚠️ 必须给**有长度的**向量（这里直接给线身长度）——
-                       `end_shape` 会按向量长度截断箭头（0.6.11 的老规矩，
-                       短线上箭头不许比线还长），传单位向量的话箭头会缩成 1px。 */
-                    let dir = if is_head {
-                        (lx - rx, 0.0)
-                    } else {
-                        (rx - lx, 0.0)
-                    };
-                    /* 预览线宽固定 2：格子里只有 20px 高，跟着 `width` 走会糊成一片 */
-                    match end_shape(tip, dir, 2, st) {
-                        /* 「无」= 什么都不画。它与「平头」的区别就靠这一点：
-                           平头那条横杠一定存在，用户能看出"我点了它、它变了"。 */
-                        None => {}
-                        Some(EndShape::Triangle(p)) => {
-                            let q: Vec<(f32, f32)> =
-                                p.iter().map(|(x, y)| (*x as f32, *y as f32)).collect();
-                            self.ppoly_aa(&q, ink);
-                        }
-                        Some(EndShape::Disc(cx2, cy2, r)) => {
-                            self.pdisc_aa(cx2 as f32, cy2 as f32, r as f32, ink)
-                        }
-                        Some(EndShape::Bar(a, b)) => self.pline_aa(
-                            a.0 as f32,
-                            a.1 as f32,
-                            b.0 as f32,
-                            b.1 as f32,
-                            1.5,
-                            ink,
-                        ),
+                    /* 图标 = 当前样式**真实**的小号画法（与落笔同源，见 `draw_arrow_kind_icon`），
+                       右侧跟一个 ▾（与字体 / 字号框同一个 `chevron` 图标） */
+                    let cyf = (iy + ih / 2) as f32;
+                    self.draw_arrow_kind_icon(
+                        (ix + 7) as f32,
+                        (ix + iw - 17) as f32,
+                        cyf,
+                        self.arrow_kind,
+                        ink,
+                    );
+                    self.draw_icon((ix + iw - 10) as f32, cyf, 11.0, "chevron", ink);
+                }
+                SubKind::ArrowHead => {
+                    /* **R10**：点一下轮换 小 → 中 → 大。格内画三个由小到大的实心三角
+                       （示意"头的大小"），当前档用强调色、其余用第三级文字色 ——
+                       颜色就是选中标记，不用再挤一行 "S/M/L" 的字。
+
+                       **R11 · P2-2**：直线（`ArrowKind::Straight`）没有头 ⇒ 那一格
+                       **不可用**：三个三角**一律画成第三级文字色**（当前档也失去强调色
+                       —— 一眼看出"这一格不适用"），而且它**不可命中**
+                       （见 `subbar_hit`）：点了没反应，也不弹提示。 */
+                    let enabled = self.arrow_head_cell_enabled();
+                    if hover && enabled {
+                        self.pfill_round(
+                            ix + 2,
+                            iy + 2,
+                            ix + iw - 2,
+                            iy + ih - 2,
+                            BTN_RADIUS,
+                            self.pal.hover,
+                        );
                     }
-                    /* 第一格更宽（54px，0.6.11 那里是个"下拉框"）：右侧补 ▾，
-                       明示"这一个是可以点着换的"，否则两格长得都像静态图标。 */
-                    if is_head {
-                        self.draw_icon((ix + iw - 9) as f32, cy, 9.0, "chevron", self.pal.text2);
+                    let base_y = (iy + ih / 2) as f32;
+                    for (i, h) in ArrowHead::ALL.iter().enumerate() {
+                        let on = self.arrow_head_size == *h;
+                        let c0 = if !enabled {
+                            self.pal.text3
+                        } else if on {
+                            self.pal.active
+                        } else {
+                            self.pal.text3
+                        };
+                        let x0 = (ix + 5 + i as i32 * 12) as f32;
+                        let hh = 3.0 * h.k();
+                        let len = 8.0 * h.k();
+                        let tri = [
+                            (x0, base_y - hh),
+                            (x0 + len, base_y),
+                            (x0, base_y + hh),
+                        ];
+                        self.ppoly_aa(&tri, c0);
                     }
                 }
                 SubKind::MosaicCell => {
@@ -6517,8 +9970,10 @@ impl Ctx {
                     let on = match *k {
                         SubKind::Bold => self.bold,
                         SubKind::Italic => self.italic,
-                        /* A 钮本身不是开关，但它的下拉开着时要亮起来（表示"是我开的那一个"） */
-                        _ => self.drop == Some(DropKind::Size),
+                        /* AM-0007 · R2：`A` 钮 = **描边字 / 填充字**两态开关。
+                           选中态（蓝底白字）= 描边字；平常态 = 填充字（默认，
+                           与改造前的观感一致，所以老截图不会"看起来变了"）。 */
+                        _ => self.text_stroke,
                     };
                     if on {
                         self.pfill(ix, iy, ix + iw, iy + ih, self.pal.active);
@@ -6538,12 +9993,26 @@ impl Ctx {
                         SubKind::Italic => "I",
                         _ => "A",
                     };
+                    /* R2：`A` 下面补一条 14×5 的状态条 —— **实心条 = 填充字、
+                       空心条（只有 1px 边框）= 描边字**。
+                       为什么非要有它：这颗钮的全部语义就是那两态，只靠"蓝底 / 不蓝底"
+                       分不出"现在画出来的是空心还是实心"（蓝底还可以是悬停）。 */
+                    if *k == SubKind::SizeA {
+                        let (bx0, by0) = (ix + iw / 2 - 7, iy + ih - 11);
+                        if self.text_stroke {
+                            self.pframe(bx0, by0, bx0 + 14, by0 + 5, 1, c);
+                        } else {
+                            self.pfill(bx0, by0, bx0 + 14, by0 + 5, c);
+                        }
+                    }
                     need_text.push((
-                        [ix, iy, iw, ih],
+                        /* 字往上挪 3px，给状态条腾位置（不然"A"的下沿会压住它） */
+                        [ix, iy - 3, iw, ih],
                         s.to_string(),
                         *k == SubKind::Bold,
                         *k == SubKind::Italic,
-                        17,
+                        /* 描边 / 填充那一格单独一号（15px）：17px 的 A 加状态条会挤 */
+                        if *k == SubKind::SizeA { 15 } else { 17 },
                         c,
                     ));
                 }
@@ -6560,7 +10029,7 @@ impl Ctx {
                     /* 白框内的字同样写死深色（理由见上面的箭头） */
                     need_text.push((
                         [x0 + 6, y0, iw - 34, y1 - y0],
-                        FONTS[self.font].to_string(),
+                        self.font_family().to_string(),
                         false,
                         false,
                         13,
@@ -6714,11 +10183,112 @@ impl Ctx {
     /// 二级条上那些 17px 的预览图标才用抗锯齿版；真正落到截图上的装饰必须跟
     /// 线身同一种"硬边"观感，混着用会看出"箭头是糊的、线是脆的"。
     fn draw_arrow_end(&mut self, tip: (i32, i32), dir: (f32, f32), w: i32, c: u32, st: EndStyle) {
-        match end_shape(tip, dir, w, st) {
-            None => {}
-            Some(EndShape::Triangle(p)) => self.ppoly(&p, c),
-            Some(EndShape::Disc(cx, cy, r)) => self.pdisc(cx, cy, r, c),
-            Some(EndShape::Bar(a, b)) => self.pline(a.0, a.1, b.0, b.1, w.max(1), c),
+        if let Some(sh) = end_shape(tip, dir, w, st) {
+            self.draw_end_shape(&sh, w, c);
+        }
+    }
+
+    /// 画一个**已经算好**的端点装饰（`end_shape` 的返回值）。
+    ///
+    /// 单独抽出来是为了让"几何算一次、画一次"：绘制与外接框 / 命中读**同一份**几何。
+    fn draw_end_shape(&mut self, sh: &EndShape, w: i32, c: u32) {
+        match sh {
+            EndShape::Triangle(p) => self.ppoly(p, c),
+            EndShape::Disc(cx, cy, r) => self.pdisc(*cx, *cy, *r, c),
+            EndShape::Bar(a, b) => self.pline(a.0, a.1, b.0, b.1, w.max(1), c),
+        }
+    }
+
+    /// **线身 + 两端端点装饰**这条老画法（0.6.11 起就有，一直没删）。
+    ///
+    /// 两条用它的路：
+    /// · `ArrowKind::Solid` 且 `tail` 不是箭头时（老画法）；
+    /// · **R11-2 新增的三型**（圆头 / 平头 / 直线）—— 它们本来就是"端点装饰"，
+    ///   复用这一条就不用另写几何，图标与落笔天然同源。
+    ///
+    /// **线身给装饰让位**（owner 2026-12-02：「尖头是钝的最难受」）：
+    /// 老画法线身一路铺到端点，w×w 方头把三角尖顶平、从圆盘背面戳出去；
+    /// 现在带装饰的那端先按 `shaft_backoff` 往回缩，方头藏进装饰里。
+    ///
+    /// `scale` = **头部大小档**（`ArrowHead::k()`）：只作用在**端点装饰**的尺寸上
+    /// （圆头半径 / 平头横杠长度）—— 见 `end_shape_scaled` 的注释。
+    fn draw_arrow_with_ends(
+        &mut self,
+        p0: (i32, i32),
+        p1: (i32, i32),
+        c: u32,
+        w: i32,
+        head: EndStyle,
+        tail: EndStyle,
+        scale: f32,
+    ) {
+        let g = slim_arrow(p0, p1, w, head, tail, scale);
+        self.pline(g.s.0, g.s.1, g.e.0, g.e.1, w, c);
+        if let Some(sh) = &g.tail {
+            self.draw_end_shape(sh, w, c);
+        }
+        if let Some(sh) = &g.head {
+            self.draw_end_shape(sh, w, c);
+        }
+    }
+
+    /// 画一枚**箭头样式的真实小图标**（R10）：二级条那一格 + 下拉每一行共用。
+    ///
+    /// 为什么要共用：owner 的抱怨根子是"看不出来还有哪些样式、长什么样"。
+    /// 图标必须与真画出来的东西同源 —— 三种样式分别直接调 `wedge_arrow_poly` /
+    /// `outline_arrow_poly` / `open_arrow_barbs` 本身，所以"图标和落笔画出来的不一样"
+    /// 这件事在结构上不可能发生（这也是 R8 起一直守着的纪律）。
+    ///
+    /// 几何：以 `cy` 为轴线，从 `lx` 画到 `rx`（右端 = 箭头尖）。
+    ///
+    /// R10-5：`head_scale` **固定传 1.0** —— 图标表达"这是哪种样式"，不表达"当前多大"。
+    /// 跟着档位缩放会有两个坏处：① 下拉三行会一起变大，反而更难比样式；
+    /// ② 二级条那一格画的是"当前样式"，它旁边已经有独立的头部档格在表达尺寸。
+    fn draw_arrow_kind_icon(&mut self, lx: f32, rx: f32, cy: f32, kind: ArrowKind, c: u32) {
+        match kind {
+            /* 实心 = 填充楔形。`w = 2` 是图标的"线宽"：楔形在 20px 长度里也有清晰的头 */
+            ArrowKind::Solid => {
+                let poly = wedge_arrow_poly((lx as i32, cy as i32), (rx as i32, cy as i32), 2, 1.0);
+                self.ppoly_aa(&poly, c);
+            }
+            ArrowKind::Outline => {
+                let poly =
+                    outline_arrow_poly((lx as i32, cy as i32), (rx as i32, cy as i32), 6, 1.0);
+                for i in 0..poly.len() {
+                    let a = poly[i];
+                    let b = poly[(i + 1) % poly.len()];
+                    self.pline_aa(a.0, a.1, b.0, b.1, 1.5, c);
+                }
+            }
+            ArrowKind::Open => {
+                self.pline_aa(lx, cy, rx, cy, 1.5, c);
+                let [a, b] = open_arrow_barbs((lx as i32, cy as i32), (rx as i32, cy as i32), 6, 1.0);
+                self.pline_aa(rx, cy, a.0, a.1, 1.5, c);
+                self.pline_aa(rx, cy, b.0, b.1, 1.5, c);
+            }
+            /* **R11-2 新增的三型**：图标必须画成**与画布上落笔同一副样子** ——
+               所以这里直接复用 `end_shape`（`draw_arrow_end` 用的就是它），
+               线身用 `pline_aa`（图标线宽 1.5，与开口型一致）。
+               图标的"线宽"取 4：圆头半径 ∝ 线宽（w=4 → r=4，直径 9px），
+               平头横杠长 2w+6 = 14px —— 在 20~22px 长的图标里都看得清，
+               而且与"直线"（什么都没有）拉开了足够多的像素差。 */
+            ArrowKind::Round | ArrowKind::Flat | ArrowKind::Straight => {
+                self.pline_aa(lx, cy, rx, cy, 1.5, c);
+                let st = kind.ends().1;
+                match end_shape((rx as i32, cy as i32), (1.0, 0.0), 4, st) {
+                    None => {}
+                    Some(EndShape::Triangle(p)) => {
+                        let f: Vec<(f32, f32)> = p.iter().map(|(x, y)| (*x as f32, *y as f32)).collect();
+                        self.ppoly_aa(&f, c);
+                    }
+                    Some(EndShape::Disc(cx, cy, r)) => {
+                        self.pdisc_aa(cx as f32, cy as f32, r as f32, c);
+                    }
+                    Some(EndShape::Bar(a, b)) => {
+                        self.pline_aa(a.0 as f32, a.1 as f32, b.0 as f32, b.1 as f32, 1.5, c);
+                    }
+                }
+            }
         }
     }
 
@@ -7357,6 +10927,15 @@ impl Ctx {
         self.draw_icon(cx as f32, cy as f32, 20.0, name, ink);
     }
 
+    /// 当前选中的字体族名（越界一律回 `DEFAULT_FONT`）。
+    ///
+    /// 为什么每次都要夹：`font` 是列表下标，而列表来自系统枚举 —— 会话中列表不会变，
+    /// 但测试 / 回退路径（枚举失败退回 5 个）会让同一个下标指到不同地方。
+    /// 夹一下的代价是一次比较，换来的是"永远指得到一个能画出来的族名"。
+    fn font_family(&self) -> &'static str {
+        self.fonts.get(self.font).copied().unwrap_or(DEFAULT_FONT)
+    }
+
     /// 量一段文字的像素宽高（`DT_CALCRECT`）。中文只能靠 GDI 量 ——
     /// 像素直绘算不出字形宽度，气泡和快捷键面板的排版全靠这个。
     /// 前提：调用前已经把要用的字体选进 `mem`。
@@ -7912,6 +11491,12 @@ impl Ctx {
         /* 选中的图片描边：画在图片/标注之上、选区框之下 —— 它表示"这一个 op 被选中"，
            不是选区本身。 */
         self.draw_img_sel();
+        /* R6/R4：可调态元素的虚线选框 + 删除 / 旋转按钮（画在标注之上，
+           但压在选区把手之下 —— 它只是"这个元素被选中了"的标记）。
+           R10-4 的箭头端点把手也在里面（同一个几何入口，见 `draw_edit_sel`）。 */
+        self.draw_edit_sel();
+        /* R5：文字输入框那圈 1px 黑边（框内是色键透明的，所以这条边会透过 EDIT 显示） */
+        self.draw_edit_border();
         /* 光标下窗口的强调色框：画在标注之上、选区框之下 —— 用户先看见"要截谁"，
            再看见选区把手。按下鼠标时 `win_hit` 已被清掉，所以不会有残影。 */
         self.draw_win_hit();
@@ -7962,6 +11547,10 @@ impl Ctx {
 
     /// 快捷键提示面板（照 Snipaste 放在**右下角**；设计稿 v2.1 §06 的键帽版式保留）。
     ///
+    /// AM-0007 · R7：行数从 7 扩到 12，把本轮新增的键全部补齐（F1 / 右键 / A / Ctrl+R /
+    /// Del）。表格本身抽成常量 `KEYS_ROWS`，**面板高度按 `rows.len()` 算**，
+    /// 所以"加了行忘了改高度"在结构上不可能发生（以前高度是写死的 7 行）。
+    ///
     /// 为什么这轮又调：owner 2026-11-18 说"右下角的提示字太小，看不清楚"。
     /// 上一版说明文字只有 13px（125% 缩放下等于 10px 逻辑字），这次整体放大一档：
     /// 说明 15px、键帽 12px、行高 24、内距 12，键列仍锁 116px 保证竖线对齐。
@@ -7974,16 +11563,14 @@ impl Ctx {
         const CAP_H: i32 = 18;
 
         /* 这一版工具栏重排之后，提示面板的文案**必须跟着改** ——
-           写着"悬停组按钮展开"而界面上已经没有组按钮，比不提示更糟（坑 #46 的同类）。 */
-        let rows: [(&[&str], &str, &str); 7] = [
-            (&["框外拖"], "再框一块（多框选）", "右键 移除当前块"),
-            (&["再点工具"], "回到选框（可拖选区）", "二级条里改样式"),
-            (&["滚轮"], "线条粗细（Shift 4px）", "[ ] 也能调"),
-            (&["F"], "形状填充", "二级条可切矩形 / 椭圆"),
-            (&["Ctrl", "A"], "选中整屏", "↑↓←→ 微调"),
-            (&["Ctrl", "C"], "复制到剪贴板", "Ctrl+S 存到截图库"),
-            (&["Esc"], "取消", "中键 贴图　　Ctrl+Z 撤销"),
-        ];
+           写着"悬停组按钮展开"而界面上已经没有组按钮，比不提示更糟（坑 #46 的同类）。
+
+           AM-0007 · R7：行数从 7 行扩到 12 行，把本轮新增的键全部写进来。
+           **每一条都必须真能按出来**（面板写着有、按下去没反应是本项目踩过的坑）：
+           F1 → `WM_KEYDOWN 0x70`；右键 → `WM_RBUTTONDOWN`；
+           A（文字工具）→ `0x41 if !ctrl && tool == Text`；Ctrl+R → `0x52 if ctrl`；
+           Del → `0x2E`。 */
+        let rows = KEYS_ROWS;
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let pal = self.pal;
         unsafe {
@@ -8021,7 +11608,9 @@ impl Ctx {
                 descs.push((d, e, dw, ew));
             }
             let pw = (inner_w + PAD * 2).min(self.w - 32);
-            let ph = PAD * 2 + ROW_H * rows.len() as i32;
+            /* 高度与 `keys_panel_h` 同源（R7：行数变了高度必须跟着变，
+               否则第 8 行之后会被面板边框切掉 —— "面板上没写"和"写了看不见"一样糟） */
+            let ph = keys_panel_h(rows.len());
             /* 右下角，离屏幕边 24px（Snipaste 的提示位置） */
             let bx = (self.w - pw - 24).max(4);
             let by = (self.h - 24 - ph).max(4);
@@ -8192,7 +11781,10 @@ impl Ctx {
            这一条管"按下之后"（拖起来就不再改主意）。 */
         match self.drag {
             Drag::NewSel => return CursorKind::Cross,
-            Drag::MoveSel | Drag::MoveImg(_) => return CursorKind::SizeAll,
+            /* R12：拖元素本体同样是"移动"，指针必须是四向箭头 */
+            Drag::MoveSel | Drag::MoveImg(_) | Drag::ArrowEnd(..) | Drag::MoveOp(_) => {
+                return CursorKind::SizeAll
+            }
             Drag::Resize(i) => return handle_cursor(i),
             _ => {}
         }
@@ -8285,6 +11877,13 @@ impl Ctx {
         if self.editor != 0 {
             return false;
         }
+        /* ①-b **字体下拉开着且鼠标在列表上：滚轮 = 滚列表**（AM-0007 · R1）。
+           必须排在下面"二级条两个控件"之前：下拉挂在二级条下沿，两者的矩形虽然
+           不重叠，但列表会盖住色板那一列 —— 落在列表上的滚轮绝不能被当成
+           "改线宽"（那正是 R1 要消灭的"滚了但列表不动"）。 */
+        if self.drop.is_some() && self.drop_rect[2] > 0 && inside(self.drop_rect, x, y) {
+            return self.drop_scroll_by(ticks);
+        }
         /* ② ③ 二级条上两个**真的会消费滚轮**的控件 —— 必须先判，
            否则会掉到 ⑤ 去改线宽（"滚滑块把粗细改了"正是老代码最怕的串台） */
         match self.subbar_hit(x, y) {
@@ -8295,11 +11894,17 @@ impl Ctx {
                 self.render();
                 return changed;
             }
-            Some(SubKind::FontSize) | Some(SubKind::SizeA) => {
+            /* A 钮（`SizeA`）**不再**在这里：AM-0007 · R2 把它改成了描边字/填充字
+               两态开关，滚它没有任何数值可调（那儿滚 = 改线宽，见默认分支）。 */
+            Some(SubKind::FontSize) => {
                 let n = TEXT_SIZES.len() as i32;
                 let before = self.text_sel;
                 self.text_sel = ((self.text_sel as i32 + d).clamp(0, n - 1)) as usize;
                 let changed = self.text_sel != before;
+                if changed {
+                    /* R6：字号是文字元素的属性 —— 可调态下改的是那个元素 */
+                    self.sync_edit_style();
+                }
                 self.render();
                 return changed;
             }
@@ -8318,6 +11923,8 @@ impl Ctx {
                只是"看不出变化"——那正是这次要消灭的观感） */
             return false;
         }
+        /* R6：线宽是可调态元素的属性 —— 改它 */
+        self.sync_edit_style();
         /* 反馈只在**有选区**时给：没有选区时 `hint` 卡片占着顶部提示位，
            和 `notice` 是同一槽互斥的（见 `hint_layout`），弹一句会把引导卡顶掉，
            首屏会像闪了一下。没有选区时线宽本身也没有对象。 */
@@ -8379,6 +11986,8 @@ impl Ctx {
             /* AM-C1 内嵌取色面板：它是一块有交互的浮层（要拖 SV 方块 / 色相条），
                放大镜盖在它上面就没法取色了。 */
             || (self.color_open && self.color_panel[2] > 0 && inside(self.color_panel, x, y))
+            /* R4：元素浮层按钮（删除 / 旋转）也是可点的 UI —— 放大镜要让位 */
+            || (self.el_acts[2] > 0 && inside(self.el_acts, x, y))
             || inside(self.keys, x, y)
     }
 
@@ -8870,33 +12479,96 @@ fn edit_fill(color: u32, pal: Palette) -> u32 {
 ///    （见 `draw_op` 里 `DrawTextW` 的 `rect.top = *y`），所以输入时看到的位置
 ///    与提交后文字的位置必须同一个（老版框整个浮在点击点上方一个字号高）；
 /// ② 宽高随字号变：老版固定 `460 × (px + 10)`，小字号空得离谱、32 号又装不下；
+///    **R9 把初始宽从 18 个字宽收到"窄框"**（owner：「文字的边框初始太宽了」），
+///    **R9b 又把"窄框"从 `px * 6` 换成"自适应公式本身"** —— 初始宽与输入自适应
+///    必须是**同一把尺子**，否则点下去 192 宽、敲第一个字瞬间掉到 80（跳变）；
+///    真正的宽度在输入过程中由 `EN_CHANGE` → `Ctx::fit_edit_width` 按**实测字宽**
+///    撑开 / 收回（删字也要能收窄，所以这条是双向的）；
 /// ③ **整块夹进画布**：老版 x/y 直接来自点击点，点在屏幕右/下边缘时框算出界，
 ///    用户连框都找不到 —— 这就是"看不到在哪里输入"的另一半原因。
+///
+/// ⚠ **只有宽度可以动**：`h` 与 `(bx, by)` 的算法（点击点内缩 2px 再夹进画布）
+/// 一个像素都不许改 —— 打字位置与提交后 `Op::Text` 落点的对位全靠它，
+/// AM-0007 修过的"字跳了一下"就是这个坑。
 fn text_edit_rect(x: i32, y: i32, px: i32, cw: i32, ch: i32) -> [i32; 4] {
     let px = px.clamp(8, 200);
     let cw = cw.max(1);
     let ch = ch.max(1);
     /* 高 = 字号 + 上下各 4px（3px 文字留白 + 1px 余量，插入符放得下） */
     let h = (px + 8).max(20).min((ch - 8).max(20));
-    /* 宽 = 约 18 个字宽（够写一句标注），下限 120 保证"点击落点够宽" */
-    let w = (px * 18).clamp(120, 640).min((cw - 8).max(40));
+    /* 宽 = **输入自适应会给的那个宽度**（R9b），"实测宽"取空串的实测宽。
+       空串在 `text_width` 里的既有语义就是"返回一个字号宽"（`size`），所以传 `px`。
+
+       为什么必须同源：`px * 6` 与 `实测 + pad` 夹到 80..640 是**两套刻度** ——
+       默认 32px 档 `px*6 = 192`，而空框的自适应目标是 `32 + 10 = 42` → 夹到 80，
+       于是敲第一个字时框从 192 掉到 80（-112px），要写到第 6 个字才涨回 192。
+       那一下跳变 owner 一眼就能看见，比"初始宽"本身更糟。
+
+       两段式（bx 依赖 w、w 又依赖 bx，绕开循环依赖）：
+         ① 先按"框贴最左边"（bx = 4，画布余量最大）算一个 w0；
+         ② 用 w0 把 bx 夹进画布，再用**真实 bx** 算最终 w（`fit` 对同一 bx 幂等）；
+         ③ 于是最终 w **恒等于** `text_edit_fit_w(px, bx, cw)` —— 与第一笔 `EN_CHANGE`
+            会给出的目标逐像素相同（单测直接断言这个等式）。 */
+    let w0 = text_edit_fit_w(px, 4, cw);
     /* 左上角比点击点内缩 **2px**（只剩 EDIT 自己的内距；1px 边框随 `WS_BORDER`
        一起去掉了）。位置刻意与老版**逐像素相同** —— 客户端原点随边框消失往外走了
        1px，窗口跟着收 1px 才对得上，否则打字时看到的位置与提交后落下的位置差 1px，
-       框一旦透明，这 1px 就变成肉眼可见的"字跳了一下"。 */
-    let bx = (x - 2).clamp(4, (cw - w - 4).max(4));
+       框一旦透明，这 1px 就变成肉眼可见的"字跳了一下"。
+       （`w0` 在这里只当"宽度上界"用：先按最大可能宽度给框让位，再按真实 bx 定宽。） */
+    let bx = (x - 2).clamp(4, (cw - w0 - 4).max(4));
+    let w = text_edit_fit_w(px, bx, cw);
     let by = (y - 2).clamp(4, (ch - h - 4).max(4));
     [bx, by, w, h]
+}
+
+/// 输入过程中输入框该多宽（R9；纯函数，好单测）。
+///
+/// 三条边界，缺一条都会出真机问题：
+/// ① **下限 `EDIT_W_FLOOR`**：空框也得放得下插入符 + 内距，否则框会缩成一条线；
+/// ② **上限 `EDIT_W_CAP`**：一行字的极限（超过就该靠 `ES_AUTOHSCROLL` 横向滚）；
+/// ③ **不越出画布**：`room = cw - bx - 4` 是"从框左边到画布右沿再留 4px"的余量。
+///    贴近右边缘时，`room` 会比上限还小 —— 此时**画布赢**（框绝不许伸到画布外），
+///    退化成"框到边为止、字自己横向滚"，与 `text_edit_rect` 里 `.max(40)` 的兜底同源。
+///
+/// 参数都是**画布坐标**：`measured` = 当前文字实测宽度（px），`bx` = 框左边。
+fn text_edit_fit_w(measured: i32, bx: i32, cw: i32) -> i32 {
+    let cw = cw.max(1);
+    /* `room` 的下限取 40：画布本身就窄到装不下一个框时（极端缩放 / 极小选区），
+       宁可让框糊出一点点，也不能算出 0 或负数（那会让 EDIT 宽度非法）。 */
+    let room = (cw - bx - 4).max(40);
+    (measured.max(0) + EDIT_W_PAD)
+        .clamp(EDIT_W_FLOOR, EDIT_W_CAP)
+        .min(room)
 }
 
 fn edit_class() -> &'static [u16] {
     &[69, 68, 73, 84, 0] // "EDIT"
 }
-
 impl Ctx {
     unsafe fn start_text(&mut self, x: i32, y: i32) {
+        /* R4 的第二条选择（"旋转态下禁用行内编辑"）在这里**真正落地**：
+           如果此刻正选着一个转过角度的文本框，就不打开 EDIT 控件 ——
+           它是个轴对齐的分层窗，套不进旋转坐标里（详见 `text_can_inline_edit`）。
+           正常情况下点击选中已经拦住了这条路（`pick_edit_at`），这里是兜底：
+           以后谁把"点文字 = 直接编辑"改回来，也会撞上这道闸。 */
+        if let Some(i) = self.edit_op {
+            if !self.text_can_inline_edit(i) {
+                self.show_notice("旋转过的文本框不能行内编辑：Ctrl+Z / 旋转回 0° 后再改".into());
+                return;
+            }
+        }
         self.commit_text();
-        let face: Vec<u16> = FONTS[self.font].encode_utf16().chain(std::iter::once(0)).collect();
+        /* R9：`commit_text` 现在会让刚提交的文字进入可调态（虚线框 + 两个按钮）。
+           但这一支紧接着要**开一个新的输入框**，那圈虚线框会压在正在打字的框上，
+           看起来像两层框。所以开新输入框时收掉上一次的可调态 —— 提交出来的文字
+           仍然是 `cur_op`（点一下就能再进可调态），不丢任何能力。 */
+        self.edit_op = None;
+        self.el_acts = [0; 4];
+        let face: Vec<u16> = self
+            .font_family()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let hwnd = CUR.load(std::sync::atomic::Ordering::SeqCst);
         /* 字号跟二级条档位走（所见即所得）；几何交给纯函数夹屏（可单测） */
         let px = text_px(self.text_sel);
@@ -8972,11 +12644,16 @@ impl Ctx {
             /* 插入点明确定到 0 号位：新建 EDIT 的插入符偶发停在"框外"（边框/内距上），
                看起来就像没有插入符。 */
             SendMessageW(ed, EM_SETSEL, 0, 0);
-            /* ② **插入符换成 1px 细竖条 + 标注色**（owner）。
+            /* ② **插入符换成 1px 细竖条**（owner）。
                时机就是这里：`SetFocus` 之后 EDIT 已建好它自己那个（系统宽度），
-               再建一次把它顶掉；放在 `EM_SETSEL` 之后，位置也已经摆好。 */
-            set_edit_caret(ed, self.color, px);
+               再建一次把它顶掉；放在 `EM_SETSEL` 之后，位置也已经摆好。
+               AM-0007 · R5：颜色**固定黑**（`EDIT_CARET_INK`）—— 用户选的颜色只决定
+               提交后的字形色，输入态的边框 + 插入符是一套黑色的"编辑态"视觉。 */
+            set_edit_caret(ed, EDIT_CARET_INK, px);
             self.editor = ed;
+            /* R5：把输入框矩形记下来 —— 那圈 1px 黑边由 `render` 画在**画布**上
+               （框内是色键透明的，画布像素能透出来），所以几何必须与建窗时逐像素一致。 */
+            self.edit_rect = [bx, by, bw, bh];
             /* 文字锚点仍是**点击点**（与 `Op::Text` 一致），不是被夹过的框左上角 */
             self.editing = Some((x, y));
             /* 指针立刻切成工字（与主程序搜索框一致）：`WM_SETCURSOR` 要等鼠标动一下
@@ -8988,6 +12665,8 @@ impl Ctx {
 
     unsafe fn commit_text(&mut self) {
         if self.editor == 0 {
+            /* 没有输入框 = 没有正在编辑的东西（R11-5.1：也不许留着"正在重编辑"的幽灵下标） */
+            self.reedit_op = None;
             return;
         }
         let n = GetWindowTextLengthW(self.editor);
@@ -8999,25 +12678,156 @@ impl Ctx {
            提前删位图会让系统的插入符指向一块已释放的内存。 */
         free_edit_caret();
         self.editor = 0;
+        /* R5：输入框没了，那圈黑边也该跟着消失（`render` 只按 `editor != 0` 判，
+           但几何留着会在下一帧被误用 —— 一并清干净） */
+        self.edit_rect = [0; 4];
         /* 走"提交"这条路时，之前登记的 Esc 待收尾就没意义了（框已经没了）——
            不清的话它会在下一轮消息循环里对着一个空句柄再收一次。 */
         self.close_pending = None;
         if let Some((x, y)) = self.editing.take() {
-            if !s.trim().is_empty() {
-                /* 样式**落库时就固化进 Op**：撤销/重做搬的是 op，不是当前工具栏状态 ——
-                   只读 `self.*` 的话，改完样式再撤销，旧文字会跟着一起变。 */
-                let st = TextStyle {
-                    size: text_px(self.text_sel),
-                    bold: self.bold,
-                    italic: self.italic,
-                    family: FONTS[self.font],
-                };
-                self.ops.push(Op::Text(s, x, y, self.color, st));
-                self.redo.clear();
-            }
+            self.finish_text_commit(&s, x, y);
         }
         let hwnd = CUR.load(std::sync::atomic::Ordering::SeqCst);
         SetFocus(hwnd);
+    }
+
+    /// 一段文字**落库**（`commit_text` 里"已经读到字符串、EDIT 已经销毁"之后的那一半）。
+    ///
+    /// 为什么单独一个方法（R9）：
+    /// ① 它不碰 EDIT 句柄，于是**单测能直接跑**（`commit_text` 要有真窗口，测试里造不出来）；
+    /// ② owner 报的「文字画完看不到旋转 / 删除」的**根因就在这一段的末尾** ——
+    ///    原来走 `note_new_op(i)`，而 `note_new_op` 会 `edit_op = None`，
+    ///    于是刚提交的文字**不进入可调态**，虚线框和那两个浮层按钮都不出现，
+    ///    用户必须再切一次工具点它一下才看得到。
+    ///    现在提交完直接 `edit_op = Some(i)`：打完字立刻能看到"旋转 / 删除"。
+    ///
+    /// ⚠ `cur_op` 的语义保持原样（`note_new_op` 写的是"当前工具画出来的那个"），
+    /// 只有 `edit_op` 这一项按 owner 的新要求改成"提交即选中"。
+    /// 非文字元素（矩形 / 箭头 / 笔迹…）**不**走这条路，它们仍然只画虚线框、
+    /// 不画这两个按钮（`draw_edit_sel` 的早退不许拆）。
+    fn finish_text_commit(&mut self, s: &str, x: i32, y: i32) -> Option<usize> {
+        /* R11-5.1：这一笔是**重新编辑已有的一条文字**（双击进来的）→
+           原地改它，不新推一条（推一条的话画布上会多出一条一模一样的字）。 */
+        if let Some(i) = self.reedit_op.take() {
+            return self.finish_text_reedit(i, s);
+        }
+        if s.trim().is_empty() {
+            return None;
+        }
+        /* 样式**落库时就固化进 Op**：撤销/重做搬的是 op，不是当前工具栏状态 ——
+           只读 `self.*` 的话，改完样式再撤销，旧文字会跟着一起变。
+           R2 的 `stroke` 同理：**新打的字**按当前两态绘制，旧文字一个字节都不动。 */
+        let st = TextStyle {
+            size: text_px(self.text_sel),
+            bold: self.bold,
+            italic: self.italic,
+            family: self.font_family(),
+            stroke: self.text_stroke,
+            /* 行内输入永远是从 0° 起的新文字（旋转态不支持行内编辑，见 R4） */
+            angle: 0,
+        };
+        self.ops.push(Op::Text(s.to_string(), x, y, self.color, st));
+        self.redo.clear();
+        let i = self.ops.len() - 1;
+        self.note_new_op(i);
+        /* R9：文字提交即进入可调态 —— 这是「画完看不到旋转 / 删除」的正面修复。
+           `rot_drag` 仍由 `note_new_op` 清空（新文字没有进行中的旋转手势）。 */
+        self.edit_op = Some(i);
+        Some(i)
+    }
+
+    /// **重新编辑已有的一条文字**的落库（R11-5.1；`finish_text_commit` 的"原地改"那一支）。
+    ///
+    /// 与"新打一条"的差别：
+    /// · **原地改** `ops[i]`（不 push 新 op —— 画布上不许多出一条一样的字）；
+    /// · **位置与颜色保持原样**（改的是内容，不是位置，也不是颜色）；
+    /// · 样式取**当前二级条**（进编辑框前已经与这条文字对齐过，所以默认等于原样，
+    ///   用户若在编辑期间改了字号/粗斜，那是有意的，照改）；
+    /// · **进撤销栈**（`push_el_undo`）—— Ctrl+Z 能退回改之前的样子；
+    /// · 文字被**删空** = 删掉这条元素（与「删除」按钮同一语义）。
+    fn finish_text_reedit(&mut self, i: usize, s: &str) -> Option<usize> {
+        let Some(Op::Text(old_s, ox, oy, oc, ost)) = self.ops.get(i).cloned() else {
+            return None;
+        };
+        if s.trim().is_empty() {
+            /* 删空了 = 删掉这条（与「删除」按钮同一语义） */
+            self.edit_op = Some(i);
+            self.delete_edit_op();
+            return None;
+        }
+        let st = TextStyle {
+            size: text_px(self.text_sel),
+            bold: self.bold,
+            italic: self.italic,
+            family: self.font_family(),
+            stroke: self.text_stroke,
+            /* 角度不变（行内编辑只支持 0°，这里只是兜底） */
+            angle: ost.angle,
+        };
+        /* **一个字都没改** → 什么都不做，也不记账。
+           不记账的理由：进编辑框又原样退出（用户只是看了一眼）不该在撤销栈里留一笔，
+           否则 Ctrl+Z 会"没头没尾"地退掉一次（用户看着像什么都没发生就少了一格历史）。 */
+        if s == old_s && st == ost {
+            return Some(i);
+        }
+        let old = self.ops[i].clone();
+        self.push_el_undo(i, old);
+        self.ops[i] = Op::Text(s.to_string(), ox, oy, oc, st);
+        self.redo.clear();
+        self.note_new_op(i);
+        /* 改完仍然停在可调态（与"新打一条"提交后的行为一致） */
+        self.edit_op = Some(i);
+        Some(i)
+    }
+
+    /// 输入框**随输入自适应宽度**（R9；`EN_CHANGE` 的唯一落地口）。
+    ///
+    /// 三件事：
+    /// ① 按当前文字的**实测宽度** + 内距算新宽度（`text_edit_fit_w`：下限 60、
+    ///    上限 640、不越出画布）；
+    /// ② 只改宽度：`x / y / h` 一个像素都不动（对位关系见 `text_edit_rect` 的注释）；
+    /// ③ 同步 `self.edit_rect` 并重画一帧 —— 那圈 1px 黑边画在**画布**上，
+    ///    不同步的话框变宽了、黑边还留在旧位置，看起来像"边框和输入框脱开了"。
+    ///
+    /// 空串时 `text_width` 返回一个字号宽 → 宽度收到 `EDIT_W_FLOOR`；
+    /// 删字同理（这条是双向的，不是只增不减）。
+    fn fit_edit_width(&mut self) {
+        if self.editor == 0 || self.edit_rect[2] <= 0 || self.edit_rect[3] <= 0 {
+            return;
+        }
+        let n = unsafe { GetWindowTextLengthW(self.editor) };
+        let mut buf = vec![0u16; (n + 1) as usize];
+        unsafe { GetWindowTextW(self.editor, buf.as_mut_ptr(), n + 1) };
+        let s = String::from_utf16_lossy(&buf[..n as usize]);
+        let st = TextStyle {
+            size: text_px(self.text_sel),
+            bold: self.bold,
+            italic: self.italic,
+            family: self.font_family(),
+            stroke: self.text_stroke,
+            angle: 0,
+        };
+        let measured = self.text_width(&s, &st);
+        let [bx, by, bw, bh] = self.edit_rect;
+        let w = text_edit_fit_w(measured, bx, self.w);
+        if w == bw {
+            return;
+        }
+        /* 屏幕坐标 = 画布坐标 + 虚拟桌面原点（与 `start_text` 建窗时同一套换算） */
+        unsafe {
+            SetWindowPos(
+                self.editor,
+                0,
+                self.ox + bx,
+                self.oy + by,
+                w,
+                bh,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        self.edit_rect = [bx, by, w, bh];
+        /* 黑边跟着走（`render` 里 `draw_edit_border` 读的就是 `edit_rect`） */
+        self.render();
     }
 
     /// 输入框开着时按 Esc 的统一处置：**只销毁输入框，会话继续**。
@@ -9127,6 +12937,12 @@ impl Ctx {
         }
         self.editing = None;
         self.close_pending = None;
+        /* R11-5.1：输入框被**直接销毁**（Esc 收尾 / 兜底超时）时没有落库，
+           所以"正在重编辑的那条文字"必须一并清掉 —— 留着的话，下一次
+           `commit_text` 会把这一次的输入错当成"重编辑那条文字"落库。 */
+        self.reedit_op = None;
+        /* R5：输入框没了 → 那圈 1px 黑边的几何也作废（否则下一帧会照旧画） */
+        self.edit_rect = [0; 4];
         let hwnd = CUR.load(std::sync::atomic::Ordering::SeqCst);
         SetFocus(hwnd);
     }
@@ -9933,6 +13749,9 @@ impl Ctx {
            多块集合同步收敛成这一块，新框选在 `on_mouse` 里被拒（见那里的长截图分支）。 */
         self.areas = vec![sel];
         self.tool = Tool::Select;
+        /* QA 第 1 轮观察项：进长截图不走 `set_tool`，虚线选框会残留（并被拼进长图）。
+           补一次收口，与 `set_tool` 同语义。 */
+        self.reset_edit();
         /* 提示里**不再**说"会闪一下"（0.6.12 那句是承认闪烁，owner 不接受）。
            0.6.17 起滚的是**用户自己的滚轮**：覆盖层把鼠标整块让给底下窗口
            （`WS_EX_TRANSPARENT`），框里露的是真页面（洞），没有任何遮挡与跳变。 */
@@ -11602,6 +15421,14 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
     let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
     let Some(c) = g.as_mut() else { return };
     if down {
+        /* **R11 · P3-2：双击判定的两个动作必须放在最前段** ——
+           ① 判定要对照 `last_click`（**上一次**按下）；
+           ② `note_click` 记下这一记 —— **每一记左键按下都要记**，
+              哪怕它点的是工具条、走的是 early return。
+           以前只在"走到双击判定那一步"才记，于是"点文字 → 点工具条 → 再点文字"
+           会因为中间那次没记而被**误判成双击** → 误开行内编辑。 */
+        let dbl_click = c.is_double_click(x, y);
+        c.note_click(x, y);
         /* 光标位置 + 手势状态：放大镜跟手、单击截窗都靠这两个字段。
            `win_hit` 在按下的这一刻就清掉（owner 要求：进入拖拽/按下后不许留高亮残影）。 */
         c.mouse = Some((x, y));
@@ -11625,6 +15452,28 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
            以前只有 Enter 能提交，用户习惯性去点下一个工具，文字就卡在编辑框里。 */
         if c.editor != 0 {
             c.commit_text();
+            c.render();
+        }
+        /* R4：选中元素的两个浮层按钮（旋转 / 删除）**优先于点画布** ——
+           它们压在标注上方，漏了这条就会"想点按钮，结果在画布上画了一笔"。
+           按钮只在选中一个文本框时才存在（`draw_edit_sel` 是唯一写 `el_acts` 的地方），
+           所以这里不需要再判"现在有没有可调态元素"。 */
+        if let Some(a) = c.el_act_hit(x, y) {
+            c.el_act_apply(a);
+            c.render();
+            return;
+        }
+        /* R4：旋转态（刚点了「旋转」按钮）—— **在选区内**按下 = 开始拖角度，
+           以文本框中心为轴。落在选区外（工具栏 / 二级条 / 画布别处）不算拖角度：
+           那一下要交回正常分派，否则用户点不了任何按钮（"卡在旋转态里"）。 */
+        if c.rot_drag.is_some() {
+            if c.sel.map(|s| inside(s, x, y)).unwrap_or(false) {
+                c.drag = Drag::Rotate;
+                c.rotate_to(x, y);
+                c.render();
+                return;
+            }
+            c.rotate_settle();
             c.render();
         }
         /* ⓪ 内嵌取色面板（AM-C1）：它从二级条那颗色块上点出来，画在主条 / 二级条 /
@@ -11717,26 +15566,40 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
                             };
                         } else {
                             c.fill = !c.fill;
+                            /* R6：形状填充也是"元素属性" —— 可调态下改的是那个元素 */
+                            c.sync_edit_style();
                         }
                     }
                     SubKind::Shape(t) => {
-                        /* 点形状按钮 = 既切"当前形状"也切当前工具（实拍就是这样） */
+                        /* 点形状按钮 = 既切"当前形状"也切当前工具（实拍就是这样）。
+                           `c.tool` 是直接赋的（不走 `set_tool`），所以 R6 的门禁
+                           要在这里补一次 —— 只改 `shape` 不改 `tool` 的老写法会让
+                           "矩形 → 椭圆"变成一次**同一个工具内**的切换，
+                           可调态就漏过去了（能改上一个矩形，却以为是椭圆）。 */
+                        c.reset_edit();
                         c.shape = t;
                         c.tool = t;
                     }
-                    /* owner ③：两格各管一端，点一下在「箭头 / 无 / 圆头 / 平头」里走一格。
-                       格子里画的永远是**当前档**（见 `draw_subbar` 的 `SubKind::ArrowStyle`），
-                       再加一句光标旁的小提示 —— 图形只有 20px，文字才说得清"现在选的是哪一档"。 */
-                    SubKind::ArrowStyle(s) => {
-                        if s == 0 {
-                            c.arrow_head = c.arrow_head.next();
-                            let msg = format!("头：{}", c.arrow_head.label());
-                            c.show_notice_near(msg, x, y, WIDTH_NOTICE_MS);
+                    /* **R10**：点这一格 = 打开 / 收起**样式下拉**（三条：实心 / 线框 / 开口）。
+                       再点一次收起 —— 与字体 / 字号那两个下拉同一套手势（否则"点开"那一下
+                       会先被上面的"点外部关闭"收掉、又被这里重新打开，看着像点不动）。 */
+                    SubKind::ArrowStyle => {
+                        if c.drop == Some(DropKind::Arrow) {
+                            c.drop = None;
+                            c.drop_hover = None;
+                            c.drop_scroll = 0;
                         } else {
-                            c.arrow_tail = c.arrow_tail.next();
-                            let msg = format!("尾：{}", c.arrow_tail.label());
-                            c.show_notice_near(msg, x, y, WIDTH_NOTICE_MS);
+                            c.drop_open(DropKind::Arrow);
                         }
+                    }
+                    /* **R10**：点头部大小格 = 在 小 / 中 / 大 之间轮换。
+                       档位落进 `Ctx.arrow_head_size`，落库时写进 `Op::Arrow` 的第 8 个字段；
+                       可调态下（R6）改的是**那个箭头**，不是下一笔。 */
+                    SubKind::ArrowHead => {
+                        c.arrow_head_size = c.arrow_head_size.next();
+                        let msg = format!("箭头头部 {}", c.arrow_head_size.label());
+                        c.show_notice_near(msg, x, y, WIDTH_NOTICE_MS);
+                        c.sync_edit_style();
                     }
                     SubKind::MosaicCell => c.mosaic_blur = !c.mosaic_blur,
                     SubKind::Slider => {
@@ -11746,28 +15609,45 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
                             c.slider_drag = true;
                         }
                     }
-                    SubKind::Bold => c.bold = !c.bold,
-                    SubKind::Italic => c.italic = !c.italic,
-                    /* 字号：A 钮与数值框都打开**同一个**真下拉（实拍两处都能点开） */
-                    SubKind::SizeA | SubKind::FontSize => {
+                    SubKind::Bold => {
+                        c.bold = !c.bold;
+                        c.sync_edit_style();
+                    }
+                    SubKind::Italic => {
+                        c.italic = !c.italic;
+                        c.sync_edit_style();
+                    }
+                    /* `A` 钮 = **描边字 / 填充字**两态切换（AM-0007 · R2）。
+                       为什么把它的老语义（"打开字号下拉"）换掉：owner 的参考图上
+                       文字二级条的 `A` 就是描边/填充开关，而**字号有自己那一格**
+                       （`SubKind::FontSize`，写着数值 + ▾），下拉入口一个都没少。 */
+                    SubKind::SizeA => {
+                        c.text_stroke = !c.text_stroke;
+                        /* 新打的字按新状态出；已在可调态的旧文字**跟着改**（那是用户
+                           主动点它要改的），其它旧 op 一律不动（AC-02） */
+                        c.sync_edit_style();
+                        let msg = if c.text_stroke { "描边字" } else { "填充字" };
+                        c.show_notice_near(msg.to_string(), x, y, WIDTH_NOTICE_MS);
+                    }
+                    /* 字号：数值框打开真下拉（实拍那格写着数字 + ▾） */
+                    SubKind::FontSize => {
                         /* 再点一次同一个框 = 收起（否则"点开"那一下会先被上面的
                            "点外部关闭"收掉、又被这里重新打开，看着像点不动） */
                         if c.drop == Some(DropKind::Size) {
                             c.drop = None;
                             c.drop_hover = None;
                         } else {
-                            c.drop = Some(DropKind::Size);
-                            c.drop_hover = Some(c.text_sel.min(TEXT_SIZES.len() - 1));
+                            c.drop_open(DropKind::Size);
                         }
                     }
-                    /* 字体：真下拉（5 个候选竖排），同样支持再点收起 */
+                    /* 字体：真下拉（R1 起是**系统全部字体族**，可滚动），同样支持再点收起 */
                     SubKind::Font => {
                         if c.drop == Some(DropKind::Font) {
                             c.drop = None;
                             c.drop_hover = None;
+                            c.drop_scroll = 0;
                         } else {
-                            c.drop = Some(DropKind::Font);
-                            c.drop_hover = Some(c.font.min(FONTS.len() - 1));
+                            c.drop_open(DropKind::Font);
                         }
                     }
                     /* 当前色大色块（右下角彩虹三角）= **内嵌取色面板**的开关。
@@ -11788,6 +15668,8 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
                         if let Some(r) = c.sub_rect(SubKind::Palette) {
                             if let Some(col) = c.palette_at(r, x, y) {
                                 c.color = col;
+                                /* R6：可调态下改色 = 改那个元素 */
+                                c.sync_edit_style();
                             }
                         }
                     }
@@ -11927,6 +15809,32 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
             c.sub_hover = None;
             c.render();
         }
+        /* ---------- R11-5.1：双击一条文字 → 行内编辑它 ----------
+           位置在**所有浮层 / 工具条命中之后**：落在工具条上的双击是"点两下那格"，
+           不该被这里截走（否则双击工具条会莫名其妙弹出一个输入框）。
+
+           判据是"**当前选中的那个元素**是文字"（`edit_op`）——
+           第一击已经把它选中了（`pick_edit_at`），第二击才轮到行内编辑。
+           · 是文字且 `angle == 0` → 开输入框改它（`reedit_text`）；
+           · 是转过角度的文字 → 说一句「旋转过的文字不能行内编辑」（与
+             `text_can_inline_edit` 同一套规矩）；
+           · 不是文字 / 没有选中 → **什么都不触发**，继续走下面的普通单击路径。 */
+        if dbl_click {
+            match c.text_double_click() {
+                Some(TextDbl::Edit(i)) => {
+                    c.reedit_text(i);
+                    c.render();
+                    return;
+                }
+                Some(TextDbl::Rotated(i)) => {
+                    /* 这一支只会说一句，不会开窗（见 `reedit_text`） */
+                    c.reedit_text(i);
+                    c.render();
+                    return;
+                }
+                None => {}
+            }
+        }
         /* ⑤ **长截图模式下不许改选区**（owner：「打开长截图后不可再截取多个不一样的窗口」）：
            · 只放行上/下两条边（`handle_hit` 的 4 / 5）—— 那是"纵向增长"；
            · 其余任何落点（新框选 / 移动整块 / 左右边 / 四角）一律拒绝并**说一句**，
@@ -11948,6 +15856,36 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
                 }
             }
         }
+        /* ★ R10-4：**箭头端点把手**（owner：「二次调整要可以随意拖动头部和尾部的」）。
+           顺序（owner 口径，从高到低）：
+             **端点把手 > 选区 8 个把手 > 元素本体 > 空白（移动选区）**
+           · 排在 `handle_hit` **之前**：端点可能正好落在选区角上，而那正是"我要拖这个
+             箭头尖"的地方 —— 被选区缩放抢走就成了"看得见点不到"。代价是端点压在角上时
+             那个角的缩放要先把箭头挪开一点（`el_ends` 全 0 时不参与，所以只有这一种重叠）；
+           · 排在 `pick_edit_at` **之前**：否则"点中箭头本体"只会进可调态却不开始拖；
+           · 排在 `long_on` 闸门**之后**：长截图模式下连标注都不许改，端点也一样；
+           · 不判当前工具：R6 允许用**箭头工具**再点一下自己刚画的那条（`edit_op` 一开，
+             把手就该能拖）。切工具时 `reset_edit` 已经把 `edit_op` 清掉了，
+             所以这里不可能抢别的工具的点击。 */
+        if let Some((i, which)) = c.el_end_hit(x, y) {
+            c.edit_op = Some(i);
+            c.cur_op = Some(i);
+            c.rot_drag = None;
+            /* 拖动前快照：松手时要么写撤销栈、要么整条退回（见 `commit_arrow_end`） */
+            c.end_before = c.ops.get(i).cloned();
+            c.drag = Drag::ArrowEnd(i, which);
+            c.anchor = (x, y);
+            /* 抓住鼠标：端点可能被拖到画布最边上（夹在 0..w-1 / 0..h-1），
+               抓不住的话指针一离开窗口就收不到 `WM_MOUSEMOVE`，手势会"卡住不动"。
+               松开时一定要 `ReleaseCapture`（见 `on_mouse` 的 up 分支）——
+               漏了它，整块屏幕的鼠标都会被我们抢着，别的程序点不动。 */
+            let cur = CUR.load(std::sync::atomic::Ordering::SeqCst);
+            if cur != 0 {
+                SetCapture(cur);
+            }
+            c.render();
+            return;
+        }
         if let Some(i) = c.handle_hit(x, y) {
             /* 选区一变，拼好的长图必然错位 → 作废并说明（见 `drop_long`） */
             c.drop_long();
@@ -11965,23 +15903,50 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
         }
         if let Some(sel) = c.sel {
             if inside(sel, x, y) && c.tool == Tool::Select {
-                /* 图片优先于「移动选区」：Select 点中图片本体 = 拖图片；点到图片
-                   外面仍然是移动选区。两者共存，不需要先切一个"图片移动"模式。 */
+                /* 图片保留原有的直接拖动手势，同时也进入元素可调态：虚线框与 Delete
+                   和其它元素一致，不必为了删除再点第二次。 */
                 if let Some(i) = c.image_at(x, y) {
                     if let Op::Image(im) = &c.ops[i] {
                         c.img0 = [im.x, im.y, im.w, im.h];
                     }
                     c.sel_op = Some(i);
+                    c.cur_op = Some(i);
+                    c.edit_op = Some(i);
+                    c.rot_drag = None;
                     c.drag = Drag::MoveImg(i);
                     c.anchor = (x, y);
                     c.render();
                     return;
                 }
+                /* Select 的第一职责是点选标注；必须排在 MoveSel 前面，否则每一次
+                   点击都会被"移动选区"抢先吃掉（真机 BUG-A 的另一半根因）。 */
+                if c.pick_edit_at(x, y) {
+                    /* ★ R12：点中之后就进入"拖动本体"手势（owner：「文字二次调整没有
+                       办法拖动到任意地方」）。以前这里只 render + return，所以点中
+                       之后再怎么拖都没反应 —— 那是"只能改属性、不能挪位置"。
+                       只有 `move_op_begin` 成功（可拖的元素）才抓鼠标：擦痕不可拖，
+                       抓了就成了"这个手势永远等不到松手"。
+                       图片走的是上面的 `MoveImg`（自己的 `img0` 记账 + `image_at`
+                       命中），到不了这里；箭头端点把手更在前面，也不受影响。 */
+                    if let Some(i) = c.edit_op {
+                        if c.move_op_begin(i, x, y) {
+                            c.grab_mouse();
+                        }
+                    }
+                    c.sel_op = None;
+                    c.render();
+                    return;
+                }
+                /* 点到空白才是移动选区，同时取消上一轮的元素选中反馈。 */
                 c.sel_op = None;
+                c.edit_op = None;
+                c.rot_drag = None;
+                c.el_acts = [0; 4];
                 c.drop_long();
                 c.drag = Drag::MoveSel;
                 c.sel0 = sel;
                 c.anchor = (x, y);
+                c.render();
                 return;
             }
             /* 插入图片：单击画布只登记落点。系统选图对话框是**阻塞**的，
@@ -11990,6 +15955,23 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
             if c.tool == Tool::Image && inside(sel, x, y) {
                 c.img_req = Some((x, y));
                 c.preview = None;
+                return;
+            }
+            /* R6（owner「直接点那个元素」）：点中**当前元素**就进入可调态 ——
+               这一下不新建任何东西，后面改色 / 改线宽 / 改字号 / 删除 / 旋转
+               全都落在它身上。切换工具之后 `cur_op` 已被清空，所以"点旧元素"
+               在这儿命不中（那条门禁在 `set_tool` / `bar_tool_click` 里）。 */
+            if c.pick_edit_at(x, y) {
+                /* R12：绘制工具下点中**自己刚画的那一笔**也能直接拖着走 ——
+                   owner 报的就是文字工具下的二次调整（不用先切到选择工具）。
+                   与 `Select` 那支同一段逻辑：门禁在 `move_op_begin` 里
+                   （擦痕不可拖），成功后抓鼠标保证手势能收到松手。 */
+                if let Some(i) = c.edit_op {
+                    if c.move_op_begin(i, x, y) {
+                        c.grab_mouse();
+                    }
+                }
+                c.render();
                 return;
             }
             if c.tool == Tool::Text {
@@ -12004,6 +15986,8 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
             c.number_next += 1;
             c.ops.push(Op::Number(x, y, n, c.color));
             c.redo.clear();
+            let i = c.ops.len() - 1;
+            c.note_new_op(i);
             c.render();
             return;
         }
@@ -12014,6 +15998,9 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
             return;
         }
         if inside(sel, x, y) && c.tool != Tool::Select {
+                /* 开始新的一笔 = 放弃上一个元素的可调态（R6：同一时刻最多一个） */
+                c.edit_op = None;
+                c.rot_drag = None;
                 c.drag = Drag::Draw;
                 c.anchor = (x, y);
                 c.cur = (x, y);
@@ -12099,8 +16086,35 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
                 if let Some(op) = c.make_op(a, b, &pts) {
                     c.ops.push(op);
                     c.redo.clear();
+                    /* R6：刚画完的这一笔就是"当前元素"（点它可以再调） */
+                    let i = c.ops.len() - 1;
+                    c.note_new_op(i);
                 }
                 c.preview = None;
+            }
+            /* R4：松开 = 旋转落定（角度已经写进 op，这里只清拖拽态） */
+            Drag::Rotate => {
+                c.rotate_settle();
+            }
+            /* R10-4：松开 = **一次性 commit**。拖动期间一帧都没往撤销栈里写过
+               （`arrow_end_to` 只改端点），所以"拖多久都只有一条历史"是结构性的，
+               不靠"合并相邻快照"那种技巧兜底。
+               `ReleaseCapture` 必须在结算之前：按下时抓了鼠标（见 down 分支），
+               不放回去的话整块屏幕的鼠标都还归我们。
+               R12-B14：改成走 `release_drag_capture`（唯一配对释放点，顺带清
+               `capture_held` 记账），行为与原句完全一致。 */
+            Drag::ArrowEnd(i, _) => {
+                c.release_drag_capture();
+                c.commit_arrow_end(i);
+            }
+            /* R12：松开 = 结算这次"拖元素本体"。`ReleaseCapture` 与上面同一理由
+               （按下时抓了鼠标），而且必须在结算之前 —— 反了的话中途若 panic，
+               整块屏幕的鼠标就再也放不回来了。
+               拖动期间一帧都没往撤销栈里写过（`op_move_to` 只改 `ops[i]`），
+               所以"拖多久都只有一条历史"是结构性的。 */
+            Drag::MoveOp(i) => {
+                c.release_drag_capture();
+                c.commit_move_op(i);
             }
             Drag::MoveSel => {
                 let (dx, dy) = (x - c.anchor.0, y - c.anchor.1);
@@ -12168,6 +16182,30 @@ unsafe fn on_move(x: i32, y: i32) {
                这一支不重绘。置 `color_idle` 让末尾那句兜底重绘也放过这一帧 ——
                理由见那里。 */
             color_idle = true;
+        }
+    }
+    /* R4：旋转拖拽 —— **只在按着左键拖**时改角度。
+       判 `drag` 而不是 `rot_drag`：点了「旋转」按钮之后是"等待拖"的状态，
+       这时候鼠标划过画布不该让文字跟着乱转（那是 hover，不是拖）。 */
+    if matches!(c.drag, Drag::Rotate) && c.rotate_to(x, y) {
+        c.render();
+        painted = true;
+    }
+    /* R10-4：拖箭头端点 —— 逐帧改 p0 / p1 并实时重绘（夹在画布内，见 `arrow_end_to`）。
+       与旋转同一套纪律：判 `drag` 而不是"有没有可调态元素"，否则鼠标划过画布
+       也会把端点带走。 */
+    /* R12：拖元素本体 —— 与端点 / 旋转同一套纪律：判 `drag` 而不是"有没有可调态元素"，
+       否则鼠标划过画布也会把元素带走。位移夹在画布内（见 `op_move_to`）。 */
+    if let Drag::MoveOp(i) = c.drag {
+        if c.op_move_to(i, x, y) {
+            c.render();
+            painted = true;
+        }
+    }
+    if let Drag::ArrowEnd(i, which) = c.drag {
+        if c.arrow_end_to(i, which, x, y) {
+            c.render();
+            painted = true;
         }
     }
     /* 拖强度滑块：按下时置 `slider_drag`，这里跟手改值（抬起来才清） */
@@ -12401,6 +16439,36 @@ unsafe fn insert_image_pending(hwnd: Hwnd) {
     }
 }
 
+/// `EN_CHANGE` 的处置：让输入框按当前文字宽度重算一次（R9）。
+///
+/// **用 `try_lock` 而不是 `lock`**，理由见 `WM_APP_EDITFIT` 的注释：
+/// 这条通知有可能是 EDIT 在我们的持锁区间里被改文字时**同步重入**进来的，
+/// 硬等就是自死锁。抢不到锁就投一记私有消息延后做 —— 结果是同一次重算，
+/// 只是发生在"锁肯定空了"之后。
+///
+/// `ctl` = 发通知的控件句柄（`WM_COMMAND` 的 `lParam`）。只在**拿到锁之后**
+/// 才和 `c.editor` 比对（此刻比对照旧有效：`fit_edit_width` 自己也再判一次空句柄）。
+/// 毒锁（panic 过）按既有纪律 `into_inner()` 继续用：UI 线程没有"放弃"这个选项。
+fn refit_edit_after_change(h: Hwnd, ctl: isize) {
+    let mut g = match CTX.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            unsafe {
+                PostMessageW(h, WM_APP_EDITFIT, 0, 0);
+            }
+            return;
+        }
+    };
+    if let Some(c) = g.as_mut() {
+        /* 只认我们自己那个 EDIT：`l` 是控件句柄，窗口销毁后赶到的迟到通知
+           （`editor == 0`）会被 `fit_edit_width` 自己挡掉。 */
+        if ctl == c.editor {
+            c.fit_edit_width();
+        }
+    }
+}
+
 unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isize {
     match msg {
         WM_LBUTTONDOWN => {
@@ -12603,44 +16671,30 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
             }
             0
         }
+        /* ---------- 右键 = **移除当前块**（R11-1 · 恢复 0.6.8 语义） ----------
+           owner 原话：「右键回退不对，要和老版本 0.6.8 版本一样的」。
+
+           0.6.8 的语义（逐句照抄，见 `Ctx::right_click_rollback` 的注释）：
+           · **有选区** → 移除当前块 + 剔掉只属于这一块的标注 + 选中剩下的最后一块，
+             工具条**不许闪掉**（还有块就继续调）；块全没了才退到底；
+           · **没有选区** → 一次退到底（与 Esc 同一档）。
+
+           AM-0007 · R3 那条"右键一次取消到底"的口径**已被 owner 推翻**，
+           这次是回到 0.6.8 的行为（见交付说明里的「原期望 → 新期望 → 为什么」）。
+
+           注意：**没有**"先收浮层再取消"的层级 —— 浮层是在移除块时**一起收掉**
+           （`right_click_rollback` 里的 `close_all_overlays`）。 */
         WM_RBUTTONDOWN => {
-            let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(c) = g.as_mut() {
-                if c.sel.is_some() {
-                    /* ⑤ 删块 = 改选区：拼好的长图同样作废（理由见 `drop_long`） */
-                    c.drop_long();
-                    /* 0.4.24 多框选：右键 = **移除当前块**，其余块保留（继续加选）。
-                       只删块不清标注是错的（owner 2026-11-21 报的"截图取消后，之前标记的
-                       还在"）：箭头/框/文字画在整屏坐标系里，块没了它们照样画在压暗的
-                       底图上。所以这里**连标注一起收**：包围盒碰不到剩下任何一块的 op
-                       全部丢弃；把最后一块也移除时，等于"取消这次框选"，标注自然清空。 */
-                    if let Some(cur) = c.sel {
-                        c.areas.retain(|&a| a != cur);
-                        let rest = c.areas.clone();
-                        c.ops.retain(|op| rest.iter().any(|&a| overlap4(a, op.bbox())));
-                        c.redo.clear();
-                    }
-                    /* ★ 最后一块也删掉 → **直接退出本次截图**。
-                       上面那段注释一直是这么写的（"等于取消这次框选"），但实现只把选区清成
-                       `None`、覆盖层和压暗层继续挂着。后果不是"少关一扇窗"这么简单：
-                       用户以为右键＝返回/退出了，再按 F1 就被互斥挡回
-                       「上一次截图还没结束」——他会直接判定"F1 坏了"（owner 2026-11-24 报的
-                       就是这个；runtime.log 里 `hotkey snip FAIL 上一次截图还没结束` 是它的指纹）。
-                       空手右键（没有选区）那条路本来就是直接 done=cancel，这里补齐成一致。 */
-                    if c.areas.is_empty() {
-                        c.done = Some(Done::cancel());
-                        return 0;
-                    }
-                    /* 还有块就让它当活动块：整条工具栏不会因为"刚删掉一块"闪没 */
-                    c.sel = c.areas.last().copied();
-                    c.menu_open = false;
-                    c.menu_hover = None;
-                    c.sub_open = None;
-                    c.sub_hover = None;
-                    c.render();
-                } else {
-                    c.done = Some(Done::cancel());
+            let mut need_cursor = false;
+            {
+                let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(c) = g.as_mut() {
+                    need_cursor = c.right_click_rollback();
                 }
+            }
+            /* 锁已放开：指针要重算（块没了，指针形状可能已经不对了） */
+            if need_cursor {
+                refresh_cursor(h);
             }
             0
         }
@@ -12667,7 +16721,7 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                        「哪些快捷键比如 ctrl+s 没法保存等，都没法使用」—— 那其实是
                        前台被点走、键全部投给了底下窗口；前台问题已由 `mouse_hook` 从根上
                        解决，这里再把"长截图用不到的键"挡掉，语义才干净）。 */
-                    if c.long_on && !ctrl && w as u32 != 0x1B {
+                    if c.long_on && !ctrl && w as u32 != 0x1B && w as u32 != 0x70 {
                         return 0;
                     }
                     match w as u32 {
@@ -12698,6 +16752,11 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                                 /* AM-C1 新增的**第一档**：内嵌取色面板开着 → 只收面板，
                                    会话继续。排在输入框之前：面板是最近打开、画得最靠上的
                                    那一层，顺序反了会出现"面板还开着、输入框却先没了"。 */
+                                c.render();
+                            } else if c.rot_drag.is_some() {
+                                /* R4：旋转态是**最短暂**的一个手势态 —— Esc 只取消这次旋转
+                                   （角度退回进入旋转那一刻），不动输入框、不退会话。 */
+                                c.rotate_cancel();
                                 c.render();
                             } else if c.esc_closes_editor() {
                                 c.render();
@@ -12755,28 +16814,49 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                             let step = if shift { 4 } else { 1 };
                             let d = if w as u32 == 0xDD { step } else { -step };
                             c.width = (c.width + d).clamp(W_MIN, W_MAX);
+                            c.sync_edit_style();
                             c.render();
                         }
                         0x46 => {
                             c.fill = !c.fill;
+                            c.sync_edit_style();
                             c.render();
                         }
-                        0x5A if ctrl => {
-                            if let Some(op) = c.ops.pop() {
-                                c.redo.push(op);
+                        /* ---- AM-0007 · R3：F1 = 重新截图 ----------------------------------
+                           已有选区 / 已有标注时按 F1 → 回到"框选态"重新框一张。
+                           **覆盖层不退出**（`restart_snip` 只是把状态清回开局），所以
+                           看不到"闪一下再回来"。输入框开着时先提交再重来。 */
+                        0x70 => {
+                            c.restart_snip();
+                        }
+                        /* ---- AM-0007 · R6 / R4：旋转文本框的进入 / 退出 ----------------
+                           `Ctrl+R` 与浮层那个「旋转」按钮是同一件事（面板上写的就是它）。
+                           再按一次 = 落定（等于"我转完了"），Esc = 取消（退回原角度）。 */
+                        0x52 if ctrl => {
+                            if c.rot_drag.is_some() {
+                                c.rotate_settle();
+                                c.show_notice("旋转已落定".into());
+                            } else if c.rotate_enter() {
+                                c.show_notice("拖动旋转文本框 · Esc 取消".into());
+                            } else {
+                                c.show_notice("先点中一个文本框，再按 Ctrl+R 旋转".into());
                             }
+                        }
+                        0x5A if ctrl => {
+                            c.undo_one();
                             c.render();
                         }
                         0x59 if ctrl => {
-                            if let Some(op) = c.redo.pop() {
-                                c.ops.push(op);
-                            }
+                            c.redo_one();
                             c.render();
                         }
-                        /* Delete：删掉 Select 点中的那张插入图片。
-                           只动 `Op::Image` —— 标注的删除仍走橡皮擦，语义不混。 */
+                        /* Delete：先删"可调态的元素"（R4），没有才删 Select 点中的图片。
+                           两条都进撤销栈：元素级走 `el_undo`（Ctrl+Z 能回来），
+                           图片那条维持老语义（`redo.clear()`）。 */
                         0x2E => {
-                            if let Some(i) = c.sel_op {
+                            if c.delete_edit_op() {
+                                c.show_notice("已删除这个元素（Ctrl+Z 可撤销）".into());
+                            } else if let Some(i) = c.sel_op {
                                 if matches!(c.ops.get(i), Some(Op::Image(_))) {
                                     c.ops.remove(i);
                                     /* 下标变了，撤销栈里的旧 op 顺序也变了 —— 清掉重做，
@@ -12859,6 +16939,16 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                         0x52 if !ctrl => c.pick_tool(Tool::Rect),
                         0x45 if !ctrl => c.pick_tool(Tool::Ellipse),
                         0x4C if !ctrl => c.pick_tool(Tool::Line),
+                        /* ★ AM-0007 · R2：**文字工具下 `A` = 描边字 / 填充字切换**
+                           （与二级条那颗 `A` 钮同一件事）。必须排在下一条
+                           `0x41 if !ctrl`（箭头工具）**之前**，否则这一档永远轮不到。
+                           面板上写的就是「A（文字工具）」，两边对齐（AC-07）。 */
+                        0x41 if !ctrl && c.tool == Tool::Text => {
+                            c.text_stroke = !c.text_stroke;
+                            c.sync_edit_style();
+                            let msg = if c.text_stroke { "描边字" } else { "填充字" };
+                            c.show_notice(msg.to_string());
+                        }
                         0x41 if !ctrl => c.pick_tool(Tool::Arrow),
                         0x50 if !ctrl => c.pick_tool(Tool::Pen),
                         0x48 if !ctrl => c.pick_tool(Tool::Marker),
@@ -12955,6 +17045,38 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
             /* 返回底刷：0 会让 EDIT 退回系统白底（浅色主题下勉强能看，深色下太扎眼）。
                `start_text` 一定先建好刷子，所以正常路径不会走到 0。 */
             EDIT_BRUSH.load(Ordering::SeqCst)
+        }
+        /* ---------- 输入框宽度随输入自适应（R9 / R9b） ----------
+           owner：「文字的边框初始太宽了」。初始宽度由 `text_edit_rect` 按**同一个**
+           `text_edit_fit_w` 算出来（空串的实测宽 = 一个字号宽），所以这条 `EN_CHANGE`
+           给出的是"同一个刻度上的下一格"—— 点下去与敲第一个字之间没有跳变。
+
+           **只认 `EN_CHANGE` 且只认我们自己那个 EDIT**（`l` = 控件句柄）：
+           本窗口没有别的子控件，但 `WM_COMMAND` 也可能带着别的通知码进来
+           （菜单 / 加速键），一律交回 `DefWindowProcW`，不吞。
+
+           ⚠ 锁：这里**不许**直接 `CTX.lock()`，处置走 `refit_edit_after_change`
+           （`try_lock` + 抢不到就投 `WM_APP_EDITFIT` 延后），理由见那个函数和
+           `WM_APP_EDITFIT` 常量上的注释 —— 这一记通知有可能从持锁区间里重入。 */
+        WM_COMMAND => {
+            let code = ((w >> 16) & 0xFFFF) as u32;
+            if code != EN_CHANGE {
+                return DefWindowProcW(h, msg, w, l);
+            }
+            /* **不在这里读 `c.editor` 做比对**：读它要先拿锁，而这条通知恰恰可能
+               从持锁区间里重入 —— 那就把死锁又请回来了。句柄比对放进
+               `refit_edit_after_change`（那时锁已经拿到手，且是 `try_lock` 来的）。 */
+            refit_edit_after_change(h, l);
+            0
+        }
+        /* 延后执行的那一次输入框自适应（见 `refit_edit_after_change`）。
+           走到这里说明上一层的锁已经放开，可以正常 `lock()`。 */
+        WM_APP_EDITFIT => {
+            let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = g.as_mut() {
+                c.fit_edit_width();
+            }
+            0
         }
         /* 整个程序被切走（Alt+Tab / 点了别的应用）= 输入框失焦 → 提交。
            **这里只写标记**，处置在消息循环里做（理由见 `APP_ACTIVE` 的注释：
@@ -13219,6 +17341,8 @@ pub fn run(
                 color: DEFAULT_INK,
                 width: 3,
                 drag: Drag::None,
+                /* R12-B14：会话开局没有抓过鼠标（`grab_mouse` 才会置 true） */
+                capture_held: false,
                 anchor: (0, 0),
                 cur: (0, 0),
                 pts: Vec::new(),
@@ -13233,13 +17357,22 @@ pub fn run(
                 strength: 6,
                 arrow_head: EndStyle::None,
                 arrow_tail: EndStyle::Arrow,
+                /* R8：默认实心箭头 —— 与改造前画出来的东西逐像素一致 */
+                arrow_kind: ArrowKind::Solid,
+                /* R10：默认中档头（= 改造前的头长，老观感不变） */
+                arrow_head_size: ArrowHead::Normal,
                 bold: false,
                 italic: false,
                 font: 0,
                 text_sel: TEXT_SEL_DEF,
+                /* R2：默认填充字（= 改造前的观感） */
+                text_stroke: false,
+                /* R1：系统字体族，会话开始时取一次（进程内已缓存，见 `font_families`） */
+                fonts: font_families(),
                 drop: None,
                 drop_hover: None,
                 drop_rect: [0; 4],
+                drop_scroll: 0,
                 eraser_r: 17,
                 /* 荧光笔遮罩：按屏尺寸开一次，之后只清"本笔涂过的那些格子" */
                 marker_mask: vec![0u8; (w as usize) * (h as usize)],
@@ -13276,6 +17409,23 @@ pub fn run(
                 img_req: None,
                 sel_op: None,
                 img0: [0; 4],
+                /* R4 / R6：开局没有"当前元素"、没有可调态、没有旋转、撤销栈空 */
+                cur_op: None,
+                edit_op: None,
+                rot_drag: None,
+                el_undo: Vec::new(),
+                el_redo: Vec::new(),
+                el_acts: [0; 4],
+                /* R10-4：开局没有把手、没有端点拖动快照（有可调态元素时才写） */
+                el_ends: [[0; 4]; 2],
+                end_before: None,
+                /* R12：开局没有"拖动元素本体"的快照（有可调态元素、按下之后才写） */
+                move_from: None,
+                edit_rect: [0; 4],
+                /* R11-5.1：开局没有"上一次按下"（双击判定从零开始）、没有正在编辑的元素 */
+                last_click: None,
+                dbl_pending: false,
+                reedit_op: None,
                 notice: None,
                 /* AM-0006：提示默认走顶部横幅、存活 2600ms；指针从"十字"起步 ——
                    刚按下 F1 时什么都没选，用户下一步就是拖一个框。 */
@@ -13529,6 +17679,8 @@ mod bar_preview {
             color: DEFAULT_INK,
             width: 3,
             drag: Drag::None,
+            /* R12-B14：离屏测试同样从"没有抓过鼠标"起步（用例自己置 true 造现场） */
+            capture_held: false,
             anchor: (0, 0),
             cur: (0, 0),
             pts: Vec::new(),
@@ -13543,13 +17695,22 @@ mod bar_preview {
             strength: 6,
             arrow_head: EndStyle::None,
             arrow_tail: EndStyle::Arrow,
+            /* R8：离屏测试的默认也是实心（与真实会话一致） */
+            arrow_kind: ArrowKind::Solid,
+            /* R10：离屏测试的默认也是中档头（与真实会话一致） */
+            arrow_head_size: ArrowHead::Normal,
             bold: false,
             italic: false,
             font: 0,
             text_sel: TEXT_SEL_DEF,
+            /* R2：默认填充字；R1：字体候选取系统枚举（**离屏测试也走同一条路**，
+               这样"下拉里有几个字体"和产品一致；纯函数测试另走注入列表，不依赖本机） */
+            text_stroke: false,
+            fonts: font_families(),
             drop: None,
             drop_hover: None,
             drop_rect: [0; 4],
+            drop_scroll: 0,
             eraser_r: 17,
             /* 荧光笔遮罩：与真实会话同一套尺寸（用例里直接画 `Op::Marker`） */
             marker_mask: vec![0u8; (w as usize) * (h as usize)],
@@ -13586,6 +17747,24 @@ mod bar_preview {
             img_req: None,
             sel_op: None,
             img0: [0; 4],
+            /* R4 / R6：离屏测试默认"没有当前元素 / 没有可调态 / 没在旋转"，
+               用例自己 `cur_op` / `edit_op` 造现场 */
+            cur_op: None,
+            edit_op: None,
+            rot_drag: None,
+            el_undo: Vec::new(),
+            el_redo: Vec::new(),
+            el_acts: [0; 4],
+            /* R10-4：离屏测试默认同样"没有端点把手 / 没有拖动快照"，用例自己造现场 */
+            el_ends: [[0; 4]; 2],
+            end_before: None,
+            /* R12：离屏测试默认同样"没有拖动元素本体的快照"，用例自己造现场 */
+            move_from: None,
+            edit_rect: [0; 4],
+            /* R11-5.1：离屏测试同样从"没有上一次按下 / 没有正在编辑的元素"起步 */
+            last_click: None,
+            dbl_pending: false,
+            reedit_op: None,
             notice: None,
             /* AM-0006：离屏测试不弹浮动提示，指针从十字起步（与真实会话的初值一致）。 */
             notice_at: None,
@@ -14127,6 +18306,19 @@ mod bar_preview {
     /// 马赛克 246、文字 584、橡皮 80。
     /// 为什么给 8px 容差而不是逐像素：格与格之间的缝隙是取整的，逐格累计必然差几个像素；
     /// 8px 是"肉眼在 40px 高的条上分不出"的量级，再大就会明显宽/窄一截。
+    ///
+    /// **AM-0007 · R8 把箭头那条的期望值从 343 改到 330**（不是"测试放宽了"，是版式真的变了）：
+    /// 实拍的 343 = 箭头那格 **54** + 样式格 **40**，而 owner 明确要求
+    /// 「这两个面积要一致」，于是两格统一成 `BTN_W`（40）—— 整条因此窄 14px。
+    ///
+    /// **R9 又从 330 改到 370**（同样不是放宽）：owner 要求「三种箭头，对标 Snipaste」，
+    /// 箭头类型格从 2 格变 3 格 → **+1 个 `BTN_W` = +40px**。实拍图里没有第三格，
+    /// 所以这一条不再"贴着实拍量"，而是"贴着实拍 + 一处 owner 明确要求的追加"。
+    ///
+    /// **R10 从 370 改到 336**（同样是需求变化，不是放宽）：owner 说
+    /// 「箭头那里可选的变少了很多，你可以用下拉框来让用户选择」—— 三格平铺改成
+    /// **一格下拉**（46，图标 + ▾）+ **一格头部大小档**（40）。370 − 3×40 + 46 + 40 = 336。
+    /// 其余六条一个字节都没动（这条断言继续守着它们）。
     #[test]
     fn sub_bar_widths_track_the_reference() {
         unsafe {
@@ -14135,7 +18327,8 @@ mod bar_preview {
             c.bar = [200, 260, bar_total_w(), BAR_H];
             for (t, want) in [
                 (Tool::Rect, 369),
-                (Tool::Arrow, 343),
+                /* 343 − 14（R8：54 → 40）= 330；+40（R9：三型）= 370；R10 下拉版 = 336 */
+                (Tool::Arrow, 336),
                 (Tool::Pen, 244),
                 (Tool::Marker, 284),
                 (Tool::Mosaic, 246),
@@ -14158,6 +18351,9 @@ mod bar_preview {
     }
 
     /// 字体 / 字号两个下拉：几何、命中、翻屏、回写。
+    ///
+    /// **AM-0007 · R1 之后注入字体列表**（`c.fonts = ...`），不再读本机枚举结果 ——
+    /// 否则这条断言会随"这台机器装了什么字体"变（AC-01 明确要求不依赖本机）。
     #[test]
     fn font_and_size_dropdowns_hit_each_item() {
         unsafe {
@@ -14166,12 +18362,15 @@ mod bar_preview {
             c.bar = [200, 200, bar_total_w(), BAR_H];
             c.tool = Tool::Text;
             c.subbar_layout();
+            /* 注入一份**确定的**字体表（5 个，短到不用滚动） */
+            c.fonts = vec![DEFAULT_FONT, "Arial", "Consolas", "SimHei", "SimSun"];
             for (k, n) in [
-                (DropKind::Font, FONTS.len()),
+                (DropKind::Font, c.fonts.len()),
                 (DropKind::Size, TEXT_SIZES.len()),
             ] {
                 c.drop = Some(k);
                 c.drop_hover = None;
+                c.drop_scroll = 0;
                 c.drop_layout();
                 assert!(c.drop_rect[2] > 0, "{k:?} 下拉没算出来");
                 assert_eq!(c.drop_items(k).len(), n, "{k:?} 候选数不对");
@@ -14188,6 +18387,9 @@ mod bar_preview {
                 match k {
                     DropKind::Font => assert_eq!(c.font, 1, "字体下标没回写"),
                     DropKind::Size => assert_eq!(c.text_sel, 1, "字号档位没回写"),
+                    /* R10 新增的箭头下拉不在上面那个循环里（它的回写由
+                       `r10_arrow_dropdown_...` 那几条单独钉），这里只是补全 match */
+                    DropKind::Arrow => unreachable!("这个循环只有 Font / Size"),
                 }
             }
             /* 贴着屏幕底：放不下必须翻到锚点上方 */
@@ -14205,8 +18407,1932 @@ mod bar_preview {
         }
     }
 
-    /// 橡皮擦必须是"还原冻结帧"，不是"删 op"。
+    /* ==================== AM-0007 · R1：系统字体下拉 ==================== */
+
+    /// 纯函数：去重（大小写不敏感）+ 排序（大小写不敏感）+ 默认字体置顶。
     ///
+    /// 输入是**注入的**族名列表，所以这条测试与本机装了哪些字体完全无关（AC-01）。
+    #[test]
+    fn font_list_normalize_dedupes_sorts_and_pins_default() {
+        /* ① 去重保留第一次出现的写法；② 排序按小写比；③ 默认字体排第一 */
+        let raw = vec![
+            "SimHei".to_string(),
+            "arial".to_string(),
+            "  SimHei  ".to_string(),
+            "".to_string(),
+            "   ".to_string(),
+            "Arial".to_string(),
+            DEFAULT_FONT.to_string(),
+            "consolas".to_string(),
+        ];
+        let got = font_list_normalize(raw);
+        assert_eq!(
+            got,
+            vec![
+                DEFAULT_FONT.to_string(),
+                /* "arial" 与 "Arial" 是同一族（大小写不敏感去重），保留先出现的那份 */
+                "arial".to_string(),
+                "consolas".to_string(),
+                "SimHei".to_string(),
+            ],
+            "去重 / 排序 / 默认置顶有一环不对"
+        );
+
+        /* 默认字体不在列表里 → 补到最前面（否则"当前字体"指不到列表里的任何一项） */
+        let got = font_list_normalize(vec!["B".to_string(), "A".to_string()]);
+        assert_eq!(got.first().map(|s| s.as_str()), Some(DEFAULT_FONT));
+        assert_eq!(got.len(), 3, "补默认字体之后必须是 3 项");
+
+        /* 空输入 → 只有默认字体一项（下游 `drop_items` 不许拿到空列表） */
+        assert_eq!(font_list_normalize(Vec::new()), vec![DEFAULT_FONT.to_string()]);
+    }
+
+    /// 字体下拉：**项数远大于可见行数时必须能滚动**，且滚到的位置点得中。
+    #[test]
+    fn font_dropdown_scrolls_when_the_list_is_long() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 800, Palette::dark());
+            c.sel = Some([40, 40, 500, 300]);
+            c.bar = [200, 200, bar_total_w(), BAR_H];
+            c.tool = Tool::Text;
+            c.subbar_layout();
+            /* 120 项（真机上字体就是这个量级） */
+            let mut fonts: Vec<&'static str> = Vec::new();
+            for s in [
+                "A1", "A2", "A3", "A4", "A5", "B1", "B2", "B3", "B4", "B5", "C1", "C2", "C3", "C4",
+                "C5", "D1", "D2", "D3", "D4", "D5", "E1", "E2", "E3", "E4", "E5", "F1", "F2", "F3",
+                "F4", "F5", "G1", "G2", "G3", "G4", "G5", "H1", "H2", "H3", "H4", "H5", "I1", "I2",
+                "I3", "I4", "I5", "J1", "J2", "J3", "J4", "J5", "K1", "K2", "K3", "K4", "K5", "L1",
+                "L2", "L3", "L4", "L5", "M1", "M2", "M3", "M4", "M5", "N1", "N2", "N3", "N4", "N5",
+                "O1", "O2", "O3", "O4", "O5", "P1", "P2", "P3", "P4", "P5", "Q1", "Q2", "Q3", "Q4",
+                "Q5", "R1", "R2", "R3", "R4", "R5", "S1", "S2", "S3", "S4", "S5", "T1", "T2", "T3",
+                "T4", "T5", "U1", "U2", "U3", "U4", "U5", "V1", "V2", "V3", "V4", "V5", "W1", "W2",
+                "W3", "W4", "W5", "X1", "X2", "X3", "X4", "X5", "Y1",
+            ] {
+                fonts.push(s);
+            }
+            c.fonts = fonts;
+            c.font = 0;
+            c.drop_open(DropKind::Font);
+            c.drop_layout();
+            assert_eq!(c.drop_rows(DropKind::Font), DROP_MAX_ROWS, "可见行数被夹错了");
+            assert!(
+                c.drop_rect[3] == drop_h(DROP_MAX_ROWS),
+                "下拉高度必须按可见行数算（全摊开 = 比屏幕还高）"
+            );
+            /* 第 0 行 = 第 0 项。⚠ 每次 `drop_scroll_by` 内部会 `render()`（滚完要重画），
+               而 `render` 会重算 `drop_rect`（`bar_layout` → `subbar_layout` → `drop_layout`），
+               所以行坐标**必须每次重新读** `drop_rect`，不能提前算好一个 `top`。 */
+            let row_y = |c: &Ctx, row: i32| {
+                c.drop_rect[1] + DROP_PAD + row * DROP_ITEM_H + DROP_ITEM_H / 2
+            };
+            let x_of = |c: &Ctx| c.drop_rect[0] + 20;
+            assert_eq!(c.drop_hit(x_of(&c), row_y(&c, 0)), Some(0));
+            /* 滚 3 格：可见行 0 变成第 3 项（命中与绘制同一个换算） */
+            assert!(c.drop_scroll_by(3), "滚轮必须能滚列表");
+            assert_eq!(c.drop_scroll, 3);
+            assert_eq!(
+                c.drop_hit(x_of(&c), row_y(&c, 0)),
+                Some(3),
+                "滚动后第 0 行不再是第 0 项"
+            );
+            /* 滚到底不越界 */
+            assert!(c.drop_scroll_by(999));
+            assert_eq!(c.drop_scroll, c.fonts.len() - DROP_MAX_ROWS);
+            assert!(!c.drop_scroll_by(1), "到底之后再滚不能报'有变化'");
+            /* 当前项可见：把 font 设到很后面，重开下拉要能看到它 */
+            c.font = 99;
+            c.drop_open(DropKind::Font);
+            c.drop_layout();
+            let cur = c.drop_current(DropKind::Font);
+            assert!(
+                cur >= c.drop_scroll && cur < c.drop_scroll + c.drop_rows(DropKind::Font),
+                "重开下拉时当前字体必须在可见范围内（{cur} 不在 {}..{}）",
+                c.drop_scroll,
+                c.drop_scroll + c.drop_rows(DropKind::Font)
+            );
+            /* 点列表里"当前项"那一行 → 回写的还是它自己（滚动偏移没算错） */
+            let row = (cur - c.drop_scroll) as i32;
+            assert_eq!(c.drop_hit(x_of(&c), row_y(&c, row)), Some(cur));
+            c.drop_apply(cur);
+            assert_eq!(c.font, 99, "滚到最后再点，回写的下标错了");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== AM-0007 · R2：描边字 / 填充字 ==================== */
+
+    /// `A` 钮是**两态**：切换只改状态位，且新打的字按新状态落库、旧 op 不被追溯改。
+    #[test]
+    fn text_stroke_toggle_is_per_op_and_not_retroactive() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            c.sel = Some([0, 0, 400, 300]);
+            c.tool = Tool::Text;
+
+            /* 默认 = 填充字（= 改造前的观感，AC-02 ②） */
+            assert!(!c.text_stroke, "默认必须是填充字");
+
+            /* 先"打"一条填充字（直接构造 op，绕开真 EDIT 控件） */
+            let fill_st = TextStyle {
+                stroke: false,
+                ..TextStyle::default()
+            };
+            c.ops.push(Op::Text("A".into(), 10, 40, 0xFF0000, fill_st));
+            c.redo.clear();
+
+            /* 切到描边字，再打一条 */
+            c.text_stroke = true;
+            let stroke_st = TextStyle {
+                stroke: true,
+                ..TextStyle::default()
+            };
+            c.ops.push(Op::Text("B".into(), 10, 80, 0xFF0000, stroke_st));
+            c.redo.clear();
+
+            /* ① 两条 op 各自记住自己的状态（不会被"当前状态"改写） */
+            assert_eq!(text_style_of(&c.ops[0]).unwrap().stroke, false);
+            assert_eq!(text_style_of(&c.ops[1]).unwrap().stroke, true);
+
+            /* ② 两种状态的绘制结果**肉眼可分**：描边字画的像素显著少于填充字
+               （空心 = 只画外沿那一圈），而且都非空 */
+            let count = |c: &Ctx| {
+                let px = std::slice::from_raw_parts(c.bits as *const u8, (400 * 300 * 4) as usize);
+                px.chunks_exact(4)
+                    .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+                    .count()
+            };
+            let before = count(&c);
+            let stroke_op = c.ops[1].clone(); // 描边字
+            c.draw_op(&stroke_op);
+            let after_stroke = count(&c);
+            let stroke_px = after_stroke - before;
+
+            /* 另起一张干净的画布画同一条的填充版，比像素数 */
+            let (mut c2, bmp2) = mk_ctx(400, 300, Palette::dark());
+            let before2 = count(&c2);
+            c2.draw_op(&Op::Text("B".into(), 10, 80, 0xFF0000, fill_st));
+            let fill_px = count(&c2) - before2;
+
+            assert!(stroke_px > 0, "描边字一个像素都没画");
+            assert!(fill_px > 0, "填充字一个像素都没画");
+            assert!(
+                stroke_px < fill_px,
+                "描边字必须是空心的：像素数 {stroke_px} 应显著少于填充字 {fill_px}"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+            DeleteDC(c2.mem);
+            DeleteObject(bmp2);
+        }
+    }
+
+    /// 空心环的像素定义：一个孤立像素的外环 = 它八邻域那 8 格，**不含它自己**。
+    #[test]
+    fn outline_ring_of_one_pixel_is_its_eight_neighbours() {
+        let (w, h) = (5usize, 5usize);
+        let mut mask = vec![0u8; w * h];
+        mask[2 * w + 2] = 1;
+        let ring = outline_ring(&mask, w, h);
+        assert_eq!(
+            ring.iter().map(|v| *v as i32).sum::<i32>(),
+            8,
+            "8 邻域外环应该是 8 个像素（4 邻域会得到 4）"
+        );
+        assert_eq!(ring[2 * w + 2], 0, "原像素自己不许进环（内部不填）");
+        assert_eq!(ring[1 * w + 1], 1, "左上斜角也该在环里");
+        /* 边界像素不外扩出画布（不许 panic / 越界） */
+        let mut edge = vec![0u8; w * h];
+        edge[0] = 1;
+        let r2 = outline_ring(&edge, w, h);
+        assert_eq!(r2[1], 1);
+        assert_eq!(r2[w], 1);
+    }
+
+    /* ==================== AM-0007 · R4：旋转几何 ==================== */
+
+    /// 旋转的几何：0° 不移动、任意角度中心不变、外接框随角度变。
+    #[test]
+    fn rotated_text_origin_keeps_the_center() {
+        /* 0°：起点就是左上角 */
+        assert_eq!(rotated_text_origin(100, 100, 40, 20, 0), (80, 90));
+        /* 180°：起点跑到右下（中心仍然是 (100,100)） */
+        assert_eq!(rotated_text_origin(100, 100, 40, 20, 180), (120, 110));
+        /* 90°：w/h 互换地绕中心转 —— 起点 = 中心 - R(90)·(w/2,h/2) */
+        assert_eq!(rotated_text_origin(100, 100, 40, 20, 90), (110, 80));
+        /* 任意角度的不变量：S + R(θ)·(w/2,h/2) == 中心 */
+        for deg in [17, 45, 133, 270, 359] {
+            let (w, h) = (60, 30);
+            let (cx, cy) = (200, 150);
+            let (sx, sy) = rotated_text_origin(cx, cy, w, h, deg);
+            let t = (deg as f32).to_radians();
+            let (sin, cos) = (t.sin(), t.cos());
+            let px = sx as f32 + (w as f32 / 2.0) * cos - (h as f32 / 2.0) * sin;
+            let py = sy as f32 + (w as f32 / 2.0) * sin + (h as f32 / 2.0) * cos;
+            assert!(
+                (px - cx as f32).abs() <= 1.0 && (py - cy as f32).abs() <= 1.0,
+                "{deg}° 之后中心跑了：({px},{py}) 应为 ({cx},{cy})"
+            );
+        }
+        /* 外接框：0° 原样，90° 宽高互换 */
+        assert_eq!(rot_bounds(60, 30, 0), (60, 30));
+        assert_eq!(rot_bounds(60, 30, 90), (30, 60));
+        /* 角度归一化 */
+        assert_eq!(norm_deg(-90), 270);
+        assert_eq!(norm_deg(450), 90);
+        /* 从中心指向右 / 下 / 左：屏幕坐标 y 向下 = 顺时针 */
+        assert_eq!(angle_from_center(50, 50, 80, 50), 0);
+        assert_eq!(angle_from_center(50, 50, 50, 80), 90);
+        assert_eq!(angle_from_center(50, 50, 20, 50), 180);
+    }
+
+    /// 旋转之后**不许缩水 / 被裁**（`lfEscapement` 符号写反时就是这样）。
+    ///
+    /// 这条测试是"实际踩到过"的回归锁：符号为正时，描边字在 30° 下只剩
+    /// 497 个像素（0° 是 1632）——字跑到离屏位图外面被裁掉了，画面上看到的是
+    /// 一小撮碎字。判据很粗但足够：转之后画的像素必须和 0° 同量级（≥70%）。
+    #[test]
+    fn rotated_text_is_not_clipped_away() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            let ink = 0x108040u32;
+            let count = |c: &Ctx| {
+                let px = std::slice::from_raw_parts(c.bits as *const u8, (600 * 400 * 4) as usize);
+                px.chunks_exact(4)
+                    .filter(|p| p[0] == 0x40 && p[1] == 0x80 && p[2] == 0x10)
+                    .count()
+            };
+            let st0 = TextStyle {
+                size: 32,
+                stroke: true,
+                ..TextStyle::default()
+            };
+            c.draw_op(&Op::Text("Rotate 123".into(), 60, 120, ink, st0));
+            let n0 = count(&c);
+            /* 清干净再画同一条的旋转版 */
+            unsafe {
+                let px = std::slice::from_raw_parts_mut(c.bits, (600 * 400 * 4) as usize);
+                px.fill(0);
+            }
+            let st30 = TextStyle { angle: 30, ..st0 };
+            c.draw_op(&Op::Text("Rotate 123".into(), 60, 120, ink, st30));
+            let n30 = count(&c);
+            assert!(n0 > 0, "0° 描边字一个像素都没画");
+            assert!(
+                n30 as f32 >= n0 as f32 * 0.7,
+                "转 30° 之后像素从 {n0} 掉到 {n30}：字被裁掉了（多半是 escapement 符号反了）"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R4 的"旋转落定 / 取消"：角度进 op、Esc 退回原角度。
+    #[test]
+    fn text_rotate_enter_drag_and_cancel() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            c.sel = Some([0, 0, 400, 300]);
+            c.tool = Tool::Text;
+            c.ops.push(Op::Text(
+                "Hello".into(),
+                100,
+                100,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            c.note_new_op(0);
+            /* 没进可调态时不许转（R4：只作用于"选中的文本框"） */
+            assert!(!c.rotate_enter(), "没有可调态元素时不该进入旋转态");
+            /* 点中它 → 可调态 → 可以转。`TextStyle::default()` 的 size = 32，
+               外框 = [100, 100, w, 42]（文字行框从落点往下长）→ (104, 110) 在框内 */
+            assert!(c.pick_edit_at(104, 110), "点在同一处必须命中");
+            assert_eq!(c.edit_op, Some(0));
+            assert!(c.rotate_enter(), "选中文本框后要能进入旋转态");
+            /* 拖到右下方 → 角度接近 45° */
+            let r = c.op_rect(&c.ops[0]);
+            let (cx, cy) = (r[0] + r[2] / 2, r[1] + r[3] / 2);
+            assert!(c.rotate_to(cx + 60, cy + 60));
+            let a = text_style_of(&c.ops[0]).unwrap().angle;
+            assert!((a - 45).abs() <= 3, "拖到右下应该是 ~45°，实际 {a}");
+            /* Esc 取消 → 退回进入旋转态那一刻（0°） */
+            assert!(c.rotate_cancel());
+            assert_eq!(text_style_of(&c.ops[0]).unwrap().angle, 0, "Esc 必须退回原角度");
+            assert_eq!(c.rot_drag, None);
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== AM-0007 · R6：二次编辑门禁 ==================== */
+
+    /// R4 的"旋转后禁用行内编辑"：转过角度的文字只能以**绘制态**呈现，
+    /// 不再交给 EDIT 控件（Win32 的 EDIT 没有旋转能力，见 `text_can_inline_edit`）。
+    #[test]
+    fn rotated_text_disables_inline_editing_but_still_draws() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            c.ops.push(Op::Text(
+                "转".into(),
+                100,
+                120,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            assert!(c.text_can_inline_edit(0), "0° 的文字仍要能行内编辑");
+            if let Op::Text(_, _, _, _, st) = &mut c.ops[0] {
+                st.angle = 90;
+            }
+            assert!(
+                !c.text_can_inline_edit(0),
+                "转过角度的文本框必须禁用行内编辑"
+            );
+            /* 但它仍然是画得出来的（绘制态支持旋转，见 `rotated_text_origin`） */
+            let before = std::slice::from_raw_parts(c.bits as *const u8, (400 * 300 * 4) as usize)
+                .chunks_exact(4)
+                .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+                .count();
+            let op = c.ops[0].clone();
+            c.draw_op(&op);
+            let after = std::slice::from_raw_parts(c.bits as *const u8, (400 * 300 * 4) as usize)
+                .chunks_exact(4)
+                .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+                .count();
+            assert!(after > before, "转 90° 的文字一个像素都没画出来");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R12（缺陷 A）：擦痕**不是**可调元素 —— 它既不许吞掉橡皮擦的下一笔，
+    /// 也不许在 Select 下挡住下面真正想选的东西（owner：「橡皮擦不需要二次调整」）。
+    #[test]
+    fn eraser_stroke_never_turns_into_an_edit_target() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            c.sel = Some([0, 0, 400, 300]);
+            c.tool = Tool::Eraser;
+            c.ops.push(Op::Erase(vec![(50, 50), (60, 60)], 17));
+            c.note_new_op(0);
+
+            /* ① 橡皮擦工具下：点进上一次擦过的区域（擦痕 bbox = [33, 33, 44, 44]）
+                  → 不许判成"点中元素"。判成了 `on_mouse` 会直接 return，这一笔
+                  什么都擦不掉，用户看到的就是"要再点一下才擦得动"。 */
+            assert!(
+                !c.pick_edit_at(55, 55),
+                "擦痕不许被当成可调元素（否则橡皮擦的第二笔会被吞掉）"
+            );
+            assert_eq!(c.edit_op, None, "擦痕不该留下可调态");
+            assert_eq!(c.cur_op, Some(0), "`cur_op` 仍要指向刚画完的那一笔");
+
+            /* ② 选择工具下：擦痕是看不见的 op、又排在最上层，
+                  不许它盖住下面真正想选的那条文字。 */
+            c.tool = Tool::Select;
+            c.ops.insert(
+                0,
+                Op::Text("底下的字".into(), 40, 45, 0xFF0000, TextStyle::default()),
+            );
+            /* 前插之后擦痕变成 ops[1]，`cur_op` 跟着搬一下（正常由 `note_new_op` 维护） */
+            c.cur_op = Some(1);
+            assert!(c.pick_edit_at(55, 55), "擦过的位置必须还能点中下面的文字");
+            assert_eq!(c.edit_op, Some(0), "命中的必须是底下那条文字，不是擦痕");
+            assert!(
+                matches!(c.ops[0], Op::Text(..)),
+                "命中目标必须落在文字上（擦痕不许抢）"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R12（缺陷 B）：点中的文字可以拖到任意位置，且**一次手势只入一条撤销**。
+    #[test]
+    fn text_second_edit_can_be_dragged_anywhere() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            c.sel = Some([0, 0, 400, 300]);
+            c.tool = Tool::Text;
+            c.ops.push(Op::Text(
+                "拖".into(),
+                100,
+                120,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            c.note_new_op(0);
+            assert!(c.pick_edit_at(105, 130), "点中刚画的文字必须进可调态");
+            assert!(c.move_op_begin(0, 105, 130), "文字必须能拖着走");
+            assert!(c.op_move_to(0, 305, 230), "拖动必须真的改到 op 上");
+            match &c.ops[0] {
+                Op::Text(_, x, y, ..) => {
+                    assert_eq!(
+                        (*x, *y),
+                        (300, 220),
+                        "位移必须正好等于鼠标位移（+200,+100）"
+                    );
+                }
+                _ => panic!("拖动把 op 类型改掉了"),
+            }
+            /* 松手：结算成一条撤销 */
+            c.commit_move_op(0);
+            assert!(c.move_from.is_none(), "松手后「拖动前快照」必须清掉");
+            assert_eq!(c.el_undo.len(), 1, "一次手势只许入一条撤销");
+            c.undo_one();
+            match &c.ops[0] {
+                Op::Text(_, x, y, ..) => {
+                    assert_eq!((*x, *y), (100, 120), "Ctrl+Z 必须把文字送回原位");
+                }
+                _ => panic!("撤销之后 op 类型变了"),
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R12：拖动只能把元素夹在**画布内**（op 存的是画布坐标，拖出去就再也找不回来）。
+    #[test]
+    fn dragging_an_element_clamps_to_the_canvas() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            c.sel = Some([0, 0, 400, 300]);
+            c.tool = Tool::Text;
+            c.ops.push(Op::Text(
+                "夹".into(),
+                100,
+                120,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            c.note_new_op(0);
+            assert!(c.pick_edit_at(105, 130), "点中文字必须进可调态");
+            assert!(c.move_op_begin(0, 105, 130), "文字必须能拖着走");
+
+            /* 往左上远远拖出去 → 左/上边停在 0 */
+            assert!(c.op_move_to(0, -1000, -1000), "第一次拖动必须生效");
+            let r = c.op_rect(&c.ops[0]);
+            assert!(r[0] >= 0, "左边缘被拖出画布了：{:?}", r);
+            assert!(r[1] >= 0, "上边缘被拖出画布了：{:?}", r);
+
+            /* 往右下远远拖出去 → 右/下边不许越过画布 */
+            assert!(c.op_move_to(0, 5000, 5000), "第二次拖动必须生效");
+            let r = c.op_rect(&c.ops[0]);
+            assert!(r[0] > 0, "元素该被推到画布右下，实际左边缘 {:?}", r);
+            assert!(r[0] + r[2] <= c.w, "右边缘越出画布了：{:?}", r);
+            assert!(r[1] + r[3] <= c.h, "下边缘越出画布了：{:?}", r);
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== R12 · QA 独立验收（走真实鼠标链路 + 边界） ====================
+
+       上面那三条 R12 用例是**直接调** `pick_edit_at` / `move_op_begin` / `op_move_to`，
+       走的不是 `on_mouse` 的真实分派 —— 而"单元全绿、真机还坏"恰恰长在这种缝里
+       （双击闸门、`el_end_hit` 的优先级、`image_at` 的 `MoveImg`、切工具的门禁
+       全都只在 `on_mouse` 里）。下面这一组补的就是这一段：**按下 / 移动 / 松开
+       三个真实入口**，加上清单里那几个"没人写过"的边界。 */
+
+    /// **A1 / A2（真实链路）**：橡皮擦的第二笔必须真的擦。
+    ///
+    /// 首笔落库后 `cur_op` 指向那条 `Op::Erase`；第二笔的落点**稳稳落在首笔的命中区里**
+    /// （擦痕 bbox = 点 ∪ r=17 → [103,103,134,134]）。修前 `pick_edit_at` 会把它判成
+    /// "点中元素"，`on_mouse` 直接 return —— 用户看到的就是"橡皮擦要再点一下才擦得动"。
+    /// 这条只在**真实分派**下成立：直接调 `pick_edit_at` 的用例抓不到"按下被吞"这个后果。
+    #[test]
+    fn qa_r12_real_path_eraser_second_stroke_still_erases() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            c.areas = vec![[0, 0, 600, 400]];
+            c.tool = Tool::Eraser;
+            c.render();
+            let (c, ()) = with_test_ctx(c, || {
+                /* 第一笔：从 (120,120) 拖到 (220,220) */
+                on_mouse(true, 120, 120);
+                {
+                    let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    let cc = g.as_mut().expect("ctx 还在");
+                    assert!(matches!(cc.drag, Drag::Draw), "第一笔就该进入绘制态");
+                }
+                on_move(170, 170);
+                on_move(220, 220);
+                on_mouse(false, 220, 220);
+                {
+                    let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    let cc = g.as_mut().expect("ctx 还在");
+                    assert_eq!(cc.ops.len(), 1, "第一笔没落库");
+                    assert!(matches!(cc.ops[0], Op::Erase(..)), "第一笔不是擦痕 op");
+                    assert_eq!(cc.cur_op, Some(0), "擦完一笔 `cur_op` 该指向这条擦痕");
+                    assert!(cc.edit_op.is_none(), "擦完一笔不许留可调态");
+                    /* **非空洞性前提**：第二笔的落点确实落在首笔擦痕的命中区里。
+                       少了这一条，`pick_edit_at` 返回 false 也可能只是"没命中" ——
+                       那这条用例就什么都没锁住（门禁拆了照样绿）。 */
+                    assert!(
+                        cc.op_hit(&cc.ops[0], 160, 160),
+                        "前提：第二笔的落点必须在首笔擦痕的命中区里"
+                    );
+                }
+                /* 第二笔：落点 (160,160) 在首笔擦痕的命中区里 */
+                on_mouse(true, 160, 160);
+                {
+                    let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    let cc = g.as_mut().expect("ctx 还在");
+                    assert!(
+                        cc.edit_op.is_none(),
+                        "第二笔的按下被当成「点中元素」了 —— 这一笔会整笔作废"
+                    );
+                    assert!(
+                        matches!(cc.drag, Drag::Draw),
+                        "第二笔的按下没进入绘制态（= 橡皮擦要再点一下才擦得动）"
+                    );
+                }
+                on_move(240, 240);
+                on_mouse(false, 240, 240);
+            });
+            assert_eq!(c.ops.len(), 2, "橡皮擦的第二笔被吞掉了（画完一笔擦痕才算数）");
+            assert!(
+                c.ops.iter().all(|op| matches!(op, Op::Erase(..))),
+                "两笔都必须是擦痕 op"
+            );
+            assert!(c.el_undo.is_empty(), "画擦痕不该往元素级撤销栈里写东西");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **A2（真实链路）**：`Tool::Select` 下点"擦痕盖住的地方"，必须命中**下面的元素**。
+    ///
+    /// 擦痕是**看不见的** op、又排在最上层：`find_map` 从顶层往下找，
+    /// 门禁漏一处就会出现"擦过的地方点不中任何东西"（用户完全看不出原因）。
+    #[test]
+    fn qa_r12_real_path_select_reaches_the_element_under_an_erase_stroke() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            c.areas = vec![[0, 0, 600, 400]];
+            c.tool = Tool::Select;
+            c.ops.push(Op::Text(
+                "底下的字".into(),
+                140,
+                140,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            /* 擦痕压在文字上，且排在最上层 */
+            c.ops.push(Op::Erase(vec![(150, 150), (200, 200)], 23));
+            c.cur_op = Some(1);
+            /* **非空洞性前提**：擦痕的命中区确实盖住了待会儿要点的那个点 ——
+               否则"点得中下面那条文字"就与门禁无关了。 */
+            assert!(
+                c.op_hit(&c.ops[1], 170, 180),
+                "前提：擦痕必须盖住 (170,180)"
+            );
+            c.render();
+            let (c, ()) = with_test_ctx(c, || {
+                on_mouse(true, 170, 180);
+                on_mouse(false, 170, 180);
+            });
+            assert_eq!(
+                c.edit_op,
+                Some(0),
+                "擦过的位置必须还能点中下面的文字（擦痕不许挡）"
+            );
+            assert!(
+                matches!(c.ops[0], Op::Text(..)),
+                "命中的必须是底下那条文字"
+            );
+            assert_eq!(c.ops.len(), 2, "点一下不许新建 op");
+            assert!(
+                matches!(c.ops[1], Op::Erase(..)),
+                "擦痕被当成元素改掉了"
+            );
+            assert!(c.el_undo.is_empty(), "点一下（没拖）不许写撤销栈");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **A3（R12-B11 之后改写）**：右键移除一块时，拖动快照必须**跟着搬家**、手势必须
+    /// **被作废**，于是那一帧一像素都不许动。
+    ///
+    /// ⚠ 这条上一轮叫 `qa_r12_stale_move_snapshot_cannot_touch_a_renumbered_element`，
+    /// 断言消息写的是"过期快照（**下标对不上**）不许改到搬家后的元素上" —— 那在**当时**
+    /// 成立（`retain_ops_over` 没搬 `move_from`，旧下标 1 对不上新下标 0）。工程师把
+    /// `move_from` 一起搬了、并把 `drag` 清成 `None` 之后，同一个断言变绿靠的已经是
+    /// **手势守卫**（`op_move_to` 6554 的第一条）而不是"下标对不上"。
+    /// 名字/消息与实况不符的测试是本仓点过名的前科，所以这里连名字一起改，改成钉它
+    /// **真正**在验的两件事：
+    /// · 搬家：`move_from` 的下标必须从 1 搬到 0（不是过期的那份）；
+    /// · 作废：`drag` 必须是 `None`；于是 `op_move_to` 一帧都不许改元素。
+    /// "手势守卫本身"另有一条专门的用例（`qa_r12_op_move_to_requires_the_live_move_op_gesture`），
+    /// 那条只构造守卫能拦住的组合态，不再借"下标对不上"凑数。
+    #[test]
+    fn qa_r12_block_removal_renumbers_the_drag_snapshot_and_voids_the_gesture() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.tool = Tool::Select;
+            c.sel = Some([200, 100, 300, 200]);
+            c.areas = vec![[10, 10, 120, 120], [200, 100, 300, 200]];
+            /* 块 A 里的矩形 / 块 B 里的文字 */
+            c.ops
+                .push(Op::Rect([20, 20, 60, 60], 0xFF0000, 3, false));
+            c.ops.push(Op::Text(
+                "B".into(),
+                240,
+                140,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            c.cur_op = Some(1);
+            c.edit_op = Some(1);
+            assert!(c.move_op_begin(1, 250, 150), "前提：文字要能拖着走");
+            assert!(c.op_move_to(1, 320, 210), "前提：拖动生效");
+            let moved = c.ops[1].clone();
+            /* ② 只保留块 B → 块 A 的矩形被剔除，文字落到下标 0 */
+            c.retain_ops_over(&[[200, 100, 300, 200]]);
+            assert_eq!(c.ops.len(), 1, "块 A 里的矩形该被剔除");
+            assert_eq!(c.edit_op, Some(0), "edit_op 必须跟着搬家");
+            assert_eq!(c.cur_op, Some(0), "cur_op 必须跟着搬家");
+            /* R12-B11：快照的下标也搬了（旧 1 → 新 0），手势同时被作废 */
+            assert_eq!(
+                c.move_from.as_ref().map(|(i, _)| *i),
+                Some(0),
+                "`move_from` 的下标必须跟着搬家（旧 1 → 新 0），不许留着过期的那份"
+            );
+            assert!(
+                matches!(c.drag, Drag::None),
+                "块被移除之后「拖本体」手势必须被作废（否则之后每一帧都会拿旧下标去核 edit_op）"
+            );
+            /* 于是这一帧被**手势守卫**拦住（不再靠"下标对不上"碰巧拦住） */
+            assert!(
+                !c.op_move_to(0, 555, 555),
+                "手势作废之后那一帧不许改元素（守卫是 drag == MoveOp(i)，不是下标）"
+            );
+            assert!(
+                c.ops[0] == moved,
+                "搬家之后元素被作废的那一帧挪走了"
+            );
+            /* ③ 收尾（`right_click_rollback` 的 ⑤）：现场必须复位干净 */
+            c.reset_interaction_scene();
+            assert!(c.move_from.is_none(), "移除一块之后「拖动前快照」没清干净");
+            assert!(matches!(c.drag, Drag::None), "移除一块之后手势没复位");
+
+            /* ④ **不许变成死结**：复位之后重新"点中 → 拖"必须照常可用。
+               守卫是 `drag == MoveOp(i)`，只要 `move_op_begin` 会重设手势就没有卡死的可能 ——
+               这里走一遍真实入口把它钉住。 */
+            assert!(c.pick_edit_at(320, 210), "复位之后必须还能点中那条文字");
+            assert!(c.move_op_begin(0, 320, 210), "复位之后必须还能开始拖");
+            assert!(c.op_move_to(0, 370, 260), "复位之后必须真的拖得动（死结检查）");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R12-B11（手势守卫本身，新增）**：`op_move_to` 的第一条守卫要求
+    /// `drag == Drag::MoveOp(i)`，**不是**只核 `edit_op` / `move_from` 的下标。
+    ///
+    /// 构造"下标全合法、但手势已经没了"的组合态（`move_from` 指向 0、`edit_op` 也是 0、
+    /// `drag` 却是 `None`）—— 这正是"块被移除、手势被作废"之后那一帧的样子。
+    /// 只核下标的旧实现会**真的把元素挪走**；现在必须一帧都不许动。
+    /// 末尾再把手势放回去，证明它不是"永久卡死"。
+    #[test]
+    fn qa_r12_op_move_to_requires_the_live_move_op_gesture() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.tool = Tool::Select;
+            c.ops.push(Op::Text(
+                "A".into(),
+                120,
+                140,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            let orig = c.ops[0].clone();
+            c.note_new_op(0);
+            assert!(c.pick_edit_at(124, 170), "前提：点中 A 进可调态");
+            assert!(c.move_op_begin(0, 124, 170), "前提：拖起来");
+            assert!(matches!(c.drag, Drag::MoveOp(0)), "前提：手势是 MoveOp(0)");
+
+            /* 手势被作废，但**下标完全合法** —— 只有手势守卫能拦住这一帧 */
+            c.drag = Drag::None;
+            assert_eq!(c.edit_op, Some(0), "前提：可调态还在");
+            assert_eq!(
+                c.move_from.as_ref().map(|(i, _)| *i),
+                Some(0),
+                "前提：快照下标合法（与 i 一致）"
+            );
+            assert!(
+                !c.op_move_to(0, 555, 555),
+                "没有手势时 op_move_to 必须 false（只核下标会把元素挪走）"
+            );
+            assert!(c.ops[0] == orig, "元素被没有手势的那一帧挪走了");
+
+            /* 手势放回来 → 必须立刻能拖（不许变成"快照还在但永远拖不动"的死结） */
+            c.drag = Drag::MoveOp(0);
+            assert!(c.op_move_to(0, 224, 190), "手势恢复后必须能拖");
+            assert!(c.ops[0] != orig, "手势恢复后位移没生效");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **A3（擦痕版）**：擦痕被剔除后，`cur_op` 不许"顺手"指到搬过来的**别的**元素上。
+    ///
+    /// 这是"过期下标"最坏的形态：`cur_op` 还在、指向的却换成了另一条文字 ——
+    /// 接着用绘制工具点一下，命中的就是那条毫不相干的文字。
+    #[test]
+    fn qa_r12_cur_op_never_survives_a_block_removal_onto_another_element() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.tool = Tool::Eraser;
+            c.sel = Some([200, 100, 300, 200]);
+            c.areas = vec![[10, 10, 120, 120], [200, 100, 300, 200]];
+            c.ops.push(Op::Erase(vec![(20, 20), (60, 60)], 17));
+            c.ops.push(Op::Text(
+                "B".into(),
+                240,
+                140,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            c.cur_op = Some(0);
+            /* 只留块 B → 擦痕被剔除，文字搬到下标 0 */
+            c.retain_ops_over(&[[200, 100, 300, 200]]);
+            assert_eq!(c.ops.len(), 1);
+            assert!(
+                matches!(c.ops[0], Op::Text(..)),
+                "前提：搬过来的是那条文字"
+            );
+            assert_eq!(
+                c.cur_op, None,
+                "擦痕被剔除后 cur_op 必须是 None —— 留着它就会指到搬过来的那条文字上"
+            );
+            assert_eq!(c.edit_op, None, "被剔除的元素不许留着可调态");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **B5（真实链路）+ 精确回滚**：按下 → 5 帧移动 → 松开 = 位置按位移走、
+    /// **正好一条** undo、`Ctrl+Z` 让 op **逐字段**回到拖动前。
+    ///
+    /// 与直接用 `op_move_to` 的区别：这条会穿过 `is_double_click` / `el_act_hit` /
+    /// 浮层 / `pick_edit_at` 的全部门禁 —— 真机上走的就是这条路。
+    #[test]
+    fn qa_r12_real_path_text_drag_is_one_undo_and_restores_the_exact_op() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            c.areas = vec![[0, 0, 600, 400]];
+            c.tool = Tool::Text;
+            c.ops.push(Op::Text(
+                "拖".into(),
+                120,
+                140,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            /* 刚画完这一笔的真实状态：`cur_op` 指向它（`pick_edit_at` 的绘制工具那一支只认 `cur_op`） */
+            c.note_new_op(0);
+            c.render();
+            let orig = c.ops[0].clone();
+            let Op::Text(s0, x0, y0, col0, st0) = orig.clone() else {
+                panic!("op 不是文字");
+            };
+            let (mut c, ()) = with_test_ctx(c, || {
+                /* 按在文字框的**左下**：右上角是可调态的两个浮层按钮（旋转 / 删除） */
+                on_mouse(true, 124, 170);
+                {
+                    let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    let cc = g.as_mut().expect("ctx 还在");
+                    assert!(
+                        matches!(cc.drag, Drag::MoveOp(0)),
+                        "点中文字没进入「拖本体」手势"
+                    );
+                    assert!(cc.move_from.is_some(), "按下时必须记「拖动前快照」");
+                    assert!(cc.el_undo.is_empty(), "按下那一刻不许就写撤销栈");
+                }
+                for (x, y) in [(170, 172), (220, 174), (270, 178), (310, 186), (324, 190)] {
+                    on_move(x, y);
+                    let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    let cc = g.as_mut().expect("ctx 还在");
+                    assert!(
+                        cc.el_undo.is_empty(),
+                        "拖动途中（{x},{y}）就写了撤销栈 —— 一次手势会变成多条历史"
+                    );
+                    assert!(
+                        matches!(cc.drag, Drag::MoveOp(0)),
+                        "拖动途中（{x},{y}）丢了拖拽态"
+                    );
+                }
+                on_mouse(false, 324, 190);
+            });
+            assert_eq!(
+                c.el_undo.len(),
+                1,
+                "一次拖动手势必须正好一条撤销记录（实际 {}）",
+                c.el_undo.len()
+            );
+            assert!(matches!(c.drag, Drag::None), "松手后拖拽态没清");
+            assert!(c.move_from.is_none(), "松手后「拖动前快照」没清");
+            assert!(
+                c.ops[0] == Op::Text(s0.clone(), x0 + 200, y0 + 20, col0, st0.clone()),
+                "松手后的位置必须正好等于按下点的位移（+200,+20）"
+            );
+            c.undo_one();
+            assert!(
+                c.ops[0] == orig,
+                "Ctrl+Z 必须让 op 逐字段回到拖动前"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **B6（真实链路）**：按下就松（0 像素）不许往撤销栈里塞空步骤。
+    #[test]
+    fn qa_r12_real_path_zero_pixel_drag_pushes_no_undo_step() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            c.areas = vec![[0, 0, 600, 400]];
+            c.tool = Tool::Text;
+            c.ops.push(Op::Text(
+                "点".into(),
+                120,
+                140,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            c.note_new_op(0);
+            c.render();
+            let orig = c.ops[0].clone();
+            let (c, ()) = with_test_ctx(c, || {
+                on_mouse(true, 124, 170);
+                {
+                    let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    let cc = g.as_mut().expect("ctx 还在");
+                    assert!(matches!(cc.drag, Drag::MoveOp(0)), "前提：进了拖本体手势");
+                }
+                on_mouse(false, 124, 170);
+            });
+            assert!(
+                c.el_undo.is_empty(),
+                "按一下没拖也进了撤销栈 —— 撤销栈里会攒一堆空步骤"
+            );
+            assert!(c.ops[0] == orig, "0 像素拖动不许动元素");
+            assert!(c.move_from.is_none(), "松手后快照没清");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **B7**：`edit_op` 不是它 / 没进可调态 / 快照已结算时，`op_move_to` 必须 false，
+    /// 而且**任何**元素都不许动（尤其不许动 `edit_op` 指的那个 —— 那是"位移写到另一个
+    /// 元素上"的现场）。
+    #[test]
+    fn qa_r12_op_move_to_refuses_when_the_element_is_not_the_edit_target() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            let st = TextStyle::default();
+            c.ops
+                .push(Op::Text("A".into(), 120, 140, 0xFF0000, st.clone()));
+            c.ops
+                .push(Op::Text("B".into(), 120, 260, 0xFF0000, st.clone()));
+            let a = c.ops[0].clone();
+            c.tool = Tool::Select;
+
+            /* ① 没进可调态、也没开始拖动 */
+            assert!(!c.op_move_to(0, 500, 500), "未开始拖动时 op_move_to 必须 false");
+            assert!(c.ops[0] == a, "未开始拖动时元素动了");
+
+            /* ② 开着拖动，但 edit_op 已经被清/改成别人（Ctrl+Z、删元素之后就是这样） */
+            assert!(c.pick_edit_at(124, 290), "前提：点中 B 进入可调态");
+            assert_eq!(c.edit_op, Some(1));
+            assert!(c.move_op_begin(1, 124, 290), "B 应当可拖");
+            assert!(c.op_move_to(1, 220, 380), "前提：B 自己能拖");
+            c.edit_op = Some(0);
+            let b_now = c.ops[1].clone();
+            assert!(
+                !c.op_move_to(1, 500, 500),
+                "edit_op 不是它时 op_move_to 必须 false"
+            );
+            assert!(c.ops[1] == b_now, "被拒绝之后 B 必须纹丝不动");
+            assert!(c.ops[0] == a, "更不许把位移写到 edit_op 指的那个元素上");
+
+            /* ③ 快照已结算（松过手）后再来一帧 */
+            c.edit_op = Some(1);
+            c.commit_move_op(1);
+            assert!(c.move_from.is_none(), "结算后快照必须清掉");
+            let b_after = c.ops[1].clone();
+            assert!(!c.op_move_to(1, 500, 500), "没有快照时 op_move_to 必须 false");
+            assert!(c.ops[1] == b_after, "没有快照时元素动了");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **B8 / R12-B8b**：元素**比画布还大**时拖动（a）不许 panic，（b）**四个方向**的
+    /// 极限都必须"至少留 1px 在画布内"（`clamp_op_shift` 的 `lo > hi` 那一支）。
+    ///
+    /// (b) 这条曾经是"记录当前行为"的钩子：旧实现 `lo > hi` 时只夹左/上，右/下的位移
+    /// 完全不夹 —— 一条比画布宽的文字往右一拖就整个跑到画布外（看不见、点不到，
+    /// 只能 Ctrl+Z 找回）。修复后这里已翻成**正确断言**，判据与 `clamp_op_shift` 一致：
+    /// `x0 < extent && x0 + len > 0`（"至少 1px 重叠"）。
+    #[test]
+    fn qa_r12_dragging_an_element_wider_than_the_canvas_does_not_panic() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.tool = Tool::Text;
+            c.sel = Some([0, 0, 600, 400]);
+            /* 120 个汉字 × 32px ≈ 3840px：远超 600 的画布宽 */
+            let long = "宽".repeat(120);
+            c.ops.push(Op::Text(
+                long,
+                10,
+                140,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            let r0 = c.op_rect(&c.ops[0]);
+            assert!(
+                r0[2] > c.w,
+                "前提：这条文字要比画布还宽（实际 {} vs 画布 {}）",
+                r0[2],
+                c.w
+            );
+            c.note_new_op(0);
+            assert!(c.pick_edit_at(20, 170), "前提：点中这条超宽文字");
+            assert!(c.move_op_begin(0, 20, 170), "超宽元素也必须能拖");
+
+            /* 往左上远远拖 → 左/上方向同样必须"至少留 1px 在画布内"（R12-B8b） */
+            assert!(c.op_move_to(0, -5000, -5000), "往左上拖必须生效");
+            let r1 = c.op_rect(&c.ops[0]);
+            assert!(
+                r1[0] < c.w && r1[0] + r1[2] > 0,
+                "【R12-B8b】超宽元素往左拖之后必须至少留 1px 在画布内（right={}）：{:?}",
+                r1[0] + r1[2],
+                r1
+            );
+            assert!(
+                r1[1] < c.h && r1[1] + r1[3] > 0,
+                "【R12-B8b】超宽元素往上拖之后必须至少留 1px 在画布内（bottom={}）：{:?}",
+                r1[1] + r1[3],
+                r1
+            );
+
+            /* 往右下远远拖 → 不 panic，且**同样必须留 1px 在画布内** */
+            assert!(c.op_move_to(0, 5000, 5000), "往右下拖必须生效（不许 panic）");
+            let r2 = c.op_rect(&c.ops[0]);
+            assert!(
+                r2[0] < c.w && r2[0] + r2[2] > 0,
+                "【R12-B8b】超宽元素往右拖之后必须至少留 1px 在画布内\
+                 （left={}，画布宽={}）：{:?}",
+                r2[0],
+                c.w,
+                r2
+            );
+            assert!(
+                r2[1] < c.h && r2[1] + r2[3] > 0,
+                "【R12-B8b】超宽元素往下拖之后必须至少留 1px 在画布内\
+                 （top={}，画布高={}）：{:?}",
+                r2[1],
+                c.h,
+                r2
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R12-B8b（纯函数层）**：`len > extent` 时，**四个方向**的极端位移都必须满足
+    /// "至少 1px 重叠"（判据 `x0 < extent && x0 + len > 0`）。
+    ///
+    /// 这条钉的是 `clamp_op_shift` 的 `lo > hi` 那一支 —— 旧实现只夹左/上，往右/下
+    /// 能整条拖出画布（QA 的 B8 用例走 UI，这里直接钉纯函数：失败时不必猜是哪一层）。
+    #[test]
+    fn r12_oversized_element_keeps_one_pixel_inside_in_all_four_directions() {
+        /* 600 宽的画布上一条 3840px 宽的文字，左上角起在 -100（两头都已越界） */
+        let (extent, len, pos) = (600, 3840, -100);
+        assert!(len > extent, "前提：元素必须比画布大（len > extent）");
+        for raw in [-100_000, -5_000, -1, 0, 1, 5_000, 100_000] {
+            let d = clamp_op_shift(raw, pos, len, extent);
+            let x0 = pos + d;
+            assert!(
+                x0 < extent,
+                "raw={} → 左边缘 {} 已经整个跑到画布右边外面",
+                raw,
+                x0
+            );
+            assert!(
+                x0 + len > 0,
+                "raw={} → 右边缘 {} 已经整个跑到画布左边外面",
+                raw,
+                x0 + len
+            );
+        }
+        /* 四个方向的极值各自钉死：极限处**恰好**留 1px */
+        let left = clamp_op_shift(-100_000, 10, 3840, 600);
+        assert_eq!(10 + left + 3840, 1, "往左拖到极限：右边缘应当正好剩 1px");
+        let right = clamp_op_shift(100_000, 10, 3840, 600);
+        assert_eq!(10 + right, 599, "往右拖到极限：左边缘应当正好是「画布宽 - 1」");
+        /* 上 / 下：换成"高 > 画布高"的元素，走的是同一套 clamp，只是另一轴 */
+        let up = clamp_op_shift(-100_000, 20, 500, 400);
+        assert_eq!(20 + up + 500, 1, "往上拖到极限：下边缘应当正好剩 1px");
+        let down = clamp_op_shift(100_000, 20, 500, 400);
+        assert_eq!(20 + down, 399, "往下拖到极限：上边缘应当正好是「画布高 - 1」");
+    }
+
+    /// **R12-B8b 边界**：`len == extent` 时 `lo == hi`（区间退化成一点），必须走
+    /// **严格**分支、不许 panic，且只能落在唯一解上（元素正好铺满画布）。
+    #[test]
+    fn r12_clamp_op_shift_at_exact_canvas_size_pins_the_only_valid_position() {
+        let (extent, len, pos) = (600, 600, 40);
+        assert_eq!(
+            -pos,
+            extent - (pos + len),
+            "前提：len == extent 时 lo 必须等于 hi"
+        );
+        for raw in [-100_000, -1, 0, 1, 100_000] {
+            let d = clamp_op_shift(raw, pos, len, extent);
+            assert_eq!(
+                pos + d,
+                0,
+                "len == extent 时只允许一个位置（铺满画布）：raw={}",
+                raw
+            );
+        }
+    }
+
+    /// **B9**：转过角度的文字拖动之后，`angle` 一字不变、位置按位移走。
+    #[test]
+    fn qa_r12_dragging_a_rotated_text_keeps_the_angle_untouched() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.tool = Tool::Text;
+            let mut st = TextStyle::default();
+            st.angle = 37;
+            c.ops
+                .push(Op::Text("斜".into(), 200, 160, 0xFF0000, st));
+            c.note_new_op(0);
+            assert!(c.pick_edit_at(210, 190), "前提：点中这条旋转文字");
+            assert!(c.move_op_begin(0, 210, 190), "转过角度的文字也要能拖");
+            assert!(c.op_move_to(0, 310, 240), "拖动必须生效（位移 +100,+50）");
+            match text_style_of(&c.ops[0]) {
+                Some(s) => assert_eq!(s.angle, 37, "拖动把角度改了"),
+                None => panic!("拖动把 op 类型改掉了"),
+            }
+            match &c.ops[0] {
+                Op::Text(_, x, y, ..) => {
+                    assert_eq!((*x, *y), (300, 210), "位置没有正好按位移走");
+                }
+                _ => panic!("拖动把 op 类型改掉了"),
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **B10（真实链路）**：拖箭头端点还是拖端点 —— 不许被 R12 的"拖本体"抢走。
+    ///
+    /// 用例先把**冲突**钉住（端点那一点同时也命中箭头本体），所以"谁排在前面"
+    /// 真的决定行为：`el_end_hit` 一旦挪到 `pick_edit_at` 之后，这条立刻红。
+    #[test]
+    fn qa_r12_real_path_arrow_end_handle_still_beats_element_drag() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            c.areas = vec![[0, 0, 600, 400]];
+            c.tool = Tool::Select;
+            c.ops.push(Op::Arrow(
+                (120, 120),
+                (420, 320),
+                0xFF0000,
+                6,
+                EndStyle::None,
+                EndStyle::Arrow,
+                ArrowKind::Solid,
+                ArrowHead::Normal,
+            ));
+            c.edit_op = Some(0);
+            c.cur_op = Some(0);
+            c.render();
+            assert!(c.el_ends[0][2] > 0, "前提：尾把手的几何存在");
+            /* 前提②：同一个点**也**命中箭头本体 —— 顺序确实是 load-bearing 的 */
+            assert!(
+                c.pick_edit_at(120, 120),
+                "前提：端点这一点也会命中箭头本体（否则这条用例锁不住顺序）"
+            );
+            assert_eq!(c.edit_op, Some(0));
+            let (c, ()) = with_test_ctx(c, || {
+                on_mouse(true, 120, 120);
+                let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                let cc = g.as_mut().expect("ctx 还在");
+                assert!(
+                    matches!(cc.drag, Drag::ArrowEnd(0, 0)),
+                    "拖端点被「拖本体」抢走了 —— `el_end_hit` 必须排在 `pick_edit_at` 之前"
+                );
+            });
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **B11（真实链路）**：Select 点图片仍然是 `Drag::MoveImg`（`img0` 记账那套），
+    /// 没有被 R12 的 `MoveOp` 抢走。
+    #[test]
+    fn qa_r12_real_path_select_on_an_image_keeps_the_move_img_gesture() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            c.areas = vec![[0, 0, 600, 400]];
+            c.tool = Tool::Select;
+            c.ops.push(Op::Image(ImgOp {
+                x: 150,
+                y: 150,
+                w: 80,
+                h: 60,
+                px: std::sync::Arc::new(vec![0u8; 80 * 60 * 4]),
+            }));
+            c.render();
+            let (c, ()) = with_test_ctx(c, || {
+                on_mouse(true, 170, 170);
+                let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                let cc = g.as_mut().expect("ctx 还在");
+                assert!(
+                    matches!(cc.drag, Drag::MoveImg(0)),
+                    "Select 点图片必须还是 MoveImg（不许被 MoveOp 抢走）"
+                );
+                assert_eq!(cc.img0, [150, 150, 80, 60], "`img0` 没记上拖动前的位置");
+                assert_eq!(cc.edit_op, Some(0), "图片也要进可调态（虚线框 + Delete 一致）");
+            });
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **B12（真实链路）**：切工具之后 `edit_op` / `cur_op` / `move_from` 全清，
+    /// 再点旧元素不进可调态、拖也拖不动（R6 老语义不许退步）。
+    #[test]
+    fn qa_r12_switching_tool_drops_every_drag_state_and_revives_no_edit() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            c.areas = vec![[0, 0, 600, 400]];
+            c.tool = Tool::Text;
+            c.ops.push(Op::Text(
+                "旧".into(),
+                120,
+                140,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            c.cur_op = Some(0);
+            c.edit_op = Some(0);
+            assert!(c.move_op_begin(0, 124, 170), "前提：先拖起来");
+
+            /* 切工具 = 立刻失去可调性（R6 的唯一门禁） */
+            c.set_tool(Tool::Pen);
+            assert_eq!(c.edit_op, None, "切工具后可调态没清");
+            assert_eq!(c.cur_op, None, "切工具后 `cur_op` 没清");
+            assert!(
+                c.move_from.is_none(),
+                "切工具后「拖动前快照」没清 —— 下一次拖动会拿过期快照算位移"
+            );
+            c.commit_move_op(0);
+            assert!(c.el_undo.is_empty(), "切完工具结算旧手势，不许写撤销栈");
+
+            let before = c.ops[0].clone();
+            let (c, ()) = with_test_ctx(c, || {
+                /* 再点/拖旧元素 → 只能画**新的一笔**，不许进可调态、不许挪旧元素 */
+                on_mouse(true, 124, 170);
+                {
+                    let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    let cc = g.as_mut().expect("ctx 还在");
+                    assert!(
+                        matches!(cc.drag, Drag::Draw),
+                        "切工具后拖旧元素必须变成画新的一笔"
+                    );
+                    assert_eq!(cc.edit_op, None, "切工具后点旧元素又进了可调态");
+                }
+                on_move(220, 260);
+                on_mouse(false, 220, 260);
+            });
+            assert_eq!(c.ops.len(), 2, "应当新画出一条铅笔线");
+            assert!(c.ops[0] == before, "切工具之后旧元素被拖动了");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **B13**：拖动中被 Ctrl+Z —— `op_move_to` 必须自己停手，不许把位移写到**另一个**
+    /// 元素上（下标漂移）。口径同 `arrow_end_to` 的 `edit_op` 守卫。
+    #[test]
+    fn qa_r12_undo_during_a_drag_stops_it_and_shifts_nothing() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            let st = TextStyle::default();
+            c.ops
+                .push(Op::Text("A".into(), 120, 140, 0xFF0000, st.clone()));
+            c.ops
+                .push(Op::Text("B".into(), 120, 260, 0xFF0000, st));
+            let a = c.ops[0].clone();
+            c.cur_op = Some(1);
+            c.edit_op = Some(1);
+            assert!(c.move_op_begin(1, 124, 290), "前提：B 拖起来了");
+            assert!(c.op_move_to(1, 224, 290), "前提：拖动生效");
+
+            /* Ctrl+Z：元素级撤销栈是空的 → 弹掉最后一笔（就是正在被拖的 B） */
+            c.undo_one();
+            assert_eq!(c.ops.len(), 1, "撤销该把 B 弹掉");
+            assert!(c.ops[0] == a, "A 被动过了 —— 位移写到别的元素上了");
+            assert_eq!(c.edit_op, None, "撤销之后必须退出可调态");
+            assert!(c.move_from.is_none(), "撤销之后快照没清");
+
+            /* 这一帧（鼠标还在动）必须自己停手 */
+            assert!(
+                !c.op_move_to(1, 500, 500),
+                "撤销之后 op_move_to 必须停手"
+            );
+            assert!(c.ops[0] == a, "停手之后 A 仍必须纹丝不动");
+            assert!(c.el_undo.is_empty(), "停手之后不许往撤销栈里补写");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **B14（可测的那一半）**：`Drag::MoveOp` 的指针是 `SizeAll`。
+    ///
+    /// `ReleaseCapture` 那两句只能在真窗口里验（测试里 `CUR == 0`，`SetCapture` 根本没发生），
+    /// 所以这里只钉"指针形状"这一半；另见报告里对 16040 / 7087 两处的逐行核对。
+    #[test]
+    fn qa_r12_move_op_gesture_locks_the_cursor_to_size_all() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.drag = Drag::MoveOp(0);
+            assert_eq!(
+                c.cursor_kind_at(300, 200),
+                CursorKind::SizeAll,
+                "拖元素本体时指针必须锁成四向箭头"
+            );
+            c.drag = Drag::None;
+            assert_ne!(
+                c.cursor_kind_at(300, 200),
+                CursorKind::SizeAll,
+                "手势结束之后指针不许继续锁在四向箭头"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R12-B14（第二轮 QA 抓到的 P2）**：拖动中右键移除一块之后，拖拽期间抓的鼠标
+    /// **必须还回去**，且手势 / 快照一起复位。
+    ///
+    /// 现场：`right_click_rollback` → `retain_ops_over`（它把 `drag` 清成 `None`）→
+    /// `reset_interaction_scene`（它的 `ReleaseCapture` 判据带 `drag` 类型，此刻已进不去）
+    /// ⇒ 捕获泄漏：整块屏幕的鼠标仍归覆盖层、别的程序点不动，松手也救不回来
+    /// （`on_mouse` 抬起只在 `Drag::MoveOp(i)` 分支里释放）。
+    /// 只影响"≥2 个块、拖动中按右键"这条路径：1 个块时是 `cancel_session` + 窗口销毁，
+    /// 系统会替我们放掉。
+    ///
+    /// 离屏测试里 `CUR == 0`、`SetCapture` 根本不发生，所以这里靠 `capture_held`
+    /// 这份"抓过没还"的记账来断言（`grab_mouse` 置 true / `release_drag_capture` 置 false）。
+    ///
+    /// 两段：① 直接调 `retain_ops_over`，钉住"**先释放、后清手势**"这一层自己成立
+    /// （不靠后面的 `reset_interaction_scene` 兜）；② 走真实路径 `right_click_rollback`
+    /// 端到端。只回退"顺序"这一层时 ① 必红 —— 这正是上一轮漏掉的那个点。
+    #[test]
+    fn r12_right_click_during_a_drag_releases_the_mouse_capture() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.tool = Tool::Select;
+            /* 两个块：A 里一个矩形、B 里一条文字。右键移除 B 时会剔除 A 里的元素
+               （`retain_ops_over` 才会走到"清 drag"那条分支） */
+            let setup = |c: &mut Ctx| {
+                c.areas = vec![[10, 10, 120, 120], [200, 100, 300, 200]];
+                c.sel = Some([200, 100, 300, 200]);
+                c.ops.clear();
+                c.ops
+                    .push(Op::Rect([20, 20, 60, 60], 0xFF0000, 3, false));
+                c.ops.push(Op::Text(
+                    "B".into(),
+                    240,
+                    140,
+                    0xFF0000,
+                    TextStyle::default(),
+                ));
+                c.cur_op = Some(1);
+                c.edit_op = Some(1);
+                assert!(c.move_op_begin(1, 250, 150), "前提：文字要能拖着走");
+                /* 模拟"按下时抓了鼠标"（离屏测试里 `SetCapture` 不会发生） */
+                c.capture_held = true;
+            };
+
+            /* ① `retain_ops_over` 自己必须先把鼠标放掉，再清手势 */
+            setup(&mut c);
+            c.retain_ops_over(&[[10, 10, 120, 120]]);
+            assert!(
+                !c.capture_held,
+                "`retain_ops_over` 清了手势却没先放掉鼠标捕获（整块屏幕鼠标被我们抢着）"
+            );
+            assert!(matches!(c.drag, Drag::None), "手势必须复位");
+
+            /* ② 真实路径端到端 */
+            setup(&mut c);
+            assert!(c.right_click_rollback(), "还有块剩着，右键应当只移除这一块");
+            assert!(!c.capture_held, "右键移除一块之后鼠标捕获没放掉");
+            assert!(matches!(c.drag, Drag::None), "手势必须复位");
+            assert!(c.move_from.is_none(), "拖动快照必须清掉");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R12-B14（QA 定点复验）**：**正常**拖完一次 `MoveOp`，`capture_held` 必须回到
+    /// false —— 这条把 `grab_mouse` 的置位与抬起那一支的释放**同时**钉住。
+    ///
+    /// 与工程师那条的区别：那条自己 `capture_held = true` 造现场，所以"`grab_mouse`
+    /// 到底有没有置位"它验不到（即使把 `grab_mouse` 里那行删掉，它也照样绿）。
+    /// 这条走**真实链路**：按下之后先断言 `true`（钉置位），松手之后再断言 `false`
+    /// （钉抬起那一支换成了 `release_drag_capture`）。两头都非空洞。
+    #[test]
+    fn qa_r12_capture_accounting_tracks_a_normal_move_op_drag() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            c.areas = vec![[0, 0, 600, 400]];
+            c.tool = Tool::Text;
+            c.ops.push(Op::Text(
+                "拖".into(),
+                120,
+                140,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            c.note_new_op(0);
+            c.render();
+            assert!(!c.capture_held, "前提：会话开局没有抓过鼠标");
+            let (c, ()) = with_test_ctx(c, || {
+                on_mouse(true, 124, 170);
+                {
+                    let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    let cc = g.as_mut().expect("ctx 还在");
+                    assert!(matches!(cc.drag, Drag::MoveOp(0)), "前提：进了拖本体手势");
+                    assert!(
+                        cc.capture_held,
+                        "按下之后 `capture_held` 必须是 true —— `grab_mouse` 的置位丢了？"
+                    );
+                }
+                on_move(220, 180);
+                on_mouse(false, 324, 190);
+            });
+            assert!(
+                !c.capture_held,
+                "正常拖完松手之后 `capture_held` 还是 true —— 抬起那一支没有走 `release_drag_capture`"
+            );
+            assert!(matches!(c.drag, Drag::None), "松手后手势没复位");
+            assert_eq!(c.el_undo.len(), 1, "一次拖动手势仍必须正好一条撤销");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R12-B14（QA 定点复验）**：`Drag::ArrowEnd` 正常松手之后同样必须清零记账。
+    ///
+    /// ⚠ 记一笔**记账的缺口**（P3，见报告）：端点按下走的是 `on_mouse` 里的**内联**
+    /// `SetCapture`（不走 `grab_mouse`），所以那一刻 `capture_held` 其实**没有**置位
+    /// —— 只断言"松手后为 false"在这条路上是**空的**（它一开始就是 false）。
+    /// 所以这里手动置 true 来模拟"真的抓过"，好让"抬起那一支有没有走
+    /// `release_drag_capture`"变成可断言的：换回裸 `ReleaseCapture()` 时这条必红。
+    #[test]
+    fn qa_r12_capture_accounting_returns_to_false_after_a_normal_arrow_end_drag() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            c.areas = vec![[0, 0, 600, 400]];
+            c.tool = Tool::Select;
+            c.ops.push(Op::Arrow(
+                (120, 120),
+                (420, 320),
+                0xFF0000,
+                6,
+                EndStyle::None,
+                EndStyle::Arrow,
+                ArrowKind::Solid,
+                ArrowHead::Normal,
+            ));
+            c.edit_op = Some(0);
+            c.cur_op = Some(0);
+            c.render();
+            assert!(c.el_ends[0][2] > 0, "前提：尾把手几何存在");
+            let (c, ()) = with_test_ctx(c, || {
+                on_mouse(true, 120, 120);
+                {
+                    let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    let cc = g.as_mut().expect("ctx 还在");
+                    assert!(matches!(cc.drag, Drag::ArrowEnd(0, 0)), "前提：拖的是端点");
+                    /* 端点那一支不走 `grab_mouse`（见上面注释的记账缺口）→ 手动造现场 */
+                    cc.capture_held = true;
+                }
+                on_mouse(false, 200, 200);
+            });
+            assert!(
+                !c.capture_held,
+                "端点拖拽松手之后记账还是 true —— 抬起那一支没有走 `release_drag_capture`"
+            );
+            assert!(c.end_before.is_none(), "端点拖拽松手后「拖动前快照」没清");
+            assert!(matches!(c.drag, Drag::None), "松手后手势没复位");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R12-B14（QA 定点复验）**：`release_drag_capture` 的**幂等性**与**不误放**。
+    ///
+    /// 三条：① 从没抓过鼠标时反复调 —— 不 panic、不脏记账、**不碰 `drag`**（清手势是
+    /// 调用方的事，helper 代劳会把"顺序"这条约束藏起来）；② 记账为 true 时放掉并清零；
+    /// ③ 从不抓鼠标的手势（`Resize` / `MoveSel` / `Draw`）走 `reset_interaction_scene`：
+    /// 判据里多了 `capture_held` 之后，现场复位的老行为一个字都不许变。
+    #[test]
+    fn qa_r12_release_drag_capture_is_idempotent_and_leaves_the_drag_alone() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+
+            /* ① 没抓过：幂等，且不许代清手势 */
+            c.drag = Drag::MoveSel;
+            assert!(!c.capture_held, "前提：没抓过鼠标");
+            c.release_drag_capture();
+            c.release_drag_capture();
+            c.release_drag_capture();
+            assert!(!c.capture_held, "空放之后记账必须还是 false");
+            assert!(
+                matches!(c.drag, Drag::MoveSel),
+                "helper 不许把别人的手势清掉（清手势是调用方的事）"
+            );
+
+            /* ② 抓过：放掉 + 清零，同样不碰手势 */
+            c.capture_held = true;
+            c.release_drag_capture();
+            assert!(!c.capture_held, "抓过的必须还回去并清零记账");
+            assert!(
+                matches!(c.drag, Drag::MoveSel),
+                "helper 清手势了 —— 顺序约束会被藏起来"
+            );
+
+            /* ③ 从不抓鼠标的手势走 `reset_interaction_scene`：老现场复位行为不变 */
+            c.sel = Some([0, 0, 600, 400]);
+            c.sel_op = Some(0);
+            c.preview = Some(Op::Rect([10, 10, 20, 20], 0xFF0000, 1, false));
+            c.pts = vec![(1, 2)];
+            c.moved = true;
+            c.slider_drag = true;
+            c.drag = Drag::Resize(3);
+            c.reset_interaction_scene();
+            assert!(
+                !c.capture_held,
+                "没抓过鼠标的手势不许把记账弄脏"
+            );
+            assert!(matches!(c.drag, Drag::None), "手势没复位");
+            assert!(c.sel_op.is_none() && c.preview.is_none() && c.pts.is_empty());
+            assert!(!c.moved && !c.slider_drag, "按下态 / 滑块态没复位");
+            assert_eq!(
+                c.sel,
+                Some([0, 0, 600, 400]),
+                "`reset_interaction_scene` 不动选区（老语义，不许因为这轮改动变）"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **真机风险记录（不是回归锁，报告里写作 P2-1）**：
+    /// "点中 → 再按住拖"的第二下若落在**系统双击窗口**内，会被 R11 的
+    /// 「双击文字 = 行内编辑」抢走（那一支排在 `pick_edit_at` **之前**并直接 return）。
+    ///
+    /// 这条**只钉判定**、不钉动作（`reedit_text` 要开真 EDIT 窗口，测试里造不出来）：
+    /// owner 报的需求 2 原话是"点中一个已画出的元素进入可调态后，能把它拖到任意位置"，
+    /// 而"点一下再拖"正是最容易落进这个窗口的操作序列。
+    #[test]
+    fn qa_r12_second_press_within_the_double_click_window_turns_into_inline_edit() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.ops.push(Op::Text(
+                "字".into(),
+                120,
+                140,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            /* 第一击（R12 起单点就会进可调态）已经把它选中 */
+            c.cur_op = Some(0);
+            c.edit_op = Some(0);
+            c.note_click(124, 170);
+            /* 用**同一个坐标**判：测试进程里 `GetSystemMetrics(SM_*DOUBLECLICK)` 可能返回 0
+               （被 `.max(1)` 兜成 1px），真机上这个阈值是 4px 左右 —— 但"点在同一处"
+               两边都成立，判定结论一致。 */
+            assert!(
+                c.is_double_click(124, 170),
+                "同一处的第二击应当落在系统双击窗口内"
+            );
+            assert_eq!(
+                c.text_double_click(),
+                Some(TextDbl::Edit(0)),
+                "这一击会被判成「双击文字 → 行内编辑」，于是 on_mouse 在到达 pick_edit_at 之前就 return"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// "点元素进可调态"只在**当前工具 + 当前元素**时成立；切工具立刻失效。
+    #[test]
+    fn second_edit_is_gated_by_tool_and_current_op() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            c.sel = Some([0, 0, 400, 300]);
+            c.tool = Tool::Rect;
+            c.shape = Tool::Rect;
+
+            /* 画一个矩形（模拟一次落库） */
+            c.ops.push(Op::Rect([20, 20, 100, 60], 0xFF0000, 3, false));
+            c.note_new_op(0);
+
+            /* ① 当前工具 + 点在它身上 → 进可调态 */
+            assert!(c.pick_edit_at(60, 40), "点中刚画的矩形必须进可调态");
+            assert_eq!(c.edit_op, Some(0));
+
+            /* ② 改属性 → 改的是这个元素，不是新画一个 */
+            c.color = 0x00FF00;
+            c.width = 8;
+            c.sync_edit_style();
+            assert_eq!(c.ops.len(), 1, "改属性不许新建 op");
+            match &c.ops[0] {
+                Op::Rect(_, col, w, _) => {
+                    assert_eq!(*col, 0x00FF00);
+                    assert_eq!(*w, 8);
+                }
+                _ => panic!("op 类型被改掉了"),
+            }
+
+            /* ③ **切工具 → 立刻失去可调性**（owner：切换工具后就不可再次操作） */
+            c.set_tool(Tool::Ellipse);
+            assert_eq!(c.edit_op, None, "切工具后不许留着可调态");
+            assert_eq!(c.cur_op, None, "切工具后'当前元素'必须清掉");
+            assert!(!c.pick_edit_at(60, 40), "切工具之后点旧元素不许再进可调态");
+
+            /* ④ 切回来也不行（`cur_op` 已经清空，旧元素与当前会话无关了） */
+            c.set_tool(Tool::Rect);
+            assert!(!c.pick_edit_at(60, 40), "切回原工具也不许复活旧元素");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 删除选中元素：进撤销栈，Ctrl+Z 能回来（owner 明确要求）。
+    #[test]
+    fn delete_selected_element_is_undoable() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            c.sel = Some([0, 0, 400, 300]);
+            c.tool = Tool::Text;
+            c.ops.push(Op::Text(
+                "一".into(),
+                20,
+                40,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            c.ops.push(Op::Text(
+                "二".into(),
+                20,
+                90,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            c.note_new_op(1);
+            /* "二" 的落点在 (20, 90)，外框 = [20, 90, w, 42]（size = 32）
+               → 点 (22, 100) 落在里面 */
+            assert!(c.pick_edit_at(22, 100), "点中第二条文字必须命中");
+            assert!(c.delete_edit_op(), "可调态下删除必须生效");
+            assert_eq!(c.ops.len(), 1, "只删这一个");
+            assert_eq!(c.edit_op, None, "删完就没有可调态元素了");
+            /* Ctrl+Z：元素级撤销 → 插回原位 */
+            c.undo_one();
+            assert_eq!(c.ops.len(), 2, "撤销必须把它放回来");
+            match &c.ops[1] {
+                Op::Text(s, ..) => assert_eq!(s, "二"),
+                _ => panic!("还原的不是被删的那条文字"),
+            }
+            /* 再 Ctrl+Y：又删掉 */
+            c.redo_one();
+            assert_eq!(c.ops.len(), 1);
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== AM-0007 · R3：F1 重截 / 右键一次取消 ==================== */
+
+    /// F1：回到"框选态"（清选区 + 清标注），**覆盖层不退出**。
+    #[test]
+    fn f1_restarts_selection_without_leaving_the_overlay() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            c.sel = Some([10, 10, 200, 100]);
+            c.areas = vec![[10, 10, 200, 100]];
+            c.ops.push(Op::Rect([20, 20, 50, 40], 0xFF0000, 3, false));
+            c.redo.push(Op::Rect([1, 1, 2, 2], 0xFF0000, 3, false));
+            c.note_new_op(0);
+            c.edit_op = Some(0);
+            c.restart_snip();
+            assert!(c.done.is_none(), "F1 是'重来'，不是'取消'");
+            assert!(c.sel.is_none(), "选区必须清掉（回到框选态）");
+            assert!(c.areas.is_empty(), "块集合也要清");
+            assert!(c.ops.is_empty(), "标注必须清掉");
+            assert!(c.redo.is_empty(), "重做栈也要清");
+            assert_eq!(c.tool, Tool::Select, "回到选择（框选）态");
+            assert_eq!(c.cur_op, None);
+            assert_eq!(c.edit_op, None);
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== R11-1：右键 = 移除当前块（恢复 0.6.8） ==================== */
+
+    /// 右键 = **移除当前块**（0.6.8 语义），不是"一次取消到底"。
+    ///
+    /// **原期望**（AM-0007 · R3）：右键 = 一次取消到底 ——
+    /// `done.action == "cancel"` 且 `areas.len()` 仍为 2（当时明写"右键不许改成'删掉当前块'"）。
+    ///
+    /// **新期望**（R11-1，owner：「右键回退不对，要和老版本 0.6.8 版本一样的」）：
+    /// 有选区时右键**移除当前块**，其余块留着继续调（工具条不许闪掉）；
+    /// 块全没了才退到底。
+    ///
+    /// **为什么**：AM-0007 · R3 的"一次退到底"是 owner 当时拍板的口径，
+    /// 这一轮 owner 明确说那条**不对**、要回到 0.6.8 的**逐块回退**。
+    /// 两者是两种不同的产品语义（"一键全退" vs "一块一块退"），不是同一行为的两种写法，
+    /// 所以这条断言必须连同名字一起改掉 —— 留着旧名会让下一个人以为语义没变。
+    #[test]
+    fn right_click_removes_the_current_block_and_keeps_the_rest() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            /* 多框选现场：两块 + 每块各一条标注 */
+            let a = [10, 10, 100, 100];
+            let b = [200, 50, 100, 100];
+            c.sel = Some(a);
+            c.areas = vec![a, b];
+            c.ops.push(Op::Rect([20, 20, 40, 40], 0xFF0000, 3, false));
+            c.ops.push(Op::Rect([220, 60, 40, 40], 0x00FF00, 3, false));
+            c.right_click_rollback();
+            /* ① 当前块没了，另一个块还在 */
+            assert_eq!(c.areas.len(), 1, "右键必须只移除当前块");
+            assert_eq!(c.areas[0], b, "剩下的必须是另一个块");
+            /* ② 活动块落到剩下的块上 —— 工具条不许闪掉 */
+            assert_eq!(c.sel, Some(b), "活动块必须落到剩下的块");
+            /* ③ 只属于被删块的标注被剔掉，另一块的标注留着 */
+            assert_eq!(c.ops.len(), 1, "只属于被删块的标注必须被剔掉");
+            /* ④ 会话还在（没有 done） */
+            assert!(c.done.is_none(), "还有块就不许退到底");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 右键删掉**最后一块** → 块全没了 → 一次退到底（0.6.8 的 `areas.is_empty()` 那一档）。
+    #[test]
+    fn right_click_on_the_last_block_cancels_the_session() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            let a = [10, 10, 100, 100];
+            let b = [200, 50, 100, 100];
+            c.sel = Some(a);
+            c.areas = vec![a, b];
+            c.ops.push(Op::Rect([20, 20, 40, 40], 0xFF0000, 3, false));
+            c.ops.push(Op::Rect([220, 60, 40, 40], 0x00FF00, 3, false));
+            c.right_click_rollback();
+            assert_eq!(c.areas.len(), 1, "第一记右键只删一块");
+            assert!(c.done.is_none(), "还有块不许退到底");
+            /* 第二记右键：只剩一块了 → 删掉它 → 块全没 → 退到底 */
+            c.right_click_rollback();
+            assert!(c.areas.is_empty(), "最后一块也必须被移除");
+            let done = c.done.as_ref().expect("块全没了必须退到底");
+            assert_eq!(done.action, "cancel", "退到底 = cancel");
+            assert!(c.ops.is_empty(), "块全没了，标注不许留着");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **没有选区**时右键 = 一次退到底（0.6.8 的 `else` 那一档）。
+    #[test]
+    fn right_click_without_a_selection_cancels_the_session() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            c.sel = None;
+            c.areas = Vec::new();
+            c.right_click_rollback();
+            let done = c.done.as_ref().expect("没有选区时右键必须退到底");
+            assert_eq!(done.action, "cancel", "没选区 = 取消整场");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **跨块的笔迹必须活下来**（0.6.8 的 bbox 判据，不是"逐点都在选区里"）。
+    ///
+    /// 这一条是本轮最容易写错的地方：判据若改成"删掉选区里的所有 op"，
+    /// 这条横跨两块的线会被整条删掉 —— 用户看到的是"明明只删了一块，
+    /// 另一块里的半截线也没了"。
+    #[test]
+    fn a_stroke_spanning_two_blocks_survives_one_block_removal() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            let a = [10, 10, 100, 100];
+            let b = [200, 50, 100, 100];
+            c.sel = Some(a);
+            c.areas = vec![a, b];
+            /* 一笔从 A 拉到 B 的长线：包围盒横跨两块 */
+            c.ops.push(Op::Pen(vec![(20, 20), (120, 30), (250, 80)], 0xFF0000, 3));
+            c.right_click_rollback();
+            assert_eq!(c.areas.len(), 1, "只移除当前块");
+            assert_eq!(c.ops.len(), 1, "跨块的笔迹必须活下来（0.6.8 的 bbox 判据）");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 对照组：**整条都在被删块里**的笔迹必须被删掉（bbox 判据的另一面）。
+    #[test]
+    fn a_stroke_entirely_inside_the_removed_block_is_deleted() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            let a = [10, 10, 100, 100];
+            let b = [200, 50, 100, 100];
+            c.sel = Some(a);
+            c.areas = vec![a, b];
+            c.ops.push(Op::Pen(vec![(20, 20), (40, 40), (60, 30)], 0xFF0000, 3));
+            c.right_click_rollback();
+            assert_eq!(c.areas.len(), 1, "只移除当前块");
+            assert!(c.ops.is_empty(), "整条都在被删块里的笔迹必须被删掉");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 右键移除块时**所有浮层一起收掉**（下拉 / 取色面板 / 主菜单 / 「更多」/ 二级面板）。
+    #[test]
+    fn right_click_closes_every_overlay() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            let a = [10, 10, 100, 100];
+            let b = [200, 50, 100, 100];
+            c.sel = Some(a);
+            c.areas = vec![a, b];
+            c.drop = Some(DropKind::Font);
+            c.drop_hover = Some(2);
+            c.color_open = true;
+            c.color_drag = Some(ColorPart::Hue);
+            c.menu_open = true;
+            c.menu_hover = Some(1);
+            c.more_open = true;
+            c.more_row = Some(0);
+            c.more_hover = true;
+            c.sub_open = Some(0);
+            c.sub_hover = Some(1);
+            c.right_click_rollback();
+            assert!(c.drop.is_none(), "下拉必须收掉");
+            assert!(c.drop_hover.is_none(), "下拉悬停必须清掉");
+            assert!(!c.color_open, "取色面板必须收掉");
+            assert!(c.color_drag.is_none(), "取色拖拽必须停掉");
+            assert!(!c.menu_open, "主菜单必须收掉");
+            assert!(c.menu_hover.is_none(), "主菜单悬停必须清掉");
+            assert!(!c.more_open, "「更多」面板必须收掉");
+            assert!(c.more_row.is_none(), "「更多」选中行必须清掉");
+            assert!(!c.more_hover, "「更多」悬停必须清掉");
+            assert!(c.sub_open.is_none(), "二级面板必须收掉");
+            assert!(c.sub_hover.is_none(), "二级面板悬停必须清掉");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R11-5.3：右键移除块之后，上一块留下的交互现场必须**全部复位**。
+    #[test]
+    fn right_click_resets_the_interaction_scene() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            let a = [10, 10, 100, 100];
+            let b = [200, 50, 100, 100];
+            c.sel = Some(a);
+            c.areas = vec![a, b];
+            /* 假装上一块留下了全套现场 */
+            c.hover = Some(3);
+            c.press = Some(3);
+            c.drag = Drag::MoveSel;
+            c.win_hit = Some([0, 0, 100, 100]);
+            c.press_win = Some([0, 0, 100, 100]);
+            c.sel_op = Some(0);
+            c.preview = Some(Op::Rect([0, 0, 10, 10], 0xFF0000, 3, false));
+            c.moved = true;
+            c.right_click_rollback();
+            assert_eq!(c.hover, None, "主条悬停必须复位");
+            assert_eq!(c.press, None, "主条按下态必须复位");
+            assert!(c.drag == Drag::None, "手势必须复位");
+            assert_eq!(c.win_hit, None, "窗口识别高亮必须复位");
+            assert_eq!(c.press_win, None, "按下时抓的窗口候选必须复位");
+            assert_eq!(c.sel_op, None, "选中的图片必须复位");
+            assert!(c.preview.is_none(), "拖拽预览必须复位");
+            assert!(!c.moved, "拖拽标记必须复位");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== AM-0007 · R5：输入态黑边黑光标 ==================== */
+
+    /// 插入符恒为黑色，且与"用户选的标注色"无关；边框色也是黑系。
+    #[test]
+    fn edit_caret_is_always_black() {
+        assert_eq!(EDIT_CARET_INK, 0x000000, "R5：插入符必须固定黑色");
+        let px = caret_pixels(EDIT_CARET_INK, 16);
+        assert_eq!(px.len(), 16 * 4);
+        for p in px.chunks_exact(4) {
+            assert_eq!((p[0], p[1], p[2], p[3]), (0, 0, 0, 255), "插入符像素不是纯黑");
+        }
+        /* 边框也要是黑系（R5：输入态 = 黑边 + 黑光标）。
+           允许不是纯黑（深色主题下 1A1A1A 更耐看），但必须"明显是黑" */
+        let (r, g, b) = (
+            (EDIT_BORDER_INK >> 16) & 0xFF,
+            (EDIT_BORDER_INK >> 8) & 0xFF,
+            EDIT_BORDER_INK & 0xFF,
+        );
+        assert!(r < 0x40 && g < 0x40 && b < 0x40, "输入框边框不是黑色：{EDIT_BORDER_INK:06X}");
+        /* 反过来钉一句"提交后的字形仍用用户色"：这条不许被上面的改动带坏 */
+        let st = TextStyle::default();
+        let op = Op::Text("x".into(), 0, 0, 0x2E7D32, st);
+        match op {
+            Op::Text(_, _, _, c, _) => assert_eq!(c, 0x2E7D32, "字形颜色必须还是用户选的色"),
+            _ => unreachable!(),
+        }
+    }
+
+    /* ==================== AM-0007 · R7：快捷键面板 ==================== */
+
+    /// 面板上写的键 == 代码里真能按的键（至少本轮新增的 5 条要一条不少）。
+    #[test]
+    fn keys_panel_lists_every_new_shortcut() {
+        let has = |cap: &str, desc: &str| {
+            KEYS_ROWS
+                .iter()
+                .any(|(keys, d, _)| keys.contains(&cap) && d.contains(desc))
+        };
+        assert!(has("F1", "重新截图"), "面板缺 F1 重新截图");
+        assert!(has("右键", "移除当前块"), "面板缺 右键移除当前块");
+        assert!(has("A", "描边"), "面板缺 A 描边/填充");
+        assert!(has("R", "旋转"), "面板缺 Ctrl+R 旋转文本框");
+        assert!(has("Del", "删除"), "面板缺 Del 删除选中元素");
+        /* R11-1：右键语义回到 0.6.8 的"移除当前块"，
+           AM-0007 · R3 那句"一次退到底"是 owner 这一轮明确推翻的口径，
+           面板不许再写着它（面板写着与代码不同的行为 = 坑 #46）。 */
+        assert!(
+            !KEYS_ROWS.iter().any(|(_, _, extra)| extra.contains("一次退到底")),
+            "右键语义已经回到 0.6.8 的'移除当前块'，面板不许再写'一次退到底'"
+        );
+        /* 反过来钉一句：面板必须把"没选区 = 取消"这半句也写出来（那是另一档行为） */
+        assert!(
+            KEYS_ROWS
+                .iter()
+                .any(|(keys, d, _)| keys.contains(&"右键") && d.contains("取消")),
+            "右键的'没有选区就取消'那一档必须在面板上写出来"
+        );
+    }
+
+    /// 面板高度永远跟着行数走（行数扩到 12 之后第 12 行不许被切掉）。
+    #[test]
+    fn keys_panel_height_follows_row_count() {
+        assert!(KEYS_ROWS.len() >= 12, "本轮新增 5 条，行数必须 ≥ 12");
+        assert_eq!(keys_panel_h(KEYS_ROWS.len()), 24 + 24 * KEYS_ROWS.len() as i32);
+        /* 面板必须放得下最后一行：底边不许超出面板矩形 */
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            c.keys = [0; 4];
+            c.render();
+            assert!(c.keys[2] > 0, "快捷键面板没画出来");
+            assert_eq!(
+                c.keys[3],
+                keys_panel_h(KEYS_ROWS.len()),
+                "面板高度与行数脱钩了"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+
+    /// 橡皮擦必须是"还原冻结帧"，不是"删 op"。
     /// 三条判据：① 半径内恢复成 base 原样；② 半径外仍是标注色；
     /// ③ **选区块外**不许被擦亮（那里是压暗层，还原 base 会擦出一个亮洞）。
     #[test]
@@ -14310,6 +20436,9 @@ mod bar_preview {
                 bold: true,
                 italic: true,
                 family: FONTS[1],
+                /* AM-0007：两态默认取"填充字 + 不旋转"（= 改造前的观感） */
+                stroke: false,
+                angle: 0,
             };
             let tb = Op::Text("测试".into(), 240, 180, 0xFFFFFF, st).bbox();
             assert!(tb[2] > 0, "文字包围盒宽度必须是正的");
@@ -14340,14 +20469,18 @@ mod bar_preview {
 
             /* 箭头必须保留拖动方向：从右下拖到左上，终点就是左上。
                owner ③ 起 op 里多了 (head, tail) 两个端点样式，默认必须是
-               「头=无 / 尾=箭头」—— 那正是 0.6.11 画出来的样子。 */
+               「头=无 / 尾=箭头」—— 那正是 0.6.11 画出来的样子。
+               R8 又多了一个 `kind`（实心 / 线框），默认实心。 */
             c.tool = Tool::Arrow;
             match c.make_op((300, 250), (100, 60), &[]) {
-                Some(Op::Arrow(p0, p1, _, _, head, tail)) => {
+                Some(Op::Arrow(p0, p1, _, _, head, tail, kind, head_size)) => {
                     assert_eq!(p0, (300, 250));
                     assert_eq!(p1, (100, 60), "箭头方向不能被 norm4 吃掉");
                     assert_eq!(head, EndStyle::None, "默认头必须是「无」（0.6.11 的样子）");
                     assert_eq!(tail, EndStyle::Arrow, "默认尾必须是箭头");
+                    assert_eq!(kind, ArrowKind::Solid, "默认类型必须是实心（= 改造前的样子）");
+                    /* R10：默认头部档 = 中（= 改造前的头长） */
+                    assert_eq!(head_size, ArrowHead::Normal, "默认头部档必须是「中」");
                 }
                 _ => panic!("箭头没生成 Op::Arrow"),
             }
@@ -14807,7 +20940,8 @@ mod bar_preview {
             let bw = bar_total_w();
             c.bar = [(1400 - bw) / 2, 300, bw, BAR_H];
 
-            /* 实拍口径的格数：形状 8、箭头 7、铅笔 4、荧光笔 5、马赛克 6、文字 8、橡皮 2 */
+            /* 实拍口径的格数：形状 8、箭头 7→8（R9 加第三种）→**7**（R10 三格并成一格下拉
+               再补一格头部大小档，净 −1）、铅笔 4、荧光笔 5、马赛克 6、文字 8、橡皮 2 */
             for (t, want_n) in [
                 (Tool::Rect, 8usize),
                 (Tool::Arrow, 7),
@@ -15471,13 +21605,19 @@ mod bar_preview {
             assert_eq!(c.width, w0 + 1);
             c.menu_open = false;
 
-            /* ④-b 字体下拉展开 */
+            /* ④-b 字体下拉展开：滚轮 = **滚列表**（AM-0007 · R1），绝不串到线宽/强度/字号 */
+            c.fonts = vec![
+                "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10", "A11", "A12",
+            ];
             c.drop = Some(DropKind::Font);
             c.drop_rect = [200, 560, 180, 200];
+            c.drop_scroll = 0;
             let s0 = snap(&c);
-            assert!(!c.wheel_at(240, 600, 1, false), "下拉上滚轮必须被吃掉");
+            c.wheel_at(240, 600, 1, false);
             assert_eq!(snap(&c), s0, "下拉上串台了");
+            assert!(c.drop_scroll >= 1, "下拉上滚轮必须滚列表（R1）");
             c.drop = None;
+            c.drop_scroll = 0;
 
             /* ④-c 二级面板展开 */
             c.sub_open = Some(0);
@@ -17654,8 +23794,16 @@ mod icon_tests {
     fn icon_parts_and_fill_alpha_are_within_rules() {
         assert_eq!(
             ICONS.len(),
-            33,
-            "30 条原有 + saveas + eraser + more；不许顺手再加"
+            35,
+            "33 条原有 + rotate + trash（AM-0007 · R4 的两个文本框操作按钮）；不许顺手再加"
+        );
+        assert!(
+            ICONS.iter().any(|(n, _)| *n == "rotate"),
+            "「旋转文本框」要有自己的图标（开口圆环 + 箭头）"
+        );
+        assert!(
+            ICONS.iter().any(|(n, _)| *n == "trash"),
+            "「删除文本框」要有自己的图标（垃圾桶，与 close/eraser 都不同形）"
         );
         assert!(
             ICONS.iter().any(|(n, _)| *n == "eraser"),
@@ -18478,8 +24626,8 @@ mod b4_tests {
             let second = c.make_op((100, 140), (200, 140), &[]).expect("箭头要生成 op");
             match (&first, &second) {
                 (
-                    Op::Arrow(_, _, _, _, h1, t1),
-                    Op::Arrow(_, _, _, _, h2, t2),
+                    Op::Arrow(_, _, _, _, h1, t1, _, _),
+                    Op::Arrow(_, _, _, _, h2, t2, _, _),
                 ) => {
                     assert_eq!((*h1, *t1), (EndStyle::None, EndStyle::Arrow), "第一条的头尾被后来的样式改了");
                     assert_eq!((*h2, *t2), (EndStyle::Round, EndStyle::Square), "第二条没吃到当前样式");
@@ -18492,7 +24640,7 @@ mod b4_tests {
             c.arrow_tail = EndStyle::None;
             let both_none = c.make_op((100, 180), (200, 180), &[]).expect("箭头要生成 op");
             match both_none {
-                Op::Arrow(p0, p1, _, _, h, t) => {
+                Op::Arrow(p0, p1, _, _, h, t, _, _) => {
                     assert_eq!(p0, (100, 180));
                     assert_eq!(p1, (200, 180));
                     assert!(end_shape(p1, (100.0, 0.0), 3, t).is_none(), "尾「无」不该画装饰");
@@ -18503,6 +24651,192 @@ mod b4_tests {
 
             DeleteDC(c.mem);
             DeleteObject(bmp);
+        }
+    }
+
+    /* ================= AM-0007 · R8：箭头两类型（线框 / 实心） =================
+
+       owner：「在箭头处加入这两个类型的箭头（这个箭头只能有一个方向的箭头，
+       不能两个方向有箭头，你要注意）…并且这两个面积要一致」。
+
+       四条判据分开钉：① 两格同宽同高；② 两型都只有一头有装饰（数据层）；
+       ③ 画出来起点那一侧真的干净（像素层）；④ 线框轮廓的几何（纯函数层）。 */
+
+    /// R8-① 箭头那两格**几何不重叠、宽度符合各自用途**。
+    ///
+    /// ⚠️ **R10 改了这条的判据（需求必然）**：R8/R9 时是"三格等宽 40"，
+    /// 现在（owner：「可以用下拉框来让用户选择」）变成
+    /// **样式下拉格（`ARROW_CELL_W` = 46，图标 + ▾）+ 头部大小格（`BTN_W` = 40）**。
+    /// 原期望 `ArrowStyle(0)`/`ArrowStyle(1)` 都等于 `BTN_W` 已表达不了新画面：
+    /// 样式格里有 ▾ 要占位，压到 40 会把图标挤成 14px，三种样式分不出来。
+    #[test]
+    fn arrow_type_cells_are_equal_size() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 700, Palette::dark());
+            c.sel = Some([40, 40, 500, 300]);
+            c.tool = Tool::Arrow;
+            /* 主条宽度随便给（`subbar_layout` 只用它的 x/y/h）；这里不引 `bar_preview`
+               那个模块私有的 `bar_total_w`，避免把两个测试模块耦在一起 */
+            c.bar = [200, 260, 900, BAR_H];
+            c.subbar_layout();
+            let (items, _) = c.subbar_items();
+            let a = items
+                .iter()
+                .find(|(k, _)| *k == SubKind::ArrowStyle)
+                .expect("缺「箭头样式」下拉格")
+                .1;
+            let b = items
+                .iter()
+                .find(|(k, _)| *k == SubKind::ArrowHead)
+                .expect("缺「箭头头部」那格")
+                .1;
+            assert_eq!(a[2], ARROW_CELL_W, "样式下拉格宽必须 = ARROW_CELL_W（图标 + ▾）");
+            assert_eq!(b[2], BTN_W, "头部大小格宽必须 = 主条步长（三个示意三角按它排）");
+            assert_eq!(a[3], b[3], "两格必须同高（{a:?} vs {b:?}）");
+            assert!(a[0] + a[2] <= b[0], "两格重叠了：{a:?} / {b:?}");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R8-② **只有一头有箭头**（数据层）：`ArrowKind::ends()` 是唯一来源，
+    /// 选类型时必须把残留的圆头 / 平头一并收掉。
+    ///
+    /// **R11-2 改了期望值（终点那一端）**：终点不再是恒定的 `Arrow` ——
+    /// 新增的三型把终点换成自己的装饰（圆头 = `Round` / 平头 = `Square` / 直线 = `None`）。
+    /// **没改的那半条（起点那一端）**：`ends().0` 对**六型**恒为 `None` ——
+    /// "只有终点有装饰、起点永远干净"这条硬约束一个字没松。
+    #[test]
+    fn arrow_types_only_decorate_one_end() {
+        /* 终点那一端逐型断言（R11-2 的六型表，一型一条） */
+        assert_eq!(ArrowKind::Solid.ends(), (EndStyle::None, EndStyle::Arrow));
+        assert_eq!(ArrowKind::Outline.ends(), (EndStyle::None, EndStyle::Arrow));
+        assert_eq!(ArrowKind::Open.ends(), (EndStyle::None, EndStyle::Arrow));
+        assert_eq!(ArrowKind::Round.ends(), (EndStyle::None, EndStyle::Round));
+        assert_eq!(ArrowKind::Flat.ends(), (EndStyle::None, EndStyle::Square));
+        assert_eq!(ArrowKind::Straight.ends(), (EndStyle::None, EndStyle::None));
+        for k in ArrowKind::ALL {
+            assert_eq!(
+                k.ends().0,
+                EndStyle::None,
+                "{k:?}：起点那一端必须什么都没有"
+            );
+            assert!(!k.label().is_empty(), "{k:?} 没有标签");
+        }
+        unsafe {
+            let (mut c, bmp) = wheel_ctx();
+            c.tool = Tool::Arrow;
+            for k in ArrowKind::ALL {
+                /* 先把两端弄脏（模拟老状态里被循环成圆头 / 平头） */
+                c.arrow_head = EndStyle::Round;
+                c.arrow_tail = EndStyle::Square;
+                c.set_arrow_kind(k);
+                assert_eq!(c.arrow_kind, k, "类型没写进 Ctx");
+                assert_eq!(
+                    (c.arrow_head, c.arrow_tail),
+                    k.ends(),
+                    "{k:?}：选类型之后两端装饰必须收成「只有终点有装饰」"
+                );
+                match c.make_op((100, 100), (200, 100), &[]) {
+                    Some(Op::Arrow(_, _, _, _, h, t, kk, _)) => {
+                        assert_eq!(h, EndStyle::None, "{k:?} 的起点端不许有标记");
+                        assert_eq!(t, k.ends().1, "{k:?} 的终点端装饰不对");
+                        assert_eq!(kk, k, "类型没落进 op（撤销 / 重做会变形）");
+                    }
+                    _ => panic!("箭头没生成 Op::Arrow"),
+                }
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R8-③ **画出来**起点那一侧也不许有墨（像素层）。
+    ///
+    /// 阈值取 -6px：杆自己的方头只往外探 w/2 = 3px，而"第二个箭头"的头长
+    /// ≈ `8 + 3×6 = 26px` —— 一旦它回来，-10px 处必然见墨。
+    #[test]
+    fn arrow_types_paint_nothing_behind_the_start() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(500, 200, Palette::dark());
+            let ink = 0x1122_33u32;
+            let painted = |c: &Ctx, x: i32, y: i32| -> bool {
+                let px = std::slice::from_raw_parts(c.bits as *const u8, (500 * 200 * 4) as usize);
+                let o = ((y as usize) * 500 + x as usize) * 4;
+                (px[o] as u32) | ((px[o + 1] as u32) << 8) | ((px[o + 2] as u32) << 16) != 0
+            };
+            for k in ArrowKind::ALL {
+                let px = std::slice::from_raw_parts_mut(c.bits, (500 * 200 * 4) as usize);
+                px.fill(0);
+                c.draw_op(&Op::Arrow(
+                    (100, 100),
+                    (400, 100),
+                    ink,
+                    6,
+                    EndStyle::None,
+                    EndStyle::Arrow,
+                    k,
+                    ArrowHead::Normal,
+                ));
+                for x in [40i32, 60, 75, 90] {
+                    for y in 60..140 {
+                        assert!(
+                            !painted(&c, x, y),
+                            "{k:?}：起点左侧 (x={x}, y={y}) 有墨 —— 那一头不该有标记"
+                        );
+                    }
+                }
+                /* 尖端附近必须有墨（两型都得"真的有箭头"） */
+                let mut tip_ink = false;
+                for x in 394..=400 {
+                    for y in 94..=106 {
+                        tip_ink |= painted(&c, x, y);
+                    }
+                }
+                assert!(tip_ink, "{k:?} 的尖端一个像素都没画");
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R8-④ 线框箭头的**轮廓几何**（纯函数）：5 点闭合、尖端就在 p1、
+    /// 头部尺寸与实心箭头**同一套比例**（"两个面积要一致"在形状层的落点）。
+    #[test]
+    fn outline_arrow_poly_is_closed_and_single_headed() {
+        let (p0, p1) = ((100, 100), (300, 100));
+        let poly = outline_arrow_poly(p0, p1, 6, 1.0);
+        assert_eq!(poly.len(), 5, "轮廓是 5 个顶点的闭合折线");
+        assert_eq!(
+            (poly[2].0 as i32, poly[2].1 as i32),
+            (p1.0, p1.1),
+            "第 3 个顶点必须是尖端 = p1"
+        );
+        /* 所有点都不许跑到起点**左侧**（那就是"反向的第二个头"） */
+        for (x, y) in poly {
+            assert!(
+                x >= p0.0 as f32 - 0.51,
+                "轮廓点 ({x}, {y}) 跑到起点左边了"
+            );
+        }
+        /* 起点两端上下对称地夹住轴线（一上一下，不许都在同一侧） */
+        assert!(
+            (poly[0].1 - p0.1 as f32) * (poly[4].1 - p0.1 as f32) < 0.0,
+            "杆的两条边要分在轴线两侧：{:.1} / {:.1}",
+            poly[0].1,
+            poly[4].1
+        );
+        /* 头部长度与实心三角一致（同一套 `arrow_len` 比例） */
+        match end_shape((300, 100), (200.0, 0.0), 6, EndStyle::Arrow) {
+            Some(EndShape::Triangle(t)) => {
+                let base_x = (t[1].0 as f32).max(t[2].0 as f32);
+                assert!(
+                    (poly[1].0 - base_x).abs() <= 1.0,
+                    "线框的头部底边在 {}，实心在 {base_x}：两型头部长度不一致",
+                    poly[1].0
+                );
+            }
+            other => panic!("实心箭头该给三角，实际 {other:?}"),
         }
     }
 
@@ -20264,6 +26598,8 @@ mod b4_tests {
     /// `h = 0` 是安全的：闩开着时它连 `ScreenToClient` 都走不到。
     #[test]
     fn b4_long_injecting_latch_swallows_our_own_wheel() {
+        /* 本用例独占全局 `CTX`（见 `CTX_TEST_LOCK` 的注释） */
+        let _ctx_guard = TestCtxGuard::new();
         unsafe {
             let lparam: isize = ((200isize & 0xFFFF) << 16) | (200isize & 0xFFFF);
             /* 一记"向下"的滚轮（delta = -120） */
@@ -20665,41 +27001,72 @@ mod b4_tests {
         }
     }
 
-    /// 尖端必须只剩三角：距尖 2px 的竖直截面上墨高 ≤ 4px（老画法这里是整条 w=6 的方头）。
+    /// 尖端必须只剩尖端：距尖 2~4px 的竖直截面上只有 1~5 个墨点（老画法是整条 w=6 的方头）。
+    ///
+    /// ⚠️ **R10 改了两处（需求必然）**：
+    /// · 实心箭头从"细杆 + 小三角"变成**填充楔形**，所以"线身宽度恒为 w"这条不再成立
+    ///   —— owner 要的就是"杆从尾部细、线性变宽到头底"（见 `wedge_arrow_poly`）。
+    ///   判据因此从"距尖 30px 处 == 6px"改成"== 楔形在该处的解析宽度"（同一处几何复算）。
+    /// · 计数从"精确等于 ink"改成"非零像素"：楔形走 `ppoly_aa`（4×4 超采样），
+    ///   边缘像素是混过色的，精确比对会把整个箭头数成 0（旧画法是硬边 `pline` + `ppoly`）。
     #[test]
     fn b4_arrow_tip_is_sharp_not_blunted() {
         unsafe {
             let (mut c, bmp) = mk_ctx(480, 160, Palette::dark());
             let ink = 0x1122_33u32;
+            let (len, w) = (360.0f32, 6i32);
             c.draw_op(&Op::Arrow(
                 (60, 80),
                 (420, 80),
                 ink,
-                6,
+                w,
                 EndStyle::None,
                 EndStyle::Arrow,
+                ArrowKind::Solid,
+                ArrowHead::Normal,
             ));
             let px = std::slice::from_raw_parts(c.bits, (480 * 160 * 4) as usize);
             let ink_rows = |x: i32| -> i32 {
                 let mut n = 0;
                 for y in 0..160 {
                     let o = ((y as usize) * 480 + x as usize) * 4;
-                    let v = ((px[o + 2] as u32) << 16) | ((px[o + 1] as u32) << 8) | px[o] as u32;
-                    if v == ink {
+                    if px[o] != 0 || px[o + 1] != 0 || px[o + 2] != 0 {
                         n += 1;
                     }
                 }
                 n
             };
-            /* 尖端附近必须有墨（三角没消失），且只有三角的细宽度 —— 钝头 = 整条 6px */
+            /* 楔形的解析半宽：尖端附近按头部比例收窄，头底之后是线性变宽的杆 */
+            let hl = arrow_len(w, len);
+            let tail_half = (w as f32 * 0.22).max(1.0);
+            let head_half = hl * 0.52;
+            let half_at = |d: f32| -> f32 {
+                if d <= hl {
+                    head_half * d / hl
+                } else {
+                    tail_half + (head_half - tail_half) * (len - d) / (len - hl)
+                }
+            };
+            /* 尖端附近必须有墨（头没消失），且只有尖端那一点点 —— 钝头 = 整条 6px */
             assert!(ink_rows(416) >= 1, "距尖 4px 处必须有墨");
             let near = ink_rows(418);
             assert!(
-                (1..=4).contains(&near),
+                (1..=5).contains(&near),
                 "距尖 2px 处墨高 {near}，钝头（老画法）是 6"
             );
-            /* 线身宽度不许变：距尖 30px（超出三角 29px）正好是纯线身 = 6px */
-            assert_eq!(ink_rows(390), 6, "线身宽度被改动了");
+            /* 距尖 30px：已在头底之后（hl = 26），宽度 = 2×half_at(30) ≈ 24 */
+            let want = (2.0 * half_at(30.0)).round() as i32;
+            assert!(
+                (ink_rows(390) - want).abs() <= 3,
+                "距尖 30px 的楔形宽度 {} 与解析值 {want} 差太多（杆宽算错了）",
+                ink_rows(390)
+            );
+            /* 尾部一定要比头部细（楔形的定义；具体数值：尾端 = 2×1.32 = 2.64 → 3~4 个像素） */
+            let tail_rows = ink_rows(62);
+            assert!(
+                (3..=5).contains(&tail_rows),
+                "尾端墨高 {tail_rows}，楔形尾部应是 2×0.22×w ≈ 2.64px"
+            );
             DeleteDC(c.mem);
             DeleteObject(bmp);
         }
@@ -20720,7 +27087,7 @@ mod b4_tests {
                 for (col, ts) in styles.iter().enumerate() {
                     let x0 = 40 + col as i32 * 230;
                     let y = 40 + r as i32 * 80;
-                    c.draw_op(&Op::Arrow((x0, y), (x0 + 180, y), ink, 6, *hs, *ts));
+                    c.draw_op(&Op::Arrow((x0, y), (x0 + 180, y), ink, 6, *hs, *ts, ArrowKind::Solid, ArrowHead::Normal));
                 }
             }
             /* 短线（默认档）：20 / 40 / 80 —— 三角不许吃掉整条线 */
@@ -20733,6 +27100,8 @@ mod b4_tests {
                     6,
                     EndStyle::None,
                     EndStyle::Arrow,
+                    ArrowKind::Solid,
+                    ArrowHead::Normal,
                 ));
             }
             /* 最粗（w=24，默认档）：三角不许被方头顶平 */
@@ -20743,6 +27112,8 @@ mod b4_tests {
                 24,
                 EndStyle::None,
                 EndStyle::Arrow,
+                ArrowKind::Solid,
+                ArrowHead::Normal,
             ));
             /* 双端都是箭头：两端不许互相抢、线身不许穿透 */
             c.draw_op(&Op::Arrow(
@@ -20752,6 +27123,8 @@ mod b4_tests {
                 6,
                 EndStyle::Arrow,
                 EndStyle::Arrow,
+                ArrowKind::Solid,
+                ArrowHead::Normal,
             ));
             /* 圆头 / 平头放大看：粗线 12px，端点该是"包圆 / 截平"而不是鼓包 / 丁字 */
             c.draw_op(&Op::Arrow(
@@ -20761,6 +27134,8 @@ mod b4_tests {
                 12,
                 EndStyle::None,
                 EndStyle::Round,
+                ArrowKind::Solid,
+                ArrowHead::Normal,
             ));
             c.draw_op(&Op::Arrow(
                 (400, 510),
@@ -20769,6 +27144,8 @@ mod b4_tests {
                 12,
                 EndStyle::None,
                 EndStyle::Square,
+                ArrowKind::Solid,
+                ArrowHead::Normal,
             ));
 
             let (w, h) = (c.w, c.h);
@@ -20896,6 +27273,8 @@ mod b4_tests {
                     *w,
                     EndStyle::None,
                     EndStyle::Round,
+                    ArrowKind::Solid,
+                    ArrowHead::Normal,
                 ));
             }
             /* 平头对照：同样的 w=24、同样的位置关系，只换端点样式 */
@@ -20906,6 +27285,8 @@ mod b4_tests {
                 24,
                 EndStyle::None,
                 EndStyle::Square,
+                ArrowKind::Solid,
+                ArrowHead::Normal,
             ));
 
             let (w, h) = (c.w, c.h);
@@ -21320,6 +27701,8 @@ mod color_panel_tests {
     /// （拖色，且**不许换工具**）。前半段证明"这个点确实是色块格"，后半段才说得通。
     #[test]
     fn color_panel_hit_beats_the_subbar() {
+        /* 本用例独占全局 `CTX`（见 `CTX_TEST_LOCK` 的注释） */
+        let _ctx_guard = TestCtxGuard::new();
         unsafe {
             /* ① 面板关着：同一个点必须落在「当前色」色块上 */
             let (mut c, bmp) = panel_ctx(1400, 900, Palette::dark(), (100, 300), false);
@@ -21987,6 +28370,4411 @@ mod marker_hl_tests {
             /* ③ 全局默认色不许跟着变（箭头 / 形状 / 文字还用红） */
             assert_eq!(DEFAULT_INK, 0xF5222D, "全局默认标注色必须还是红");
 
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+}
+
+/* ========================================================================
+   AM-0007 · QA 独立验收（严过关）
+
+   这一块**只加测试，不动生产代码**。目的：工程师的自证不算证据，
+   下面每条都从"怎么才能让它失败"反过来写 —— 判据要比他自己的更狠。
+
+   跑法：`cargo test --release --manifest-path src-tauri/Cargo.toml qa_`
+   ======================================================================== */
+#[cfg(test)]
+mod am0007_qa_tests {
+    use super::bar_preview::mk_ctx;
+    use super::*;
+
+    /// 把画布清空（`CreateDIBSection` 的内容不保证是 0）
+    unsafe fn clear(c: &Ctx) {
+        let px = std::slice::from_raw_parts_mut(c.bits, (c.w * c.h * 4) as usize);
+        px.fill(0);
+    }
+
+    /// 不是纯黑背景的像素个数
+    fn ink_count(c: &Ctx) -> usize {
+        unsafe {
+            std::slice::from_raw_parts(c.bits as *const u8, (c.w * c.h * 4) as usize)
+                .chunks_exact(4)
+                .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+                .count()
+        }
+    }
+
+    /// 所有"有墨"像素的外接框 `(x0, y0, x1, y1)`（闭区间）。一个都没有 → None
+    fn ink_bbox(c: &Ctx) -> Option<(i32, i32, i32, i32)> {
+        let px = unsafe { std::slice::from_raw_parts(c.bits as *const u8, (c.w * c.h * 4) as usize) };
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for (i, p) in px.chunks_exact(4).enumerate() {
+            if p[0] != 0 || p[1] != 0 || p[2] != 0 {
+                let (x, y) = ((i as i32) % c.w, (i as i32) / c.w);
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+        if x0 == i32::MAX {
+            None
+        } else {
+            Some((x0, y0, x1, y1))
+        }
+    }
+
+    /// 读一个像素（BGRA）
+    fn px_at(c: &Ctx, x: i32, y: i32) -> [u8; 4] {
+        if x < 0 || y < 0 || x >= c.w || y >= c.h {
+            return [0; 4];
+        }
+        unsafe {
+            let px = std::slice::from_raw_parts(c.bits as *const u8, (c.w * c.h * 4) as usize);
+            let o = ((y as usize) * (c.w as usize) + x as usize) * 4;
+            [px[o], px[o + 1], px[o + 2], px[o + 3]]
+        }
+    }
+
+    /* ==================== R4 / 重点怀疑 ③：旋转后字被裁 ====================
+       工程师的锁只有"30° 下像素 ≥ 70%"。这条判据可能是**松到无意义**的：
+       0° 是 1632 像素时，砍掉 29% 仍然 1158 ≥ 1142 —— 被切掉小半边也照样绿。
+
+       所以这里换三条更强的判据，一次覆盖 9 个角度（含负角 / 270° 以上）：
+       ① 像素量与 0° 同量级（≥ 75%，比他的 70% 更紧）；
+       ② **墨迹外接框的中心必须还落在文本框中心**（±8px）—— 被裁一定是
+          单向缩水，重心必偏；这一条能抓住"只掉了 20% 但全掉在一侧"的裁法；
+       ③ 外接框不许贴到画布边界（贴边 = 已经被裁）。 */
+    #[test]
+    fn qa_rotated_text_survives_nine_angles_without_being_cropped() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(700, 520, Palette::dark());
+            let style0 = TextStyle {
+                size: 32,
+                stroke: true,
+                ..TextStyle::default()
+            };
+            let s = "Rotate 1234";
+            /* 落点刻意离画布四边都远：任何"贴边"都只能是旋转算错，不是画布不够 */
+            let (x, y) = (250, 240);
+
+            clear(&c);
+            c.draw_op(&Op::Text(s.into(), x, y, 0x108040, style0));
+            let n0 = ink_count(&c);
+            assert!(n0 > 200, "0° 描边字只画了 {n0} 个像素，基线本身就不成立");
+            /* 文本框中心（未旋转时的紧外框中心）—— 旋转的不变量就是这个点 */
+            let r0 = c.op_rect(&Op::Text(s.into(), x, y, 0x108040, style0));
+            let (cx, cy) = (r0[0] + r0[2] / 2, r0[1] + r0[3] / 2);
+
+            let mut report: Vec<String> = Vec::new();
+            for deg in [15, 45, 90, 135, 180, 195, 270, 315, 345] {
+                clear(&c);
+                let st = TextStyle { angle: deg, ..style0 };
+                c.draw_op(&Op::Text(s.into(), x, y, 0x108040, st));
+                let n = ink_count(&c);
+                let Some((x0, y0, x1, y1)) = ink_bbox(&c) else {
+                    report.push(format!("{deg}°：一个像素都没画出来"));
+                    continue;
+                };
+                /* ① 像素量不许明显缩水 */
+                if (n as f32) < n0 as f32 * 0.75 {
+                    report.push(format!("{deg}°：像素 {n} < 0° 的 75%（{n0}）"));
+                }
+                /* ② 重心（= 外接框中心）必须还在文本框中心附近 */
+                let (bx, by) = ((x0 + x1) / 2, (y0 + y1) / 2);
+                let (dx, dy) = ((bx - cx).abs(), (by - cy).abs());
+                if dx > 8 || dy > 8 {
+                    report.push(format!(
+                        "{deg}°：墨迹中心 ({bx},{by}) 偏离文本框中心 ({cx},{cy}) {dx}/{dy}px"
+                    ));
+                }
+                /* ③ 不许贴到画布边界（贴边就等于已经被裁） */
+                if x0 <= 1 || y0 <= 1 || x1 >= c.w - 2 || y1 >= c.h - 2 {
+                    report.push(format!("{deg}°：墨迹贴到画布边界 ({x0},{y0})-({x1},{y1})"));
+                }
+            }
+            assert!(report.is_empty(), "旋转后字被裁 / 偏心：\n{}", report.join("\n"));
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **负角度**必须等价于归一化后的正角度。
+    ///
+    /// `norm_deg` 只有 -90 / 450 两条断言，覆盖不到 -1 / -45 / -180 / -270；
+    /// 而 `rotate_to` 走 `angle_from_center`（0..359），Esc 取消又把 `a0` 原样写回 ——
+    /// 一旦哪里漏了归一化，-45° 会画成 315° 的对角线。
+    #[test]
+    fn qa_negative_angles_render_the_same_as_their_normalised_twin() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(700, 520, Palette::dark());
+            let style0 = TextStyle {
+                size: 32,
+                stroke: false,
+                ..TextStyle::default()
+            };
+            for (neg, pos) in [(-1, 359), (-45, 315), (-90, 270), (-180, 180), (-270, 90)] {
+                let shot = |c: &mut Ctx, deg: i32| -> usize {
+                    clear(c);
+                    let st = TextStyle { angle: deg, ..style0 };
+                    c.draw_op(&Op::Text("Neg".into(), 300, 240, 0x108040, st));
+                    ink_count(c)
+                };
+                let na = shot(&mut c, neg);
+                let nb = shot(&mut c, pos);
+                assert!(
+                    na > 0 && (na as i64 - nb as i64).abs() <= 2,
+                    "{neg}° 与 {pos}° 画出来的墨量不同（{na} vs {nb}）—— 负角没归一化"
+                );
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== R6 / 重点怀疑 ②：切工具后旧元素不可改 ==================== */
+    /// 比工程师那三条更狠的四条反例：
+    ///   ① 可调态下点**另一个**同类元素 → 不许换过去（`cur_op` 只认最后一个）；
+    ///   ② 可调态下滚轮改线宽 → 改的是元素，`ops.len()` 不变；
+    ///   ③ 切工具 → 再切回原工具 → 点旧元素命不中；
+    ///   ④ `SubKind::Shape` 那条门禁（矩形 → 椭圆）单独验：它不走 `set_tool`。
+    #[test]
+    fn qa_second_edit_gates_survive_the_nasty_cases() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(800, 600, Palette::dark());
+            c.sel = Some([0, 0, 800, 600]);
+            c.areas = vec![[0, 0, 800, 600]];
+            c.tool = Tool::Rect;
+            c.shape = Tool::Rect;
+            c.render(); // 让 bar/subbar 有一份几何，滚轮才不会撞到"没布局"的分支
+
+            /* 两个同类矩形：op0 在上，op1 在下（op1 = 当前元素） */
+            c.ops.push(Op::Rect([40, 40, 100, 60], 0xFF0000, 3, false));
+            c.ops.push(Op::Rect([40, 220, 100, 60], 0xFF0000, 3, false));
+            c.note_new_op(1);
+
+            /* ① 可调态下点另一个同类元素：不许换过去 */
+            assert!(c.pick_edit_at(90, 250), "点中当前元素应进可调态");
+            assert_eq!(c.edit_op, Some(1));
+            assert!(
+                !c.pick_edit_at(90, 70),
+                "可调态下点**另一个**矩形也进了可调态 —— 越权改到别的元素了"
+            );
+            assert_eq!(c.edit_op, Some(1), "点别的元素不该把可调态偷走");
+            assert_eq!(c.ops.len(), 2, "点元素不许新建 op");
+
+            /* ② 可调态下滚轮：改的是这个元素，不是新画一个。
+               ⚠ 落点必须避开所有"会吃掉滚轮"的面板：主条 / 二级条 / 快捷键面板
+               （`keys` 右下角 12 行 = 312 高，左下角那片才是干净的画布）。 */
+            let (wx, wy) = (40, 420);
+            assert!(!inside(c.keys, wx, wy), "夹具选错了：滚轮落点压在快捷键面板上");
+            assert!(!inside(c.bar, wx, wy) && !inside(c.subbar, wx, wy), "夹具选错了：压在工具条上");
+            let before = c.width;
+            c.wheel_at(wx, wy, 1, false);
+            assert_eq!(c.ops.len(), 2, "滚轮改线宽不许新建 op");
+            assert_ne!(c.width, before, "滚轮在画布上应该改线宽（这条前提不成立就没法验）");
+            match &c.ops[1] {
+                Op::Rect(_, _, w, _) => assert_eq!(
+                    *w, c.width,
+                    "可调态下滚轮改了工具栏线宽却没写回元素（{w} vs {}）",
+                    c.width
+                ),
+                _ => panic!("op1 类型被改了"),
+            }
+            match &c.ops[0] {
+                Op::Rect(_, _, w, _) => assert_eq!(*w, 3, "改 op1 的线宽把 op0 也改了"),
+                _ => panic!("op0 类型被改了"),
+            }
+
+            /* ③ 切工具 → 切回原工具 → 旧元素仍不可调 */
+            c.set_tool(Tool::Ellipse);
+            c.set_tool(Tool::Rect);
+            assert_eq!(c.cur_op, None, "切工具必须清掉'当前元素'");
+            assert!(
+                !c.pick_edit_at(90, 250),
+                "切走再切回来，旧元素又变可调了（owner：切换工具后不可再次操作）"
+            );
+
+            /* ④ `SubKind::Shape` 的门禁：矩形 → 椭圆不走 `set_tool` */
+            c.ops.push(Op::Rect([300, 300, 80, 50], 0xFF0000, 3, false));
+            c.note_new_op(2);
+            assert!(c.pick_edit_at(340, 320), "点中第三个矩形应进可调态");
+            assert_eq!(c.edit_op, Some(2));
+            c.reset_edit();
+            c.shape = Tool::Ellipse;
+            c.tool = Tool::Ellipse;
+            assert!(
+                !c.pick_edit_at(340, 320),
+                "矩形→椭圆是同一类工具内的切换，旧矩形必须同时失去可调性"
+            );
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== R8 / 重点怀疑 ④：箭头那两格 + 单向单头 ====================
+       ① 箭头那两格（样式下拉格 + 头部大小格）宽高与**整条二级条总宽**；
+       ② 三种样式的**图标**必须真的不一样；
+       ③ 短箭头的起点侧也必须干净（他的用例是 300px 长箭，采样离起点 10~60px；
+          这里用 24px 的短箭，采样贴在起点 2~4px 内）。
+
+       ⚠ **这段的期望值改过两次，都是需求变化引起的**：
+       · R9（三种箭头）：类型格从两格变三格，总宽 330 → 370；
+       · **R10（下拉框 + 头部档）**：三格平铺 → 一格下拉（46）+ 一格头部档（40），
+         总宽 370 → **336**。原断言 `expect == 370` 是"三格平铺"时代的正确值，
+         现在 370 已经表达不了画面（下拉里那三行不占二级条宽度）。 */
+    #[test]
+    fn qa_arrow_cells_are_equal_and_the_whole_bar_is_336() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 700, Palette::dark());
+            c.sel = Some([40, 40, 500, 300]);
+            c.tool = Tool::Arrow;
+            c.bar = [200, 260, 900, BAR_H];
+            c.subbar_layout();
+
+            /* 独立复算：Tip + Sep + 样式下拉格 + 头部格 + Sep + Swatch + Palette */
+            let expect = BTN_W + SEP_W + 4 + ARROW_CELL_W + BTN_W + SEP_W + 4 + 30 + 4 + PAL_W;
+            assert_eq!(expect, 336, "夹具本身的常量算错了（这条是自检）");
+            assert_eq!(
+                c.subbar[2], expect,
+                "箭头二级条总宽 {} != 独立复算的 {}（R10 下拉版基准 336 必须能被复算出来）",
+                c.subbar[2], expect
+            );
+
+            let (items, _) = c.subbar_items();
+            let a = items.iter().find(|(k, _)| *k == SubKind::ArrowStyle).expect("缺样式下拉格").1;
+            let b = items.iter().find(|(k, _)| *k == SubKind::ArrowHead).expect("缺头部档格").1;
+            assert_eq!(a[2], ARROW_CELL_W, "样式下拉格宽错：{a:?}");
+            assert_eq!(b[2], BTN_W, "头部档格宽错：{b:?}");
+            assert_eq!(a[3], b[3], "两格必须同高：{a:?} vs {b:?}");
+            assert!(a[0] + a[2] <= b[0], "两格重叠：{a:?} / {b:?}");
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 三种样式的**图标**必须画出三种不同形状（线框 / 实心 / 开口）。
+    ///
+    /// 只看 `subbar_items()` 的宽度查不出"画了同一个图标" ——
+    /// 而那正是 owner 报"箭头看不出来有哪些样式"的代码形态。
+    ///
+    /// ⚠️ **R10 改了夹具的取法（需求必然）**：以前三型各占一格，可以一次 `render`
+    /// 同时看到三个图标；现在只有**一格**（图标 = 当前样式 + ▾），所以要换三次
+    /// `arrow_kind` 各画一遍。判据本身没变：头部内部是否被填才是"线框 / 实心"的定义。
+    /// 图标几何（`draw_arrow_kind_icon` 的入参）：`lx = ix + 7`、`rx = ix + iw - 17`，
+    /// 于是尖端在格内 x = 29、头部内部探针在 x = 23。
+    #[test]
+    fn qa_arrow_cell_icons_are_visually_different() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 700, Palette::dark());
+            c.sel = Some([40, 40, 500, 300]);
+            c.bar = [200, 260, 900, BAR_H];
+            c.tool = Tool::Arrow;
+            c.subbar_layout();
+            let (items, _) = c.subbar_items();
+            let a = items.iter().find(|(k, _)| *k == SubKind::ArrowStyle).unwrap().1;
+
+            /* 「这一格里 (dx,dy) 处是不是墨」（底色取格子内左上角 (2,2) 处） */
+            let is_ink = |c: &Ctx, cell: [i32; 4], dx: i32, dy: i32| -> bool {
+                let bg = px_at(c, c.subbar[0] + cell[0] + 2, c.subbar[1] + cell[1] + 2);
+                let p = px_at(
+                    c,
+                    c.subbar[0] + cell[0] + dx,
+                    c.subbar[1] + cell[1] + dy,
+                );
+                p != bg
+            };
+            /* 「(dx,dy) 周围 ±r 内有墨」—— 单点判定对 AA 太脆，尖端用一个窗口 */
+            let ink_near = |c: &Ctx, cell: [i32; 4], dx: i32, dy: i32, r: i32| -> bool {
+                (-r..=r).any(|oy| (-r..=r).any(|ox| is_ink(c, cell, dx + ox, dy + oy)))
+            };
+
+            /* ① 类型 = 实心：头部内部**必须是墨**（楔形是实心填充） */
+            c.arrow_kind = ArrowKind::Solid;
+            clear(&c);
+            c.render();
+            let solid_tip = ink_near(&c, a, 27, a[3] / 2, 3);
+            let solid_head = is_ink(&c, a, 23, a[3] / 2);
+
+            /* ② 类型 = 线框：尖端还在，但头部内部**必须是底**（两笔斜线之间是空的） */
+            c.arrow_kind = ArrowKind::Outline;
+            clear(&c);
+            c.render();
+            let outline_tip = ink_near(&c, a, 27, a[3] / 2, 3);
+            let outline_head = is_ink(&c, a, 23, a[3] / 2);
+
+            assert!(solid_tip, "实心图标尖端附近没有墨 —— 那一格没画出箭头");
+            assert!(outline_tip, "线框图标尖端附近没有墨 —— 那一格没画出箭头");
+            assert!(solid_head, "实心图标的头内部是空的 —— 画成了线框");
+            assert!(
+                !outline_head,
+                "线框图标的头内部被填满了 —— 画成了实心（两种图标没区分度）"
+            );
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 短箭头的**起点端**（p0 外侧 2~4px）不许有墨 —— 两型、两个方向都要验。
+    #[test]
+    fn qa_short_arrow_has_nothing_at_the_start_end() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 200, Palette::dark());
+            for k in ArrowKind::ALL {
+                for (p0, p1) in [((120, 100), (144, 100)), ((120, 100), (120, 124))] {
+                    clear(&c);
+                    c.draw_op(&Op::Arrow(
+                        p0,
+                        p1,
+                        0xFFFFFF,
+                        6,
+                        EndStyle::None,
+                        EndStyle::Arrow,
+                        k,
+                        ArrowHead::Normal,
+                    ));
+                    assert!(ink_count(&c) > 20, "{k:?} 根本没画出箭头（干净无从谈起）");
+                    let px = std::slice::from_raw_parts(
+                        c.bits as *const u8,
+                        (c.w * c.h * 4) as usize,
+                    );
+                    /* 起点外侧 5~16px 的整条带子：以 p0 为中心、垂直于线身、宽 20。
+                       下界取 5 是因为**杆自己的封口**合法地往外探 w/2=3px（方头）
+                       或 ~1px（线框的平口描边）；上界 16 覆盖"第二个箭头"会占的
+                       105.6..120 那一段（head 长 14.4px）。 */
+                    for d in 5..=16 {
+                        for t in -10i32..=10 {
+                            let (x, y) = if p0.1 == p1.1 {
+                                (p0.0 - d, p0.1 + t)
+                            } else {
+                                (p0.0 + t, p0.1 - d)
+                            };
+                            if x < 0 || y < 0 || x >= c.w || y >= c.h {
+                                continue;
+                            }
+                            let o = ((y as usize) * (c.w as usize) + x as usize) * 4;
+                            assert!(
+                                px[o] == 0 && px[o + 1] == 0 && px[o + 2] == 0,
+                                "{k:?} 短箭头 {p0:?}->{p1:?}：起点外侧 ({x},{y}) 有墨 —— 那一端有第二个标记"
+                            );
+                        }
+                    }
+                }
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== R5：输入框黑边真的画在画布上 ==================== */
+    /// 工程师只断言了常量 `EDIT_BORDER_INK < 0x40` —— 那只证明"常量是深色"，
+    /// 不证明 `render` 真的把那圈边画出来了。这里走像素层。
+    #[test]
+    fn qa_edit_border_is_painted_on_the_canvas_and_removed_on_commit() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            c.areas = vec![[0, 0, 600, 400]];
+            let r = [100, 100, 120, 40];
+
+            /* 检测底色改白（QA 第 2 轮）：边框墨现在是**纯黑**（owner 口径"黑色描边"，
+               `EDIT_BORDER_INK = 0x000000`），在清零的黑画布上黑墨与黑底不可分 ——
+               所以"有墨"必须改成"出现黑像素"，底色先填白才可检测。 */
+            let prefill_white = |c: &Ctx| {
+                let px = std::slice::from_raw_parts_mut(c.bits, (c.w * c.h * 4) as usize);
+                for p in px.chunks_exact_mut(4) {
+                    p[0] = 255;
+                    p[1] = 255;
+                    p[2] = 255;
+                    p[3] = 255;
+                }
+            };
+            let black_count = |c: &Ctx| {
+                std::slice::from_raw_parts(c.bits as *const u8, (c.w * c.h * 4) as usize)
+                    .chunks_exact(4)
+                    .filter(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+                    .count()
+            };
+
+            /* ① 没有输入框 → 什么都不许画（白底上不许出现任何黑像素） */
+            c.editor = 0;
+            c.edit_rect = r;
+            clear(&c);
+            prefill_white(&c);
+            c.draw_edit_border();
+            assert_eq!(black_count(&c), 0, "没有输入框却画出了边");
+
+            /* ② 有输入框 → 四条边各有一圈，框内不涂 */
+            clear(&c);
+            prefill_white(&c);
+            c.editor = 0x1234;
+            c.edit_rect = r;
+            c.draw_edit_border();
+            let px = std::slice::from_raw_parts(c.bits as *const u8, (600 * 400 * 4) as usize);
+            let on = |x: i32, y: i32| -> bool {
+                let o = ((y as usize) * 600 + x as usize) * 4;
+                px[o] == 0 && px[o + 1] == 0 && px[o + 2] == 0
+            };
+            for x in [r[0], r[0] + r[2]] {
+                assert!(on(x, r[1]), "边框左/右列 (x={x}) 顶点没画");
+                assert!(on(x, r[1] + r[3]), "边框左/右列 (x={x}) 底点没画");
+            }
+            for y in [r[1], r[1] + r[3]] {
+                assert!(on(r[0], y), "边框上/下行 (y={y}) 左端没画");
+                assert!(on(r[0] + r[2], y), "边框上/下行 (y={y}) 右端没画");
+            }
+            assert!(
+                !on(r[0] + r[2] / 2, r[1] + r[3] / 2),
+                "输入框内部被涂成了色块（owner 要的是透明，不是底块）"
+            );
+
+            /* ③ 提交之后 → 一帧都不许留 */
+            clear(&c);
+            prefill_white(&c);
+            c.editor = 0;
+            c.edit_rect = [0; 4];
+            c.draw_edit_border();
+            assert_eq!(black_count(&c), 0, "提交之后还留着输入框的边");
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== R1：字体列表归一化（注入式，不依赖本机字体） ==================== */
+    /// 比工程师那条更狠：纯空白项、大小写去重保留首次写法、默认族大小写不同、trim。
+    #[test]
+    fn qa_font_list_normalize_edge_cases() {
+        /* 仅有空白 / 空串 → 只剩默认族 */
+        assert_eq!(
+            font_list_normalize(vec!["  ".into(), "".into(), "\t".into()]),
+            vec![DEFAULT_FONT.to_string()],
+            "全是空白项时必须收敛成只有默认族"
+        );
+        /* 大小写去重：保留首次出现的写法，排序大小写不敏感 */
+        let got = font_list_normalize(vec![
+            "bFont".into(),
+            "AFont".into(),
+            "BFONT".into(),
+            "afont".into(),
+        ]);
+        assert_eq!(
+            got,
+            vec![DEFAULT_FONT.to_string(), "AFont".into(), "bFont".into()],
+            "去重必须大小写不敏感且保留首次写法（实际 {got:?}）"
+        );
+        /* 默认族已存在（大小写不同）→ 挪到最前，且不许出现两条 */
+        let got = font_list_normalize(vec![
+            "ZZZ".into(),
+            DEFAULT_FONT.to_lowercase(),
+            "AAA".into(),
+        ]);
+        assert_eq!(got[0], DEFAULT_FONT.to_lowercase(), "已有的默认族要挪到最前");
+        assert_eq!(got.len(), 3, "默认族被插了两遍：{got:?}");
+        /* 首尾空白必须 trim */
+        let got = font_list_normalize(vec!["  Arial  ".into()]);
+        assert!(got.contains(&"Arial".to_string()), "首尾空白没 trim：{got:?}");
+    }
+
+    /* ==================== 回归用例：本轮找到的两个源码 bug ====================
+       下面两条**现在就是红的**（QA 只加测试、不改生产代码）。
+       等工程师修完生产代码，它们会自己变绿 —— 这就是回归锁。 */
+
+    /// 【QA-BUG-1】F1「重新截图」在**长截图态**下不成立。
+    ///
+    /// 复现路径（真机）：框选 → 更多 → 长截图（`long_on = true`）→ 按 F1。
+    /// 期望：回到干净的框选态，可以重新框一块（R3「可以在按F1再次截图」）。
+    /// 实际：① `WM_KEYDOWN` 开头那条"长截图期间只留 Esc 与 Ctrl 组合"的闸门
+    ///        （`if c.long_on && !ctrl && w != 0x1B { return 0 }`）把 `0x70` 直接吞掉
+    ///        —— 按下去**毫无反应**，正是 AC-07 禁止的"面板写着有、按下去没反应"；
+    ///        ② 就算有条件让 F1 进来，`restart_snip` 只调了 `drop_long()`，
+    ///        没把 `long_on` 置回 false → 下一次按下会被判成
+    ///        "长截图模式下不能再框选别的区域（Esc 结束）"，永远框不出新选区。
+    ///
+    /// 这一条只验 ②（① 在 `wnd_proc` 里，机器验不了 —— 需要先把按键分派抽成纯函数）。
+    #[test]
+    fn qa_bug1_f1_restart_must_also_leave_long_shot_mode() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(800, 600, Palette::dark());
+            /* 造一个"正在长截图"的现场（与 `enter_long` 之后的状态一致） */
+            c.sel = Some([100, 100, 400, 300]);
+            c.areas = vec![[100, 100, 400, 300]];
+            c.long_on = true;
+            c.ops.push(Op::Rect([120, 120, 50, 50], 0xFF0000, 3, false));
+
+            c.restart_snip();
+
+            assert!(c.done.is_none(), "F1 是'重来'，不是'取消'");
+            assert!(
+                !c.long_on,
+                "F1 之后 `long_on` 还是 true —— 新框选会被'长截图模式下不能再框选别的区域'挡回去，\
+                 F1 等于没重来"
+            );
+            assert!(c.sel.is_none() && c.ops.is_empty(), "F1 必须把选区与标注清干净");
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 【QA-BUG-2】「旋转」与「删除」两颗浮层按钮之间那条 **4px 缝会删掉文本框**。
+    ///
+    /// 版式：`el_acts_rect` 给的总宽 = 28 + 4 + 28 = 60，两颗按钮画在
+    /// `[x, x+28)` 与 `[x+32, x+60)`；而 `el_act_hit` 的判据是
+    /// "`x - acts[0] < 28` → 旋转，**否则 → 删除**"，
+    /// 于是落在 `[x+28, x+32)` 这 4px 的视觉空隙里 = 删除那个文本框。
+    /// 期望：空隙不命中任何动作（要么算旋转，要么 None），绝不许是"删除"。
+    #[test]
+    fn qa_bug2_the_gap_between_rotate_and_delete_must_not_delete() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(800, 600, Palette::dark());
+            c.sel = Some([0, 0, 800, 600]);
+            c.areas = vec![[0, 0, 800, 600]];
+            c.tool = Tool::Text;
+            c.ops.push(Op::Text(
+                "点我会被删".into(),
+                200,
+                300,
+                0xFF0000,
+                TextStyle::default(),
+            ));
+            c.note_new_op(0);
+            assert!(c.pick_edit_at(210, 310), "点中文字必须进可调态");
+            c.draw_edit_sel(); /* 算一次 `el_acts`（正常由 render 调） */
+            let r = c.el_acts;
+            assert!(r[2] > 0, "可调态下必须出现两个浮层按钮");
+            assert_eq!(r[2], 60, "按钮总宽 = 28 + 4 + 28");
+
+            let y = r[1] + r[3] / 2;
+            /* 两颗按钮的**实心区**必须命中自己 */
+            assert_eq!(c.el_act_hit(r[0] + 2, y), Some(ElAct::Rotate), "左键（旋转）没命中");
+            assert_eq!(c.el_act_hit(r[0] + 58, y), Some(ElAct::Delete), "右键（删除）没命中");
+            /* 中间那条 4px 的视觉空隙：不许是删除 */
+            for dx in 28..32 {
+                assert_ne!(
+                    c.el_act_hit(r[0] + dx, y),
+                    Some(ElAct::Delete),
+                    "点两颗按钮之间的空隙（x+{dx}）被当成「删除」—— 会删掉文本框"
+                );
+            }
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== R7：面板 12 行逐条钉住 ==================== */
+    /// 工程师的 `keys_panel_lists_every_new_shortcut` 只验"面板里有这五个词"。
+    /// 这里把 12 行**整表钉死**（双记帐）：谁把 F1 / Del / Ctrl+R / A 删掉，
+    /// 或把键帽改成代码里没人接的东西，都必须先改这张表。
+    ///
+    /// ⚠ 诚实边界：本条只覆盖"面板这一侧"。另一侧（`WM_KEYDOWN` /
+    /// `WM_RBUTTONDOWN` / `wheel_at` 真有没有接）**机器验不了** ——
+    /// 除非把键盘分派抽成纯函数。本轮由 QA 人工逐条核对（见验收报告）。
+    #[test]
+    fn qa_keys_panel_is_pinned_to_the_twelve_documented_rows() {
+        let want: [(&str, &str); 12] = [
+            ("框外拖", "再框一块"),
+            ("再点工具", "回到选框"),
+            ("滚轮", "线条粗细"),
+            ("F", "形状填充"),
+            ("F1", "重新截图"),
+            ("右键", "移除当前块"),
+            ("A", "描边字"),
+            ("Ctrl+R", "旋转"),
+            ("Del", "删除"),
+            ("Ctrl+A", "选中整屏"),
+            ("Ctrl+C", "复制到剪贴板"),
+            ("Esc", "取消"),
+        ];
+        assert_eq!(KEYS_ROWS.len(), 12, "面板行数必须是 12");
+        for (i, (keys, desc)) in want.iter().enumerate() {
+            let joined = KEYS_ROWS[i].0.join("+");
+            assert_eq!(joined, *keys, "第 {i} 行的键帽变了：{joined} != {keys}");
+            assert!(
+                KEYS_ROWS[i].1.contains(desc),
+                "第 {i} 行的动作文案变了：{:?} 不含 {:?}",
+                KEYS_ROWS[i].1,
+                desc
+            );
+        }
+        /* 键帽不许重复（同一颗键写两遍 = 面板自相矛盾） */
+        let mut seen = std::collections::HashSet::new();
+        for (keys, _, _) in KEYS_ROWS {
+            assert!(
+                seen.insert(keys.join("+")),
+                "面板里同一个键帽出现了两次：{}",
+                keys.join("+")
+            );
+        }
+        assert_eq!(keys_panel_h(12), 24 + 24 * 12);
+    }
+
+    /* ================================================================================
+       R9 · 本轮三处真机缺陷的回归锁（工程师加，放在文件最底部这个既有模块里 ——
+       `mk_ctx` / `px_at` / `ink_count` / `clear` 都在这儿，不另开模块）
+
+       ① 箭头只有两种类型 → 三种（线框 / 实心 / 开口），**仍然只有一头有箭头**；
+       ② 文字输入框初始太宽 → 6 个字宽 + 输入时自适应；
+       ③ 文字画完看不到「旋转 / 删除」→ 提交即进入可调态。
+       ================================================================================ */
+
+    /// R9-① **六种**箭头：数量、顺序、单头约束、二级条那一格、类型能落进 op。
+    ///
+    /// 把 R8 的"两头"断言（`arrow_types_only_decorate_one_end`）显式扩到六种 ——
+    /// 那条本来就 `for k in ArrowKind::ALL`，所以"新加的几种会不会带第二个头"是它管的；
+    /// 这里再补三条它管不到的：**数量**、**顺序**、**那一格真的在且宽度对**。
+    ///
+    /// **R11-2 改了期望值**：
+    /// · **原期望**：数量 = 3，顺序 = [实心, 线框, 开口]，且**每一型**的
+    ///   `ends()` 都恒为 `(None, Arrow)`；
+    /// · **新期望**：数量 = 6，顺序 = [实心, 线框, 开口, 圆头, 平头, 直线]，
+    ///   `ends()` 的**起点那一端**仍恒为 `None`（终点那一端按型走）；
+    /// · **为什么**：owner 这一轮要求箭头的下拉从 3 种扩到 6 种
+    ///   （实心楔形 / 线框 / 开口 / 圆头 / 平头 / 直线），
+    ///   后三种直接复用早就存在的 `EndStyle` 端点装饰能力。
+    #[test]
+    fn fix3_six_arrow_kinds_are_one_headed_and_ordered() {
+        assert_eq!(ArrowKind::ALL.len(), 6, "二级条必须是六种箭头（R11-2）");
+        /* ⚠️ R10 改了前三的顺序（原 R9 是 [Outline, Solid, Open]，现在**实心在前** ——
+           owner 那一轮要的是"默认实心 + 下拉第一行就是默认值"），
+           R11-2 又在后面接了 圆头 / 平头 / 直线。顺序见 `ArrowKind::ALL`。 */
+        assert_eq!(
+            ArrowKind::ALL,
+            [
+                ArrowKind::Solid,
+                ArrowKind::Outline,
+                ArrowKind::Open,
+                ArrowKind::Round,
+                ArrowKind::Flat,
+                ArrowKind::Straight,
+            ],
+            "顺序必须是 实心 → 线框 → 开口 → 圆头 → 平头 → 直线（下拉第一行 = 默认值）"
+        );
+        for k in ArrowKind::ALL {
+            assert_eq!(
+                k.ends().0,
+                EndStyle::None,
+                "{k:?}：起点那一端必须什么都没有（单头硬约束）"
+            );
+            assert!(!k.label().is_empty(), "{k:?} 没有标签");
+        }
+        assert_ne!(
+            ArrowKind::Open.ends(),
+            (EndStyle::Arrow, EndStyle::Arrow),
+            "开口箭头绝不许两头都有标记"
+        );
+        assert_ne!(
+            ArrowKind::Round.ends(),
+            (EndStyle::Arrow, EndStyle::Arrow),
+            "圆头箭头绝不许两头都有标记"
+        );
+
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 700, Palette::dark());
+            c.sel = Some([40, 40, 500, 300]);
+            c.tool = Tool::Arrow;
+            c.bar = [200, 260, 900, BAR_H];
+            c.subbar_layout();
+            let (items, _) = c.subbar_items();
+            /* ⚠️ R10：类型格从"三格平铺"变成**一格下拉**（`SubKind::ArrowStyle`），
+               各型的顺序改由 `drop_items(DropKind::Arrow)` 表达（见本模块后面那条
+               `r10_arrow_dropdown_lists_six_kinds_in_order`）。这里只钉
+               "那一格真的在、宽度是下拉格宽、且与头部格不重叠"。 */
+            let cell = items
+                .iter()
+                .find(|(k, _)| *k == SubKind::ArrowStyle)
+                .expect("二级条缺箭头样式下拉格")
+                .1;
+            assert_eq!(cell[2], ARROW_CELL_W, "样式下拉格宽 {} != ARROW_CELL_W", cell[2]);
+            let head_cell = items
+                .iter()
+                .find(|(k, _)| *k == SubKind::ArrowHead)
+                .expect("二级条缺箭头头部档格")
+                .1;
+            assert!(
+                cell[0] + cell[2] <= head_cell[0],
+                "样式格与头部格重叠：{cell:?} / {head_cell:?}"
+            );
+            /* 六种类型都要能**落进 op**（撤销 / 重做搬的是 op，不能只剩数据层枚举） */
+            for k in ArrowKind::ALL {
+                c.set_arrow_kind(k);
+                assert_eq!(c.arrow_kind, k, "{k:?} 没写进 Ctx");
+                assert_eq!(
+                    (c.arrow_head, c.arrow_tail),
+                    k.ends(),
+                    "{k:?}：选类型之后两端装饰必须收成「只有终点有装饰」"
+                );
+                match c.make_op((100, 100), (200, 100), &[]) {
+                    Some(Op::Arrow(_, _, _, _, h, t, kk, _)) => {
+                        assert_eq!((h, t), k.ends(), "{k:?} 的端点装饰错了");
+                        assert_eq!(kk, k, "{k:?} 的类型没落进 op");
+                    }
+                    _ => panic!("{k:?} 没生成 Op::Arrow"),
+                }
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R9-② 三种箭头**画出来**必须一眼可分（像素层），且三种在起点端都干净。
+    ///
+    /// 用两个探针合成每一种的"像素签名"，三种签名必须**互不相同**：
+    /// ```text
+    ///   探针 J = (尖端往回 hl-3 px, 中轴上方 5px)   ← 头部内部、离轴 5px
+    ///   探针 K = (尖端往回 hl+8 px, 中轴上)         ← 头**后面**的杆心
+    ///
+    ///   线框 Outline → J 空、K 空（杆是双线空心轮廓，中轴上是空的）
+    ///   实心 Solid   → J 有墨（三角内部）、K 有墨（实心杆）
+    ///   开口 Open    → J 空（V 只有两条边）、K 有墨（**实心细杆**）
+    /// ```
+    /// 于是三型在 (J, K) 上是三条互不相同的记录：(0,0) / (1,1) / (0,1)
+    /// —— 任何两型被画成同一副样子，这条立刻红。
+    /// 顺带把"起点端外侧 5~16px 不许有墨"对三种一起验一遍（单头约束的像素侧）。
+    ///
+    /// **R11-2 改了范围**：这条只钉**前三种**（实心 / 线框 / 开口）——
+    /// 原期望是"六型共用这两个探针且签名两两不同"，但 R11-2 接进来的三型
+    /// （圆头 / 平头 / 直线）与老三型在这两个探针上**必然撞车**
+    /// （圆头的杆心与开口的杆心都在 K 上有墨 —— 它们的差别在**端点**，
+    /// 不在这两个探针能看见的地方）。
+    /// 所以"六型两两可分"改由新用例 `r11_six_arrow_kinds_are_pairwise_distinguishable`
+    /// 用**整幅墨迹掩码**来钉（那才是"一眼分得出来"的真正判据）。
+    #[test]
+    fn fix3_three_arrow_kinds_paint_different_heads() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(500, 200, Palette::dark());
+            let (p0, p1, w) = ((100, 100), (400, 100), 6i32);
+            let hl = arrow_len(w, 300.0) as i32;
+            let painted = |c: &Ctx, x: i32, y: i32| -> bool {
+                let p = px_at(c, x, y);
+                p[0] != 0 || p[1] != 0 || p[2] != 0
+            };
+            let mut sig: Vec<(ArrowKind, bool, bool)> = Vec::new();
+            for k in ArrowKind::ALL[..3].iter().copied() {
+                clear(&c);
+                c.draw_op(&Op::Arrow(
+                    p0,
+                    p1,
+                    0x1122_33,
+                    w,
+                    EndStyle::None,
+                    EndStyle::Arrow,
+                    k,
+                    ArrowHead::Normal,
+                ));
+                /* ① 起点端：头长 26px，第二个箭头会占 100-26..100 那一段外侧，
+                      所以退到 p0 外面 5~16px 采样（杆自己的方头只探 w/2 = 3px） */
+                for d in 5..=16 {
+                    for t in -10i32..=10 {
+                        let (x, y) = (p0.0 - d, p0.1 + t);
+                        assert!(
+                            !painted(&c, x, y),
+                            "{k:?}：起点外侧 ({x},{y}) 有墨 —— 那一端出现了第二个标记"
+                        );
+                    }
+                }
+                /* ② 尖端必须有墨（三型都得"真的有箭头"） */
+                let mut tip_ink = false;
+                for x in 394..=400 {
+                    for y in 94..=106 {
+                        tip_ink |= painted(&c, x, y);
+                    }
+                }
+                assert!(tip_ink, "{k:?} 的尖端一个像素都没画");
+                /* ③ 两个探针 */
+                let j = painted(&c, p1.0 - hl + 3, p1.1 + 5);
+                let kk = painted(&c, p1.0 - hl - 8, p1.1);
+                sig.push((k, j, kk));
+            }
+            let got: Vec<(bool, bool)> = sig.iter().map(|(_, j, k)| (*j, *k)).collect();
+            /* ⚠️ R10：`ArrowKind::ALL` 的顺序改成 实心 → 线框 → 开口，
+               所以这里的期望值跟着换位（原 `[(F,F),(T,T),(F,T)]` 是 线框/实心/开口 时代的）。
+               三型仍然两两不同：实心 (T,T)、线框 (F,F)、开口 (F,T)。 */
+            assert_eq!(
+                got,
+                vec![(true, true), (false, false), (false, true)],
+                "三种箭头的像素签名必须互不相同（实心 / 线框 / 开口，实际 {sig:?}）"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R9-③ 输入框**初始窄**、仍整块夹在画布内、高度与左上角对位一个像素都没变；
+    /// 输入自适应（`text_edit_fit_w`）双向可窄可宽、守住上下限、不越出画布。
+    ///
+    /// ⚠ **R9b 改了这条的期望值**：初始宽不再是 `px * EDIT_W_CHARS`（它和自适应是两套
+    /// 刻度，敲第一个字会掉 112px），而是 `text_edit_fit_w(空串宽, bx, cw)` ——
+    /// 与自适应**同一个纯函数**。下面钉的就是这个等式（不是放宽）。
+    #[test]
+    fn fix3_text_box_starts_narrow_and_fit_width_follows_the_text() {
+        let (cw, ch) = (1400, 900);
+        /* ① owner 的抱怨点：17px 字号下初始框必须"窄"（老值 18 字宽 = 306px） */
+        let r = text_edit_rect(400, 300, 17, cw, ch);
+        assert!(r[2] <= 120, "17px 字号的初始框还是太宽：{}px", r[2]);
+        assert!(r[2] >= EDIT_W_FLOOR, "初始框比下限还窄：{}px", r[2]);
+        /* R9b：初始宽 == 自适应公式对「空串」（实测宽 = 一个字号宽）给出的值 */
+        assert_eq!(
+            r[2],
+            text_edit_fit_w(17, r[0], cw),
+            "初始宽必须等于自适应公式的值（两套刻度会让框跳一下）"
+        );
+        /* ② 高与左上角的规则**一个字都没改**（打字位置 = 提交后位置的唯一依据） */
+        assert_eq!(r[3], (17 + 8).max(20), "框高变了（会与提交后的文字错位）");
+        assert_eq!((r[0], r[1]), (400 - 2, 300 - 2), "框左上角的内缩规则变了");
+
+        /* ③ 仍整块夹在画布内（沿用 `text_edit_rect_stays_on_canvas` 的边界遍历手法） */
+        let cases = [
+            ("常规", 400, 300),
+            ("贴右边", cw - 5, 300),
+            ("贴底边", 400, ch - 5),
+            ("贴右下角", cw - 3, ch - 3),
+            ("左上角外（负数点）", -20, -20),
+        ];
+        for (name, x, y) in cases {
+            for sel in 0..TEXT_SIZES.len() {
+                let px = text_px(sel);
+                let r = text_edit_rect(x, y, px, cw, ch);
+                assert!(
+                    r[0] >= 0 && r[1] >= 0 && r[0] + r[2] <= cw && r[1] + r[3] <= ch,
+                    "{name}（字号档 {sel}）：初始框 {r:?} 出画布 {cw}x{ch}"
+                );
+                assert!(r[2] >= 40 && r[3] >= 20, "{name}：框被压得太小 {r:?}");
+                /* ④ 自适应之后的宽度也不许把框推出画布（对这五种落点逐档验） */
+                for measured in [0i32, 40, 120, 300, 2000] {
+                    let w2 = text_edit_fit_w(measured, r[0], cw);
+                    assert!(
+                        w2 >= 40 && w2 <= EDIT_W_CAP,
+                        "{name}：自适应宽度 {w2} 越界（实测字宽 {measured}）"
+                    );
+                    assert!(
+                        r[0] + w2 <= cw,
+                        "{name}：自适应后框伸到画布外（bx={} w={w2} cw={cw}）",
+                        r[0]
+                    );
+                }
+            }
+        }
+
+        /* ⑤ 自适应本身：短字窄、长字宽、**删字要能收窄**（不是只增不减） */
+        assert_eq!(
+            text_edit_fit_w(0, 100, cw),
+            EDIT_W_FLOOR,
+            "空框必须收到下限（一个插入符 + 内距）"
+        );
+        let short = text_edit_fit_w(60, 100, cw);
+        let long = text_edit_fit_w(300, 100, cw);
+        assert!(short < long, "长字的框必须更宽：{short} vs {long}");
+        assert_eq!(long, 300 + EDIT_W_PAD, "宽度 = 实测字宽 + 内距");
+        /* 同一个函数、字数变少就变窄 —— 这就是"删字能收窄"在代码层的形态 */
+        assert!(
+            text_edit_fit_w(20, 100, cw) < text_edit_fit_w(180, 100, cw),
+            "删字之后框没有收窄（宽度只增不减）"
+        );
+        /* ⑥ 上限 640 仍然有效 */
+        assert_eq!(text_edit_fit_w(5000, 100, 4000), EDIT_W_CAP, "上限被突破了");
+    }
+
+    /// R9-④ 文字**提交即进入可调态**（这是「画完看不到旋转 / 删除」的根因修复），
+    /// 而**非文字元素仍然只画虚线框、不画那两个按钮**（owner 明确按钮只给文本框）。
+    ///
+    /// 测的是生产路径本身：`commit_text` 里"已读到字符串、EDIT 已销毁"之后的半步
+    /// 就是 `finish_text_commit`（抽出来正是为了能在没有真窗口的测试里跑）。
+    #[test]
+    fn fix3_committed_text_enters_edit_state_and_shows_the_two_buttons() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(800, 600, Palette::dark());
+            c.sel = Some([0, 0, 800, 600]);
+            c.areas = vec![[0, 0, 800, 600]];
+            c.tool = Tool::Text;
+
+            /* ① 提交一段文字 */
+            let i = c.finish_text_commit("你好", 200, 300).expect("文字没落库");
+            assert_eq!(i, 0, "第一条标注的下标必须是 0");
+            assert_eq!(c.ops.len(), 1, "文字没进 ops");
+            assert_eq!(c.cur_op, Some(0), "`cur_op` 的语义不许变（= 当前工具画出来的那个）");
+            assert_eq!(
+                c.edit_op,
+                Some(0),
+                "文字提交后**必须**进入可调态 —— 否则用户打完字看不到虚线框和「旋转 / 删除」"
+            );
+
+            /* ② 两个浮层按钮真的出现了（这就是 owner 要看到的那两颗） */
+            c.draw_edit_sel();
+            let acts = c.el_acts;
+            assert_eq!(acts[2], 60, "可调态下必须出现两个浮层按钮（28 + 4 + 28），实际 {acts:?}");
+            let y = acts[1] + acts[3] / 2;
+            assert_eq!(
+                c.el_act_hit(acts[0] + 2, y),
+                Some(ElAct::Rotate),
+                "左按钮不是「旋转」"
+            );
+            assert_eq!(
+                c.el_act_hit(acts[0] + 58, y),
+                Some(ElAct::Delete),
+                "右按钮不是「删除」"
+            );
+
+            /* ③ 空白文字不落库，也不许凭空开出一个可调态 */
+            c.edit_op = None;
+            assert_eq!(c.finish_text_commit("   ", 10, 10), None, "空白文字不该落库");
+            assert_eq!(c.ops.len(), 1, "空白文字被塞进 ops 了");
+            assert!(c.edit_op.is_none(), "空白文字也开了可调态");
+
+            /* ④ 非文字元素：**只有虚线框、没有那两个按钮**（`draw_edit_sel` 的早退） */
+            c.ops.push(Op::Rect([50, 50, 120, 80], 0xFF0000, 3, false));
+            c.note_new_op(1);
+            assert!(c.edit_op.is_none(), "画完矩形不该自己进可调态");
+            c.edit_op = Some(1);
+            clear(&c);
+            c.draw_edit_sel();
+            assert_eq!(c.el_acts, [0; 4], "矩形不该出现「旋转 / 删除」按钮");
+            assert!(ink_count(&c) > 0, "可调态的虚线框没画出来（框本身还是要有）");
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ================================================================================
+       R9b · 本轮两条真机/复算缺陷的回归锁
+       ① 初始宽与自适应必须是**同一把尺子**（敲第一个字不许缩）；
+       ② 箭头"点一下不拖"不许留残渣，且零长度几何不退化。
+       ================================================================================ */
+
+    /// R9b-① **初始宽 == 第一笔自适应的目标**（"点下去不跳变"的判据）。
+    ///
+    /// 为什么必须用**真实字号档**（`text_px(0..8)` = 32/44/56/80/104/128/152/200）：
+    /// 上一轮那条用 `px = 17`，而 UI 里根本选不出 17px —— 夹具失真时"不跳变"这条
+    /// 判据就失去了意义。
+    ///
+    /// 判据分两层，都不许是"同一个变量跟自己比"：
+    /// ① 初始宽 `r[2]` **恒等于** `text_edit_fit_w(px, r[0], cw)`（空串的实测宽 = 一个字号宽）；
+    /// ② 敲**第一个真字**（用 GDI 实测一个汉字的宽，不是拿公式套）之后的目标宽
+    ///    **不小于**初始宽 —— 也就是"敲第一个字，框不会缩"。
+    ///    这一条能红：把初始宽改回 `px * 6`（32px 档 = 192），`after` 只有 80 → 立刻失败。
+    #[test]
+    fn fix3b_text_box_initial_width_equals_the_first_keystroke_target() {
+        unsafe {
+            let (c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            let (cw, x, y) = (1400i32, 400i32, 300i32);
+            for sel in 0..TEXT_SIZES.len() {
+                let px = text_px(sel);
+                let st = TextStyle {
+                    size: px,
+                    ..TextStyle::default()
+                };
+                /* 一个汉字的**真实**像素宽（走生产用的那条 GDI 量宽路径） */
+                let first = c.text_width("国", &st);
+                assert!(first > 0, "字号 {px}：量不出一个汉字的宽度");
+                let r = text_edit_rect(x, y, px, cw, 900);
+                assert_eq!(
+                    r[2],
+                    text_edit_fit_w(px, r[0], cw),
+                    "字号档 {sel}（{px}px）：初始宽 {} 与自适应公式 {} 不是同一个刻度 —— \
+                     敲第一个字会跳一下",
+                    r[2],
+                    text_edit_fit_w(px, r[0], cw)
+                );
+                let after = text_edit_fit_w(first, r[0], cw);
+                assert!(
+                    after >= r[2],
+                    "字号档 {sel}（{px}px）：敲第一个字时框从 {} 缩到 {after} —— \
+                     这就是 owner 一眼能看见的\"框跳一下\"",
+                    r[2]
+                );
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R9b-② **箭头点一下不拖 → 不落库**；零长度几何也不许退化。
+    ///
+    /// 三型残渣本来各不相同（实心黑三角 / 线框什么都看不见 / 开口一个 w×w 方块），
+    /// 所以判据必须对**三种类型**都成立，并且对"刚好够长"的箭头**仍然落库**
+    /// （阳性对照：否则把门禁写成"永远 None"也能过）。
+    #[test]
+    fn fix3b_arrow_click_without_drag_leaves_no_residue() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
+            c.tool = Tool::Arrow;
+            c.sel = Some([0, 0, 400, 300]);
+            for k in ArrowKind::ALL {
+                c.set_arrow_kind(k);
+                /* ① 点一下不拖（p0 == p1）→ 不产生 op */
+                assert!(
+                    c.make_op((100, 100), (100, 100), &[]).is_none(),
+                    "{k:?}：零长度箭头仍然落库了（用户点一下会得到莫名其妙的黑点）"
+                );
+                /* ② 1px 的手抖也不落库（门禁是 2px） */
+                assert!(
+                    c.make_op((100, 100), (101, 100), &[]).is_none(),
+                    "{k:?}：1px 的抖动仍然落库了"
+                );
+                /* ③ 阳性对照：够长了就必须落库（门禁不许宽到把正常箭头吃掉） */
+                assert!(
+                    c.make_op((100, 100), (102, 100), &[]).is_some(),
+                    "{k:?}：2px 的箭头被门禁吃掉了"
+                );
+                /* ④ 零长度几何：两须尖不许塌在同一点（方向兜底） */
+                let (a, b) = {
+                    let [a, b] = open_arrow_barbs((100, 100), (100, 100), 6, 1.0);
+                    (a, b)
+                };
+                assert!(
+                    (a.0 - b.0).abs() > 1.0 || (a.1 - b.1).abs() > 1.0,
+                    "{k:?}：零长度时两个须尖塌成了同一点 {a:?} / {b:?}（会画成一个方块）"
+                );
+            }
+            /* ⑤ 走真实拖拽路径也要一致：`Drag::Draw` 抬起时拿不到 op 就不会 push */
+            let before = c.ops.len();
+            c.tool = Tool::Arrow;
+            assert!(c.make_op((50, 50), (50, 50), &[]).is_none());
+            assert_eq!(c.ops.len(), before, "零长度箭头被塞进了 ops");
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+}
+
+/* ================================================================================================
+   QA · R9 独立反例（严过关，2026-12-04）
+
+   与工程师的 `am0007_qa_tests::fix3_*` **分开一个模块**：同一份生产代码，**不同的判据**。
+   为什么要重写一遍而不是复用他那些：
+   ① 他的 R2 用例用 `px = 17` 做夹具，而 UI 里唯一的字号来源是
+      `text_px(0..8)` = 32/44/56/80/104/128/152/200 —— 17 **选不出来**，
+      于是"初始框 ≤ 120px"这条在他的夹具上恒真、在真实字号上恒假（见
+      `qa_r9_text_box_stays_inside_a_narrow_canvas_for_every_real_font_size`）。
+   ② 他的"起点端干净"用例采样的是 **p0 外侧** 5~16px。可是 `end_shape` 给 p0 端的
+      三角**尖在 p0、底朝 p1**，整个三角都在 p0 里面 —— 第二个箭头根本不会长到 p0 外面。
+      那种判据在结构上**看不见**"两头都有箭头"。这里换成"第二头楔形带"探测器
+      （`second_head_ink`），并带阳性对照证明它真能看见。
+
+   每一条反例都必须**有可能红**，所以每条都配一个"阳性对照"（positive control）：
+   故意构造一幅**应当违反**该判据的图 / 一组应当越界的参数，断言判据在那里确实报错。
+   没有阳性对照的断言等于没写 —— 它可能只是把同一个变量跟自己比。
+   ================================================================================================ */
+#[cfg(test)]
+mod qa_r9_counter_tests {
+    use super::bar_preview::mk_ctx;
+    use super::*;
+
+    unsafe fn clear(c: &Ctx) {
+        let px = std::slice::from_raw_parts_mut(c.bits, (c.w * c.h * 4) as usize);
+        px.fill(0);
+    }
+
+    fn px_at(c: &Ctx, x: i32, y: i32) -> [u8; 4] {
+        if x < 0 || y < 0 || x >= c.w || y >= c.h {
+            return [0; 4];
+        }
+        unsafe {
+            let px = std::slice::from_raw_parts(c.bits as *const u8, (c.w * c.h * 4) as usize);
+            let o = ((y as usize) * (c.w as usize) + x as usize) * 4;
+            [px[o], px[o + 1], px[o + 2], px[o + 3]]
+        }
+    }
+
+    fn inked(c: &Ctx, x: i32, y: i32) -> bool {
+        let p = px_at(c, x, y);
+        p[0] != 0 || p[1] != 0 || p[2] != 0
+    }
+
+    fn ink_total(c: &Ctx) -> usize {
+        unsafe {
+            std::slice::from_raw_parts(c.bits as *const u8, (c.w * c.h * 4) as usize)
+                .chunks_exact(4)
+                .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+                .count()
+        }
+    }
+
+    /// **"第二个箭头"探测器**：起点端那个**头后楔形带**里有多少墨。
+    ///
+    /// 为什么不是"p0 外侧有没有墨"：`end_shape` 给 p0 端的三角是**尖在 p0、底朝 p1**，
+    /// 整块都在 p0 内侧 —— 第二个箭头在结构上就不会长到 p0 外面去。
+    /// 它真正会出现的地方是 **p0 与"头底"之间、偏离轴线超出杆半宽的那对楔形**：
+    /// 单头时那里只有一条 w 宽的杆（干净）；两头时那里是半个三角 / 一根 V 须。
+    ///
+    /// 采样带（沿轴 `s`、垂直 `t`，都以 p0 为原点、u 为轴向）：
+    /// `s ∈ [12, hl-4]`、`|t| ∈ [w/2 + 4, 0.42×hl]`。两个下界都刻意留了余量，
+    /// 保证**杆自己的方头**（探出 w/2）与 AA 毛边不会被误判成第二个头。
+    fn second_head_ink(c: &Ctx, p0: (i32, i32), p1: (i32, i32), w: i32) -> usize {
+        let (dx, dy) = ((p1.0 - p0.0) as f32, (p1.1 - p0.1) as f32);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-3);
+        let (ux, uy) = (dx / len, dy / len);
+        let hl = arrow_len(w, len);
+        let hw = hl * 0.42;
+        let t_lo = (((w.max(1) as f32) * 0.5) + 4.0).ceil() as i32;
+        let t_hi = hw.floor() as i32;
+        let s_lo = 12i32;
+        let s_hi = (hl as i32 - 4).max(s_lo + 1);
+        let mut n = 0usize;
+        let mut t = t_lo;
+        while t <= t_hi {
+            for sign in [1i32, -1] {
+                let mut s = s_lo;
+                while s <= s_hi {
+                    let (fx, fy) = (p0.0 as f32, p0.1 as f32);
+                    let x = (fx + ux * s as f32 - uy * (t * sign) as f32).round() as i32;
+                    let y = (fy + uy * s as f32 + ux * (t * sign) as f32).round() as i32;
+                    if inked(c, x, y) {
+                        n += 1;
+                    }
+                    s += 1;
+                }
+            }
+            t += 1;
+        }
+        n
+    }
+
+    /// 反例 1：**三种箭头、四个方向，起点端都不许出现第二个标记**。
+    ///
+    /// 需求 R1 的硬约束是"三种类型都只能终点有箭头，起点永远不许有任何标记"。
+    /// 数据层由 `ArrowKind::ends()` 保证（老用例 `arrow_types_only_decorate_one_end` 管），
+    /// 但数据对不等于画面对 —— 这里从**像素**这一侧再验一遍，而且换掉采样几何
+    /// （见 `second_head_ink` 的说明：p0 外侧采样看不见第二个头）。
+    ///
+    /// 阳性对照放在最后：数据层**要求**两头都有箭头时，同一个探测器必须报出非零，
+    /// 否则前面那些 `== 0` 只是"探测器坏了"。
+    #[test]
+    fn qa_r9_no_kind_paints_a_second_head_in_four_directions() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(520, 420, Palette::dark());
+            const W: i32 = 8;
+            let cases: [((i32, i32), (i32, i32)); 4] = [
+                ((100, 100), (420, 100)),   /* 向右 */
+                ((420, 100), (100, 100)),   /* 向左（负方向） */
+                ((100, 100), (100, 380)),   /* 向下 */
+                ((420, 380), (110, 120)),   /* 左上（dx、dy 都为负） */
+            ];
+            for k in ArrowKind::ALL {
+                for (p0, p1) in cases {
+                    /* ⚠ 必须走**生产数据路径**（`set_arrow_kind` → `make_op`），不能手搓 op。
+                       手搓的话 `(None, Arrow)` 是写死在夹具里的 —— 万一 `ArrowKind::ends()`
+                       哪天被改回 `(Arrow, Arrow)`，这条用例仍然全绿，等于没守。
+                       这里先钉数据层，再把**同一份 op** 画出来钉像素层，两条一起走。 */
+                    c.tool = Tool::Arrow;
+                    c.width = W;
+                    c.set_arrow_kind(k);
+                    let op = c
+                        .make_op(p0, p1, &[])
+                        .unwrap_or_else(|| panic!("{k:?} 没生成 op"));
+                    match &op {
+                        Op::Arrow(_, _, _, _, h, t, kk, _) => {
+                            assert_eq!(
+                                (*h, *t),
+                                k.ends(),
+                                "{k:?}：数据层两端装饰不是「只有终点有装饰」—— 起点端有标记"
+                            );
+                            assert_eq!(*kk, k, "{k:?} 的类型没落进 op");
+                        }
+                        _ => panic!("{k:?} 生成的不是 Op::Arrow"),
+                    }
+                    clear(&c);
+                    c.draw_op(&op);
+                    assert!(
+                        ink_total(&c) > 400,
+                        "{k:?} {p0:?}->{p1:?}：几乎没画出东西（{} 个墨点），干净无从谈起",
+                        ink_total(&c)
+                    );
+                    let n = second_head_ink(&c, p0, p1, W);
+                    assert_eq!(
+                        n, 0,
+                        "{k:?} {p0:?}->{p1:?}：起点端出现第二个标记（楔形带里有 {n} 个墨点）"
+                    );
+                }
+            }
+            /* ---- 阳性对照：探测器必须能看见"两头都有箭头" ---- */
+            for k in [ArrowKind::Solid, ArrowKind::Open] {
+                clear(&c);
+                c.draw_op(&Op::Arrow(
+                    (100, 100),
+                    (420, 100),
+                    0xFFFFFF,
+                    W,
+                    EndStyle::Arrow,
+                    EndStyle::Arrow,
+                    k,
+                    ArrowHead::Normal,
+                ));
+                let n = second_head_ink(&c, (100, 100), (420, 100), W);
+                assert!(
+                    n > 0,
+                    "{k:?}：数据层两头都要箭头，探测器却什么都没看见 —— 上面那些 == 0 是空判据"
+                );
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 反例 2：**三种箭头的头部像素签名必须两两不同**（独立于工程师那套探针）。
+    ///
+    /// 探针只有两个，但都刻意放在"三种形态必然分叉"的位置（`w = 8`、长 320、朝右，
+    /// 于是 `hl = min(8+24, 192) = 32`、`hw = 13.44`）：
+    /// - `J = (尖端往回 29px, 离轴 5px)`：实心三角在这里**内部**（半宽 12.2），
+    ///   开口的 V 边在 `t = 0.42×29 = 12.2`（远端 4px 外），线框只有描边 → 三者 (T,F,F)；
+    /// - `K = (尖端往回 50px, 轴心)`：实心 / 开口的**杆**在这里，线框的杆是空心的 → (T,T,F)。
+    /// 于是签名 `(J,K)` = 线框 (F,F)、实心 (T,T)、开口 (F,T)，三条互不相同。
+    ///
+    /// 阳性对照：把"实心"的期望签名套给开口的实测签名 —— 必须**不相等**，
+    /// 否则说明判据对这两种根本没有分辨力。
+    ///
+    /// **R11-2 改了范围**：只钉**前三种**。原期望是"六型共用这两个探针"，
+    /// 但 R11-2 接进来的三型里"直线"**根本没有头**（`head_off_axis` 恒为 0），
+    /// 而圆头 / 平头的"头"是一个点 / 一条杠，与楔形 / V 形分叉的位置不同 ——
+    /// 这条探针只对"楔形 / 轮廓 / V 形"这三型有分辨力。
+    /// "六型两两可分"由 `r11_six_arrow_kinds_are_pairwise_distinguishable` 用
+    /// **整幅墨迹掩码**来钉。
+    #[test]
+    fn qa_r9_three_kinds_have_pairwise_different_head_signatures() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(520, 220, Palette::dark());
+            let (p0, p1) = ((100, 110), (420, 110));
+            const W: i32 = 8;
+            let hl = arrow_len(W, 320.0);
+            assert!((hl - 32.0).abs() < 0.01, "hl 变了（{hl}）—— 探针偏移要跟着改");
+            let probes = [(420 - 29, 110 + 5), (420 - hl as i32 - 18, 110)];
+            /* `H` = 头部**偏离轴线**那半边的墨量（`x ∈ [尖端-hl, 尖端]`、
+               `y ∈ [轴 - hw - 2, 轴 - w/2 - 2]`）。它守的是"这一型到底有没有头"：
+               `J`/`K` 两个点探针**看不见"一根光杆"** —— 没有头的开口箭头签名仍然是
+               (J=F, K=T)，与正确的 Open 一模一样。三型在这个带子里都必须有可观墨量，
+               光杆则必然是 **0**（杆只占 `|t| ≤ w/2`）。 */
+            let head_off_axis = |c: &Ctx| -> usize {
+                let mut n = 0;
+                let mut y = 110 - hl as i32 * 42 / 100 - 2;
+                while y <= 110 - W / 2 - 2 {
+                    let mut x = 420 - hl as i32;
+                    while x <= 420 {
+                        if inked(c, x, y) {
+                            n += 1;
+                        }
+                        x += 1;
+                    }
+                    y += 1;
+                }
+                n
+            };
+            let mut sig: Vec<(ArrowKind, bool, bool)> = Vec::new();
+            for k in ArrowKind::ALL[..3].iter().copied() {
+                clear(&c);
+                c.draw_op(&Op::Arrow(
+                    p0,
+                    p1,
+                    0xFFFFFF,
+                    W,
+                    EndStyle::None,
+                    EndStyle::Arrow,
+                    k,
+                    ArrowHead::Normal,
+                ));
+                let h = head_off_axis(&c);
+                assert!(
+                    h > 40,
+                    "{k:?}：头部偏离轴线的那半边只有 {h} 个墨点 —— 头没画出来（光杆）"
+                );
+                sig.push((
+                    k,
+                    inked(&c, probes[0].0, probes[0].1),
+                    inked(&c, probes[1].0, probes[1].1),
+                ));
+            }
+            /* ⚠️ R10：`ArrowKind::ALL` 顺序变成 实心 → 线框 → 开口，期望值跟着换位。
+               三型仍然各自不同：实心 (T,T)、线框 (F,F)、开口 (F,T)。
+               另外 R10 把实心改成**填充楔形**：探针 J 落在"头部从尖端往回 29px、
+               离轴 5px"处，楔形在该处的半宽 ≈ 16.6×29/32 = 15 > 5，所以仍是 T；
+               探针 K（尖端往回 hl+18 = 50px，轴心）落在楔形杆上（半宽 ≈ 13）→ T。
+               即"实心 = (T,T)"这条判据对楔形依然成立（不是放宽，是同一处几何复算过）。 */
+            assert_eq!(
+                sig,
+                vec![
+                    (ArrowKind::Solid, true, true),
+                    (ArrowKind::Outline, false, false),
+                    (ArrowKind::Open, false, true),
+                ],
+                "三种箭头的头部像素签名没分开（实心 / 线框 / 开口）"
+            );
+            /* 阳性对照：签名之间必须真的互不相同（不是"三条都写了但判据恒等"） */
+            let pairs = [(0usize, 1usize), (0, 2), (1, 2)];
+            for (i, j) in pairs {
+                let (_, j1, k1) = sig[i];
+                let (_, j2, k2) = sig[j];
+                assert_ne!(
+                    (j1, k1), (j2, k2),
+                    "{:?} 与 {:?} 的签名相同 —— 这两型画出来一模一样",
+                    sig[i].0, sig[j].0
+                );
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 反例 2b：**六种样式的图标必须两两可分**。
+    ///
+    /// ⚠️ **R10 改了取法（需求必然）**：以前三型各占一格、一次 `render` 就能同时看到
+    /// 三个图标；现在只有**一格**（图标 = 当前样式 + ▾），所以换三次 `arrow_kind`
+    /// 各画一遍，取**同一格**的墨迹掩码再两两数差异像素。底色完全一致（同一格、
+    /// 同一悬停态），所以不存在"底色不同所以必然不同"的假绿。
+    ///
+    /// **R11-2 改了范围**：从 3 型两两比（3 对）扩到 **6 型两两比（15 对）** ——
+    /// 新增的圆头 / 平头 / 直线也必须两两可分，否则下拉里六行看着像三行。
+    #[test]
+    fn qa_r9_subbar_six_arrow_icons_are_pairwise_different() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 700, Palette::dark());
+            c.sel = Some([40, 40, 500, 300]);
+            c.tool = Tool::Arrow;
+            c.bar = [200, 260, 900, BAR_H];
+            c.render();
+            let cell = c
+                .sub_rect(SubKind::ArrowStyle)
+                .expect("二级条缺箭头样式下拉格");
+            let mask = |c: &Ctx, cell: [i32; 4]| -> Vec<bool> {
+                let bg = px_at(c, cell[0] + 2, cell[1] + 2);
+                let mut v = Vec::new();
+                for dy in 3..cell[3] - 3 {
+                    for dx in 3..cell[2] - 3 {
+                        v.push(px_at(c, cell[0] + dx, cell[1] + dy) != bg);
+                    }
+                }
+                v
+            };
+            let mut m: Vec<Vec<bool>> = Vec::new();
+            for k in ArrowKind::ALL {
+                c.arrow_kind = k;
+                clear(&c);
+                c.render();
+                m.push(mask(&c, cell));
+            }
+            let diff = |a: &Vec<bool>, b: &Vec<bool>| -> usize {
+                a.iter().zip(b.iter()).filter(|(x, y)| x != y).count()
+            };
+            for i in 0..m.len() {
+                for j in (i + 1)..m.len() {
+                    let d = diff(&m[i], &m[j]);
+                    assert!(
+                        d > 12,
+                        "第 {i} 型与第 {j} 型的图标只差 {d} 个像素 —— 一眼分不出来"
+                    );
+                }
+            }
+            /* 六个都必须真的画了东西（否则"互相不同"可能只是"一格全空、一格全满"） */
+            for (i, mi) in m.iter().enumerate() {
+                let n = mi.iter().filter(|b| **b).count();
+                assert!(n > 20, "第 {i} 型的图标只有 {n} 个墨点，等于没画");
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 反例 3：`open_arrow_barbs` 在**极端几何**下不许 NaN / 翻转 / 须根跑飞。
+    ///
+    /// 覆盖：极短线（长度 3 < 头长 6）、负方向（右下 → 左上）、超粗线宽（w = 24）、
+    /// 竖直向上（dy 为负）。判据是三条硬不变量：
+    /// ① 两个须尖都有限（不是 NaN / Inf）；
+    /// ② 两个须尖沿轴投影 **≤ 0**（都不许跑到尖端前面 —— 那就是"箭头翻转"）；
+    /// ③ 两个须尖关于轴线对称、且须根正好落在尖端身后 `hl` 处。
+    ///
+    /// 零长度（`p0 == p1`）**单独一档**：那时轴向退化，`arrow_len` 的下限 6 还在，
+    /// 于是两个须尖会**塌到尖端上**（与 `Outline` 同病；`Solid` 有 (0,0)→(1,0) 兜底
+    /// 所以还能看见一个三角）。这里只钉"不许 NaN、不许跑飞"，塌缩本身进报告 P3。
+    #[test]
+    fn qa_r9_open_barbs_survive_degenerate_and_extreme_geometry() {
+        let check = |tag: &str, p0: (i32, i32), p1: (i32, i32), w: i32| {
+            let b = open_arrow_barbs(p0, p1, w, 1.0);
+            let (dx, dy) = ((p1.0 - p0.0) as f32, (p1.1 - p0.1) as f32);
+            let len = (dx * dx + dy * dy).sqrt().max(1e-3);
+            let (ux, uy) = (dx / len, dy / len);
+            let (nx, ny) = (-uy, ux);
+            let hl = arrow_len(w, len);
+            let tip = (p1.0 as f32, p1.1 as f32);
+            for (i, (x, y)) in b.iter().enumerate() {
+                assert!(
+                    x.is_finite() && y.is_finite(),
+                    "{tag}：须 {i} 是 NaN / Inf（{b:?}）"
+                );
+                let s = (x - tip.0) * ux + (y - tip.1) * uy;
+                assert!(
+                    s <= 1e-3,
+                    "{tag}：须 {i} 跑到尖端**前面**去了（沿轴 s = {s}）—— 箭头翻转"
+                );
+            }
+            let mid = ((b[0].0 + b[1].0) / 2.0, (b[0].1 + b[1].1) / 2.0);
+            let s_mid = (mid.0 - tip.0) * ux + (mid.1 - tip.1) * uy;
+            let t_mid = (mid.0 - tip.0) * nx + (mid.1 - tip.1) * ny;
+            assert!(
+                t_mid.abs() <= 0.75,
+                "{tag}：两个须尖不对称（垂直于轴偏了 {t_mid}）"
+            );
+            assert!(
+                (s_mid + hl).abs() <= 0.75,
+                "{tag}：须根不在尖端身后 hl = {hl} 处（实际 s = {s_mid}）"
+            );
+            let t0 = (b[0].0 - tip.0) * nx + (b[0].1 - tip.1) * ny;
+            let t1 = (b[1].0 - tip.0) * nx + (b[1].1 - tip.1) * ny;
+            assert!(
+                t0 * t1 < 0.0,
+                "{tag}：两个须尖在同一侧（{t0} / {t1}）—— V 形没张开"
+            );
+            assert!(
+                (t0.abs() - hl * 0.42).abs() <= 0.75,
+                "{tag}：须尖半宽不是 0.42×hl（{t0} vs {}）",
+                hl * 0.42
+            );
+        };
+        /* 极短线：长度 3 < 头长 6（`arrow_len` 的下限 6 生效） */
+        check("极短线(3px)", (100, 100), (103, 100), 6);
+        /* 负方向：右下 → 左上，dx、dy 都为负 */
+        check("负方向", (400, 300), (110, 90), 8);
+        /* 超粗线宽 */
+        check("超粗(w=24)", (100, 200), (400, 200), 24);
+        check("超粗斜向(w=24)", (400, 60), (100, 340), 24);
+        /* 竖直向上（dy 为负、dx = 0）：法向不能算成 (0,0)，否则两须重合 */
+        check("竖直向上", (200, 380), (200, 80), 10);
+        /* 1px 细线（`open_stroke` 的下限 1.5） */
+        check("细线(w=1)", (100, 100), (400, 100), 1);
+
+        /* ---- 零长度：钉"不许 NaN、不许跑飞"，并且**不许塌缩** ----
+           ⚠ R9b 按新契约改了这里：这一条原来钉的是报告 P3 记录的 bug 本身
+           （「两须塌到尖端」= `[(200,150),(200,150)]`）。R9b 给 `open_arrow_barbs`
+           补了 `end_shape` 那三行**方向兜底**，塌缩行为已被修掉，所以断言改为：
+           两个须尖必须**沿法向分居轴线两侧**（= 真的张开了），且仍不许跑飞。 */
+        let z = open_arrow_barbs((200, 150), (200, 150), 6, 1.0);
+        for (i, (x, y)) in z.iter().enumerate() {
+            assert!(x.is_finite() && y.is_finite(), "零长度：须 {i} 是 NaN/Inf");
+            assert!(
+                (x - 200.0).abs() <= 8.0 && (y - 150.0).abs() <= 8.0,
+                "零长度：须 {i} 跑到 {x},{y} —— 离点击点太远"
+            );
+        }
+        let (za, zb) = (z[0], z[1]);
+        assert!(
+            (za.0 - zb.0).abs() > 1.0 || (za.1 - zb.1).abs() > 1.0,
+            "零长度：两个须尖仍塌在同一点 {za:?} / {zb:?}（会画成一个方块）"
+        );
+        assert!(
+            (za.1 - 150.0) * (zb.1 - 150.0) < 0.0,
+            "零长度：两须没分居轴线两侧（{za:?} / {zb:?}）—— V 形没张开"
+        );
+
+        /* ---- 头部比例必须与另外两型同一套（owner：「面积要一致」） ---- */
+        for w in [1i32, 6, 8, 24] {
+            let (a, b) = ((100, 100), (400, 100));
+            let hl = arrow_len(w, 300.0);
+            let barbs = open_arrow_barbs(a, b, w, 1.0);
+            /* 开口的须根 x = 尖端 - hl；线框的 B 点 x 也是尖端 - hl；实心三角的底也在这里 */
+            assert!((barbs[0].0 - (b.0 as f32 - hl)).abs() <= 0.01, "w={w}：开口须根没落在 hl 处");
+            let poly = outline_arrow_poly(a, b, w, 1.0);
+            assert!(
+                (poly[1].0 - barbs[0].0).abs() <= 0.01,
+                "w={w}：线框头底 {} 与开口须根 {} 不一致",
+                poly[1].0,
+                barbs[0].0
+            );
+            match end_shape(b, ((b.0 - a.0) as f32, 0.0), w, EndStyle::Arrow) {
+                Some(EndShape::Triangle(t)) => {
+                    let base = (t[1].0 as f32).max(t[2].0 as f32);
+                    assert!(
+                        (poly[1].0 - base).abs() <= 1.0,
+                        "w={w}：实心头底 {base} 与线框头底 {} 差超过 1px",
+                        poly[1].0
+                    );
+                }
+                other => panic!("w={w}：实心箭头该给三角，实际 {other:?}"),
+            }
+        }
+    }
+
+    /// 反例 4：**窄画布**下 `text_edit_rect` 必须整块落在画布内，且用**真实字号档**。
+    ///
+    /// 工程师那条用 `px = 17`——UI 里选不出来（`text_px(0..8)` = 32/44/56/80/104/128/152/200）。
+    /// 17px 下 `17 × 6 = 102`，"≤ 120px"看着很漂亮；真实的默认档 32 号是 `192`，
+    /// 最大档 200 号直接顶到上限 `640`（与改动前的 `px*18` 夹到 640 **完全一样**）。
+    /// 见报告 P2：R2 对 128 / 152 / 200 三档**没有任何效果**。
+    ///
+    /// ⚠ **R9b 之后这条的数值整体重算**（不是放宽）：初始宽从 `px * 6` 换成
+    /// `text_edit_fit_w(空串宽, bx, cw)`（与自适应同源，修掉"敲第一个字掉 112px"
+    /// 那下跳变），下限也从 60 提到 80。断言结构一字未改：
+    /// 出画布 / 下限 / 可达边界 / 高与左上角 五组照旧，只有数值来源换了公式。
+    #[test]
+    fn qa_r9_text_box_stays_inside_a_narrow_canvas_for_every_real_font_size() {
+        let sizes: Vec<i32> = (0..TEXT_SIZES.len()).map(text_px).collect();
+        assert_eq!(
+            sizes,
+            vec![32, 44, 56, 80, 104, 128, 152, 200],
+            "字号档位表变了 —— 下面的期望值要跟着重算"
+        );
+        for (cw, ch) in [(80, 80), (80, 900), (120, 60), (1400, 900)] {
+            for &px in &sizes {
+                for (x, y) in [
+                    (0, 0),
+                    (cw / 2, ch / 2),
+                    (cw - 1, ch - 1),
+                    (cw - 3, ch - 3),
+                    (-20, -20),
+                    (cw + 10, ch + 10),
+                ] {
+                    let r = text_edit_rect(x, y, px, cw, ch);
+                    assert!(
+                        r[0] >= 0 && r[1] >= 0,
+                        "cw={cw} ch={ch} px={px} 点({x},{y})：框左上角出画布 {r:?}"
+                    );
+                    assert!(
+                        r[0] + r[2] <= cw,
+                        "cw={cw} ch={ch} px={px} 点({x},{y})：框右边出画布 {r:?}"
+                    );
+                    assert!(
+                        r[1] + r[3] <= ch,
+                        "cw={cw} ch={ch} px={px} 点({x},{y})：框下边出画布 {r:?}"
+                    );
+                    /* R9b：下限 80 只在"画布装得下"时可达 —— 画布比 88 还窄时
+                       `.min((cw - 8).max(40))` 先赢（框绝不许伸到画布外）。
+                       所以这里取二者的**较小值**（1400×900 那组仍然要求 ≥ 80 本身）。 */
+                    assert!(
+                        r[2] >= EDIT_W_FLOOR.min((cw - 8).max(40)),
+                        "cw={cw} px={px}：初始宽 {} < 下限 {}（画布余量 {}）",
+                        r[2],
+                        EDIT_W_FLOOR,
+                        (cw - 8).max(40)
+                    );
+                }
+            }
+        }
+        /* ---- 下限的**可达边界**：cw < 88 时不可达（`.min((cw-8).max(40))` 先砍）
+               把这条边界钉住，免得以后有人以为"任何画布下都 ≥ 80"。 ---- */
+        for cw in 1..88 {
+            let r = text_edit_rect(10, 10, 32, cw, 200);
+            assert!(
+                r[2] < EDIT_W_FLOOR,
+                "cw={cw} 竟然达到了下限 80（{r:?}）—— 边界算错了"
+            );
+        }
+        /* R9b：可达边界随下限（60 → 80）一起右移 20 —— cw ≥ 88 时 `cw - 8 ≥ 80`，
+           下限才真正生效（77..87 仍然够不着）。 */
+        for cw in 88..200 {
+            let r = text_edit_rect(10, 10, 32, cw, 200);
+            assert!(
+                r[2] >= EDIT_W_FLOOR,
+                "cw={cw} 没达到下限 80（{r:?}）—— 下限没生效"
+            );
+        }
+        /* ---- 高与左上角：**只由字号（和画布高）决定**，不许跟着画布宽度变
+               —— 打字位置 = 提交后位置的唯一依据 ---- */
+        for &px in &sizes {
+            let wide = text_edit_rect(400, 300, px, 1400, 900);
+            let narrow = text_edit_rect(400, 300, px, 300, 900);
+            assert_eq!(
+                wide[3], narrow[3],
+                "px={px}：框高跟着画布**宽**变了 {wide:?} / {narrow:?}"
+            );
+            assert_eq!(wide[3], (px + 8).max(20), "px={px}：框高公式被改了");
+            /* 画布够宽（宽窄两边都不夹 x）时，左上角就是点击点内缩 2px */
+            assert_eq!(
+                (wide[0], wide[1]),
+                (400 - 2, 300 - 2),
+                "px={px}：左上角内缩不再是 2px（{wide:?}）"
+            );
+        }
+        /* ---- "收窄"在真实档位上的逐档数值（观测值，不是断言放宽） ----
+           R9b：`new` 一列由 `px * 6` 换成 `text_edit_fit_w(空串宽, bx, cw)`，
+           于是 32/44/56 三档收到下限 80，其余档是 `px + 10`（128/152/200 也终于
+           不再顶在 640 上了 —— 那正是"初始宽=自适应"的连带效果）。 */
+        let mut report = Vec::new();
+        for &px in &sizes {
+            let old = (px * 18).clamp(120, 640);
+            let new = text_edit_rect(400, 300, px, 1400, 900)[2];
+            report.push((px, old, new));
+        }
+        assert_eq!(
+            report,
+            vec![
+                (32, 576, 80),
+                (44, 640, 80),
+                (56, 640, 80),
+                (80, 640, 90),
+                (104, 640, 114),
+                (128, 640, 138),
+                (152, 640, 162),
+                (200, 640, 210),
+            ],
+            "R2/R9b 的逐档数值变了 —— 报告里那张表要重写"
+        );
+    }
+
+    /// 反例 5：`text_edit_fit_w` 的三条边界（下限 / 上限 / 画布余量）必须都能真生效。
+    ///
+    /// 每条都配一句"阳性对照"：证明那个 `clamp` / `min` 不是死代码 ——
+    /// 参数一越界，返回值**必须**变。
+    #[test]
+    fn qa_r9_fit_width_edges_are_all_live() {
+        const CW: i32 = 1400;
+        /* ① 下限 */
+        assert_eq!(text_edit_fit_w(0, 100, CW), EDIT_W_FLOOR, "空框必须收到下限");
+        assert_eq!(text_edit_fit_w(-999, 100, CW), EDIT_W_FLOOR, "负的实测宽要夹到下限");
+        /* ② 上限（629 + 10 = 639 未到顶，630 + 10 = 640 正好到顶，5000 必须停住） */
+        assert_eq!(text_edit_fit_w(629, 100, CW), 639);
+        assert_eq!(text_edit_fit_w(630, 100, CW), EDIT_W_CAP);
+        assert_eq!(text_edit_fit_w(5000, 100, CW), EDIT_W_CAP, "超长文本没停在上限");
+        /* ③ 单调（"删字能收窄"在代码层的形态）+ 两头都要动 */
+        let mut prev = 0i32;
+        for m in [0i32, 20, 60, 180, 300, 500, 629, 630, 5000] {
+            let w = text_edit_fit_w(m, 100, CW);
+            assert!(w >= prev, "实测宽 {m} 时框反而变窄了（{prev} → {w}）");
+            prev = w;
+        }
+        assert!(
+            text_edit_fit_w(20, 100, CW) < text_edit_fit_w(180, 100, CW),
+            "删字之后框没有收窄（宽度只增不减）"
+        );
+        assert!(
+            text_edit_fit_w(180, 100, CW) > text_edit_fit_w(0, 100, CW),
+            "加字之后框没有变宽"
+        );
+        /* ④ 画布余量必须能压过上限（否则 `.min(room)` 是死代码） */
+        assert_eq!(
+            text_edit_fit_w(5000, 100, 400),
+            400 - 100 - 4,
+            "画布余量没赢过 640"
+        );
+        assert_ne!(
+            text_edit_fit_w(5000, 100, 1400),
+            text_edit_fit_w(5000, 100, 400),
+            "画布宽窄对结果没有影响 —— 余量判据没接上"
+        );
+        /* ⑤ 极端：bx 贴到画布右边时 `room` 不许算出 0 / 负数（下限 40 兜底） */
+        assert_eq!(
+            text_edit_fit_w(5000, 1395, CW),
+            40,
+            "bx 贴右边时 room 的下限兜底没生效"
+        );
+        assert!(
+            text_edit_fit_w(5000, 1395, CW) > 0,
+            "算出了非法的 EDIT 宽度（0 / 负数会让 SetWindowPos 失败）"
+        );
+        /* ⑥ 余量、上限、画布宽度三者只能取最小 —— 且右边必须留出 4px */
+        for bx in [100i32, 600, 1000, 1200] {
+            let w = text_edit_fit_w(5000, bx, CW);
+            assert_eq!(
+                w,
+                (CW - bx - 4).min(EDIT_W_CAP),
+                "bx={bx}：宽度不是 min(上限, 画布余量)（w={w}）"
+            );
+            assert!(
+                bx + w <= CW - 4,
+                "bx={bx}：框右边越出画布（bx+w={} > {}）",
+                bx + w,
+                CW - 4
+            );
+        }
+    }
+
+    /// 反例 6：文字**提交即进可调态**，且下标是**新**下标、空白不落库。
+    ///
+    /// 关键点：栈里先放两条别的标注，让"新下标 = 2" ≠ 默认值 0 ——
+    /// 否则 `Some(0)` 与"没写"分不开（工程师那条从空栈起，`i == 0` 是巧合）。
+    #[test]
+    fn qa_r9_text_commit_pins_the_new_index_and_rejects_blank() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(800, 600, Palette::dark());
+            c.sel = Some([0, 0, 800, 600]);
+            c.areas = vec![[0, 0, 800, 600]];
+            c.tool = Tool::Text;
+
+            c.ops.push(Op::Rect([10, 10, 40, 40], 0xFF0000, 2, false));
+            c.ops.push(Op::Line((0, 0), (50, 50), 0x00FF00, 2));
+
+            /* ① 空白 / 纯空格 / 制表换行：不落库，且 `edit_op` 一位都不许动 */
+            c.edit_op = Some(1);
+            for blank in ["", "   ", "\t\r\n ", "　"] {
+                assert_eq!(
+                    c.finish_text_commit(blank, 100, 100),
+                    None,
+                    "{blank:?} 不该落库"
+                );
+            }
+            assert_eq!(c.ops.len(), 2, "空白文字被塞进 ops 了");
+            assert_eq!(c.ops.len(), 2, "空白文字被塞进 ops 了");
+            assert_eq!(c.edit_op, Some(1), "空白提交把 `edit_op` 改掉了");
+
+            /* ② 真文字：下标 = 新下标；`edit_op` 必须指向**新**那条 */
+            let i = c
+                .finish_text_commit("测试文本", 200, 300)
+                .expect("文字没落库");
+            assert_eq!(i, 2, "新文字的下标算错了（应是 push 之后的末位）");
+            assert_eq!(c.ops.len(), 3, "文字没进 ops");
+            assert_eq!(c.edit_op, Some(2), "提交后 `edit_op` 必须指向新文字");
+            assert_ne!(c.edit_op, Some(1), "`edit_op` 还指着提交前那个矩形");
+            assert_eq!(
+                c.cur_op,
+                Some(2),
+                "`cur_op` 的语义被改了（应仍是「当前工具画出来的那个」）"
+            );
+
+            /* ③ 两颗按钮：总宽 60，左旋转 / 右删除，中间 4px 缝隙不许命中 */
+            clear(&c);
+            c.draw_edit_sel();
+            assert_eq!(
+                c.el_acts[2], 60,
+                "两颗按钮的总宽不是 28+4+28=60（实际 {}）",
+                c.el_acts[2]
+            );
+            let y = c.el_acts[1] + c.el_acts[3] / 2;
+            assert_eq!(
+                c.el_act_hit(c.el_acts[0] + 2, y),
+                Some(ElAct::Rotate),
+                "左按钮不是「旋转」"
+            );
+            assert_eq!(
+                c.el_act_hit(c.el_acts[0] + 58, y),
+                Some(ElAct::Delete),
+                "右按钮不是「删除」"
+            );
+            assert_eq!(
+                c.el_act_hit(c.el_acts[0] + 30, y),
+                None,
+                "两颗卡中间的缝隙被判成了按钮（会把点空白当成删除）"
+            );
+            /* 阳性对照：同一套命中逻辑在**外面**必须返回 None，否则上面三条是空判据 */
+            assert_eq!(c.el_act_hit(c.el_acts[0] - 4, y), None, "按钮左边还有命中区");
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 反例 7：**非文字元素只画虚线框、绝不出那两颗按钮**（R3 的反面）。
+    ///
+    /// 阳性对照放在最后：同一套绘制里文字**必须**出按钮 ——
+    /// 否则前面那堆 `[0;4]` 可能只是"`draw_edit_sel` 根本没跑"。
+    #[test]
+    fn qa_r9_non_text_elements_never_get_the_two_buttons() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(800, 600, Palette::dark());
+            let cases: Vec<(&str, Op)> = vec![
+                ("矩形", Op::Rect([100, 100, 120, 80], 0xFF0000, 3, false)),
+                ("椭圆", Op::Ellipse([100, 100, 120, 80], 0x00FF00, 3, true)),
+                (
+                    "箭头·开口",
+                    Op::Arrow(
+                        (100, 100),
+                        (300, 100),
+                        0x00FFFF,
+                        6,
+                        EndStyle::None,
+                        EndStyle::Arrow,
+                        ArrowKind::Open,
+                        ArrowHead::Normal,
+                    ),
+                ),
+                (
+                    "箭头·线框",
+                    Op::Arrow(
+                        (100, 100),
+                        (300, 100),
+                        0x00FFFF,
+                        6,
+                        EndStyle::None,
+                        EndStyle::Arrow,
+                        ArrowKind::Outline,
+                        ArrowHead::Normal,
+                    ),
+                ),
+                (
+                    "笔迹",
+                    Op::Pen(vec![(100, 100), (120, 140), (160, 150)], 0xFFFF00, 4),
+                ),
+                ("荧光笔", Op::Marker(vec![(100, 100), (160, 120)], 0x00FF00, 8)),
+                ("直线", Op::Line((100, 100), (200, 200), 0xFF00FF, 2)),
+            ];
+            for (name, op) in cases {
+                c.ops.clear();
+                c.ops.push(op);
+                c.edit_op = Some(0);
+                clear(&c);
+                c.draw_edit_sel();
+                assert_eq!(c.el_acts, [0; 4], "{name} 出现了「旋转 / 删除」按钮");
+                assert!(ink_total(&c) > 0, "{name}：可调态的虚线框没画出来");
+            }
+            /* ---- 阳性对照：文字**必须**出按钮，否则上面那些 [0;4] 全是空判据 ---- */
+            c.ops.clear();
+            c.ops.push(Op::Text(
+                "对照".into(),
+                100,
+                100,
+                0xFFFFFF,
+                TextStyle {
+                    size: 32,
+                    ..TextStyle::default()
+                },
+            ));
+            c.edit_op = Some(0);
+            clear(&c);
+            c.draw_edit_sel();
+            assert_eq!(
+                c.el_acts[2], 60,
+                "文字元素也没出按钮 —— 对照组失效，上面七条断言无意义"
+            );
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+}
+
+#[cfg(test)]
+mod r10_tests {
+    /*! R10 三处改造的回归锁（owner 逐条确认）：
+
+        ① **F1 = 重新抓一帧**："按下F1截图后，可以在按下F1再次重新截图
+           （按下前屏幕界面什么样子就保留什么样子）"；
+        ② **箭头样式改下拉框**："箭头那里可选的变少了很多，可以用下拉框来让用户选择"；
+        ③ **实心箭头改填充楔形** + **头部大小三档**（像 Snipaste 那样单独调）。
+
+        真抓屏（`capture_virtual`）在单测里既慢又依赖"跑测试时屏幕上是什么"，
+        所以它被 `#[cfg(not(test))]` 挡掉；这里钉的是**重截之后必须成立的状态**
+        （`reset_snip_state`）与"换底图时必须复位的缓存"（`adopt_shot` 的清单）。
+    */
+
+    use super::bar_preview::mk_ctx;
+    use super::*;
+
+    unsafe fn clear(c: &Ctx) {
+        let px = std::slice::from_raw_parts_mut(c.bits, (c.w * c.h * 4) as usize);
+        px.fill(0);
+    }
+
+    fn ink_total(c: &Ctx) -> usize {
+        unsafe {
+            std::slice::from_raw_parts(c.bits as *const u8, (c.w * c.h * 4) as usize)
+                .chunks_exact(4)
+                .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+                .count()
+        }
+    }
+
+    fn inked(c: &Ctx, x: i32, y: i32) -> bool {
+        if x < 0 || y < 0 || x >= c.w || y >= c.h {
+            return false;
+        }
+        unsafe {
+            let px = std::slice::from_raw_parts(c.bits as *const u8, (c.w * c.h * 4) as usize);
+            let o = ((y as usize) * (c.w as usize) + x as usize) * 4;
+            px[o] != 0 || px[o + 1] != 0 || px[o + 2] != 0
+        }
+    }
+
+    /* ==================== ③ 实心箭头 = 填充楔形（纯几何） ==================== */
+
+    /// 楔形 5 顶点：尖端 = p1、尾端比头端细、头宽随档位递增、零长度不 NaN 且有方向。
+    #[test]
+    fn r10_wedge_arrow_poly_is_five_points_and_tapered() {
+        let (p0, p1, w) = ((100i32, 100i32), (400i32, 100i32), 6i32);
+        let poly = wedge_arrow_poly(p0, p1, w, ArrowHead::Normal.k());
+        assert_eq!(poly.len(), 5, "楔形必须是 5 个顶点的闭合多边形");
+        assert_eq!(
+            (poly[2].0, poly[2].1),
+            (400.0, 100.0),
+            "第 3 个顶点必须是尖端 = p1"
+        );
+        /* 顶点顺序：尾上 → 头底上 → 尖端 → 头底下 → 尾下。
+           水平向右的线段，左手边法向 +y，所以"尾上/头底上"是 y **更大**的那两个。 */
+        assert!(poly[0].1 > 100.0 && poly[4].1 < 100.0, "尾上 / 尾下分在轴线两侧");
+        assert!(poly[1].1 > 100.0 && poly[3].1 < 100.0, "头底上 / 头底下分在轴线两侧");
+        let tail_w = (poly[4].1 - poly[0].1).abs();
+        let head_w = (poly[1].1 - poly[3].1).abs();
+        /* 尾端半宽 = max(0.22×w, 1) = 1.32 → 宽 2.64（具体数值，不是空判据） */
+        assert!(
+            (tail_w - 2.0 * (6.0f32 * 0.22)).abs() < 0.01,
+            "尾端宽 {tail_w} != 2×0.22×w"
+        );
+        assert!(tail_w < head_w, "尾端 {tail_w} 必须比头端 {head_w} 细（楔形从尾到头变宽）");
+        /* 头长 = arrow_len(6, 300) × k = 26 × k；头半宽 = 0.52 × 头长 */
+        let hl = arrow_len(w, 300.0);
+        assert!((hl - 26.0).abs() < 0.01, "hl 变了（{hl}）—— 下面的期望值要跟着改");
+        assert!((head_w - 2.0 * hl * 0.52).abs() < 0.01, "头宽 {head_w} != 2×0.52×hl");
+        /* 头宽随档位**严格递增**，且具体值可算 */
+        let head_w_of = |h: ArrowHead| {
+            let q = wedge_arrow_poly(p0, p1, w, h.k());
+            (q[3].1 - q[1].1).abs()
+        };
+        assert!((head_w_of(ArrowHead::Small) - 2.0 * hl * 0.75 * 0.52).abs() < 0.01);
+        assert!((head_w_of(ArrowHead::Large) - 2.0 * hl * 1.35 * 0.52).abs() < 0.01);
+        assert!(head_w_of(ArrowHead::Small) < head_w_of(ArrowHead::Normal));
+        assert!(head_w_of(ArrowHead::Normal) < head_w_of(ArrowHead::Large));
+        /* 头底不许越过起点（那就是"反向的第二个头"） */
+        assert!(poly[1].0 >= 100.0 && poly[1].0 <= 400.0, "头底 x 跑出线段了");
+        /* 零长度：不许 NaN，且方向兜底成"向右"（头底落在 p0 的**左侧**） */
+        let z = wedge_arrow_poly((50, 50), (50, 50), w, 1.0);
+        for (x, y) in z {
+            assert!(x.is_finite() && y.is_finite(), "零长度出现 NaN：{z:?}");
+        }
+        assert!(z[1].0 < 49.0, "零长度没有方向兜底（头底应落在 p0 左侧）：{z:?}");
+        assert!((z[2].0 - 50.0).abs() < 1e-6 && (z[2].1 - 50.0).abs() < 1e-6);
+    }
+
+    /* ==================== ② 三种样式：像素签名两两不同 + 起点端无墨 ==================== */
+
+    /// 三种样式画出来必须**两两可分**（像素层），且三种在起点端外侧都干净。
+    ///
+    /// 探针（`w = 8`、长 300、朝右，`hl = min(8+24, 180) = 32`）：
+    /// · `A = (尖端往回 8px, 轴心)`：楔形是**填充**的 → 有墨；开口的实心细杆也铺到尖端
+    ///   → 有墨；线框的杆是**双线空心轮廓**、中轴是空的 → 无墨。
+    /// · `C = (尖端往回 hl-2 px, 轴心偏 6px)`：楔形在头底处的半宽 ≈ 0.52×hl = 16.6
+    ///   → 有墨；线框 / 开口在那一带的描边在 0.42×hl ≈ 13.4 上（描边半宽 4 / 0.75），
+    ///   离探针 ≥ 2.6px → 无墨。
+    /// 于是签名 = 实心 (T,T)、线框 (F,F)、开口 (T,F) —— 三条互不相同。
+    /// **R11-2 改了范围**：这条只钉**前三种**（实心 / 线框 / 开口）。
+    /// 原期望是"六型共用这两个探针且签名两两不同"，但 R11-2 接进来的三型
+    /// （圆头 / 平头 / 直线）在这两个探针上**必然与老三型撞车**
+    /// （它们的差别全在**端点**，而这两个探针一个在头内部、一个在杆心）。
+    /// "六型两两可分"改由新用例 `r11_six_arrow_kinds_are_pairwise_distinguishable`
+    /// 用**整幅墨迹掩码**来钉。
+    #[test]
+    fn r10_three_kinds_keep_three_distinct_pixel_signatures() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(520, 220, Palette::dark());
+            let (p0, p1, w) = ((100, 110), (420, 110), 8i32);
+            let hl = arrow_len(w, 300.0);
+            assert!((hl - 32.0).abs() < 0.01, "hl 变了（{hl}）—— 探针偏移要跟着改");
+            let probes = [(420 - 8, 110), (420 - hl as i32 + 2, 110 + 6)];
+            let mut sig: Vec<(ArrowKind, bool, bool)> = Vec::new();
+            for k in ArrowKind::ALL[..3].iter().copied() {
+                clear(&c);
+                c.draw_op(&Op::Arrow(
+                    p0,
+                    p1,
+                    0xFFFFFF,
+                    w,
+                    EndStyle::None,
+                    EndStyle::Arrow,
+                    k,
+                    ArrowHead::Normal,
+                ));
+                assert!(ink_total(&c) > 400, "{k:?} 几乎没画出东西");
+                /* 起点端外侧 5~16px 全带：三种样式都不许有墨（单头约束的像素侧） */
+                for d in 5..=16 {
+                    for t in -12i32..=12 {
+                        assert!(
+                            !inked(&c, p0.0 - d, p0.1 + t),
+                            "{k:?}：起点外侧 ({}, {}) 有墨",
+                            p0.0 - d,
+                            p0.1 + t
+                        );
+                    }
+                }
+                sig.push((
+                    k,
+                    inked(&c, probes[0].0, probes[0].1),
+                    inked(&c, probes[1].0, probes[1].1),
+                ));
+            }
+            assert_eq!(
+                sig,
+                vec![
+                    (ArrowKind::Solid, true, true),
+                    (ArrowKind::Outline, false, false),
+                    (ArrowKind::Open, true, false),
+                ],
+                "三种样式的像素签名没有两两分开"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== ② 下拉框：三行、顺序、点第 2 行 ==================== */
+
+    /// `drop_items(DropKind::Arrow)` 恰好 6 行，顺序 = 实心 / 线框 / 开口 / 圆头 / 平头 / 直线。
+    ///
+    /// **R11-2 改了期望值**：
+    /// · **原期望**：3 行，文案 `实心箭头 / 线框箭头 / 开口箭头`，`drop_rows == 3`；
+    /// · **新期望**：6 行，多出 `圆头箭头 / 平头箭头 / 直线`，`drop_rows == 6`
+    ///   （六行仍在 `DROP_MAX_ROWS = 10` 之内，**一次显示完、不滚动**）；
+    /// · **为什么**：owner 这一轮要求箭头的下拉扩到六种。
+    #[test]
+    fn r10_arrow_dropdown_lists_six_kinds_in_order() {
+        unsafe {
+            let (c, bmp) = mk_ctx(400, 300, Palette::dark());
+            let items = c.drop_items(DropKind::Arrow);
+            assert_eq!(items.len(), 6, "下拉必须恰好 6 行");
+            assert_eq!(
+                items,
+                vec![
+                    "实心箭头".to_string(),
+                    "线框箭头".to_string(),
+                    "开口箭头".to_string(),
+                    "圆头箭头".to_string(),
+                    "平头箭头".to_string(),
+                    "直线".to_string(),
+                ],
+                "顺序必须是 实心 → 线框 → 开口 → 圆头 → 平头 → 直线（= ArrowKind::ALL）"
+            );
+            assert_eq!(c.drop_rows(DropKind::Arrow), 6, "六行必须一次显示完（不滚动）");
+            /* 默认实心 → 打开时高亮第 0 行 */
+            assert_eq!(c.drop_current(DropKind::Arrow), 0, "默认样式必须是实心");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 点下拉的**第 2 行** → 样式变成线框，且列表收起、单头约束仍成立。
+    #[test]
+    fn r10_arrow_dropdown_second_row_picks_outline_and_closes() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 700, Palette::dark());
+            c.sel = Some([40, 40, 500, 300]);
+            c.tool = Tool::Arrow;
+            c.bar = [200, 260, 900, BAR_H];
+            c.subbar_layout();
+            /* 走"点样式格"的唯一入口 */
+            c.drop_open(DropKind::Arrow);
+            c.drop_layout();
+            assert!(c.drop_rect[2] > 0, "箭头下拉没算出来（锚点丢了？）");
+            assert!(c.drop_rect[1] >= 4 && c.drop_rect[1] + c.drop_rect[3] <= c.h, "下拉出屏了");
+            /* 第 2 行（下标 1 = 线框）的中心，用与点击同源的 `drop_hit` 取下标 */
+            let x = c.drop_rect[0] + 60;
+            let y = c.drop_rect[1] + DROP_PAD + DROP_ITEM_H + DROP_ITEM_H / 2;
+            let i = c.drop_hit(x, y).expect("第 2 行没命中");
+            assert_eq!(i, 1, "命中的不是第 2 行");
+            c.drop_apply(i);
+            assert_eq!(c.arrow_kind, ArrowKind::Outline, "第 2 行 = 线框箭头");
+            assert_eq!(c.drop, None, "选完必须收起");
+            assert_eq!(
+                (c.arrow_head, c.arrow_tail),
+                (EndStyle::None, EndStyle::Arrow),
+                "选样式之后仍必须只有一头有箭头"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== ④ 头部大小三档 ==================== */
+
+    /// 同一 w / 同一长度下，头长 L > N > S，且画出来的墨量跟着档位涨（具体数值可算）。
+    #[test]
+    fn r10_arrow_head_three_sizes_paint_growing_heads() {
+        /* ① 几何层：头长 = arrow_len × k = 26 × 0.75 / 1.0 / 1.35
+           （头底 x = 尖端 - 头长，线段从 100 到 400） */
+        let hl_of = |h: ArrowHead| {
+            let q = wedge_arrow_poly((100, 100), (400, 100), 6, h.k());
+            400.0 - q[1].0
+        };
+        assert!((hl_of(ArrowHead::Small) - 19.5).abs() < 0.01, "小档头长 != 19.5");
+        assert!((hl_of(ArrowHead::Normal) - 26.0).abs() < 0.01, "中档头长 != 26");
+        assert!((hl_of(ArrowHead::Large) - 35.1).abs() < 0.01, "大档头长 != 35.1");
+        assert!(hl_of(ArrowHead::Small) < hl_of(ArrowHead::Normal));
+        assert!(hl_of(ArrowHead::Normal) < hl_of(ArrowHead::Large));
+
+        /* ② 像素层：同一份 op 只换档位，墨量必须显著增长 */
+        unsafe {
+            let (mut c, bmp) = mk_ctx(520, 220, Palette::dark());
+            let mut ink = Vec::new();
+            for h in ArrowHead::ALL {
+                clear(&c);
+                c.draw_op(&Op::Arrow(
+                    (100, 110),
+                    (400, 110),
+                    0xFFFFFF,
+                    6,
+                    EndStyle::None,
+                    EndStyle::Arrow,
+                    ArrowKind::Solid,
+                    h,
+                ));
+                ink.push(ink_total(&c));
+            }
+            /* 楔形面积（解析值，用来给像素量一个具体窗口）：
+               梯形 (len-hl)×(tail_half+head_half) + 三角 hl×head_half */
+            let area = |h: ArrowHead| -> f32 {
+                let hl = 26.0 * h.k();
+                let tail = (6.0f32 * 0.22).max(1.0);
+                let head = hl * 0.52;
+                (300.0 - hl) * (tail + head) + hl * head
+            };
+            for (i, h) in ArrowHead::ALL.iter().enumerate() {
+                let want = area(*h);
+                let got = ink[i] as f32;
+                assert!(
+                    got > want * 0.70 && got < want * 1.35,
+                    "{h:?}：墨量 {got} 与楔形面积 {want} 差太远（几何算错或没画）"
+                );
+            }
+            assert!(ink[0] < ink[1], "小→中 墨量没涨：{} → {}", ink[0], ink[1]);
+            assert!(ink[1] < ink[2], "中→大 墨量没涨：{} → {}", ink[1], ink[2]);
+            /* 相邻两档的差要有实感（≥ 500 个像素，约等于一个 22×22 的块） */
+            assert!(ink[1] - ink[0] >= 500, "小→中 只涨了 {} 个像素", ink[1] - ink[0]);
+            assert!(ink[2] - ink[1] >= 500, "中→大 只涨了 {} 个像素", ink[2] - ink[1]);
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 档位必须**固化进 op**：改完当前档，旧那条箭头画出来的几何一字不变。
+    #[test]
+    fn r10_arrow_head_size_is_frozen_into_the_op() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(520, 220, Palette::dark());
+            c.tool = Tool::Arrow;
+            c.arrow_head_size = ArrowHead::Small;
+            let small_op = c.make_op((100, 110), (400, 110), &[]).expect("要生成 op");
+            c.arrow_head_size = ArrowHead::Large;
+            let large_op = c.make_op((100, 150), (400, 150), &[]).expect("要生成 op");
+            match (&small_op, &large_op) {
+                (Op::Arrow(.., h1), Op::Arrow(.., h2)) => {
+                    assert_eq!(*h1, ArrowHead::Small, "第一条 op 里的档位不对");
+                    assert_eq!(*h2, ArrowHead::Large, "第二条 op 里的档位不对");
+                }
+                _ => panic!("两条都该是 Op::Arrow"),
+            }
+            /* 同一份 op、当前档改来改去，画出来的像素必须完全相同 */
+            clear(&c);
+            c.draw_op(&small_op);
+            let a = ink_total(&c);
+            c.arrow_head_size = ArrowHead::Large;
+            clear(&c);
+            c.draw_op(&small_op);
+            let b = ink_total(&c);
+            assert_eq!(a, b, "绘制时读了当前档位 —— 旧箭头被追溯改形了");
+            /* 阳性对照：两条 op 本身画的量确实不同（否则上面的"相等"可能只是没画） */
+            clear(&c);
+            c.draw_op(&large_op);
+            let big = ink_total(&c);
+            assert!(
+                big > a + 500,
+                "大档 op 只比小档多 {}({a} → {big}) —— 档位没进绘制",
+                big - a
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== ③ 楔形比线身宽：脏矩形与命中都要跟着变 ==================== */
+
+    /// 楔形的头比线身宽得多，`bbox`（脏矩形）与 `op_hit`（命中）必须**覆盖到头**。
+    ///
+    /// 为什么这条重要：`bbox` 是擦橡皮 / 重绘的判据（盖不住就留残影），
+    /// 而 `op_hit` 决定 R6 的"点那个元素进可调态"—— 只按"到线段距离"判的话，
+    /// 点头部两翼会点空（用户会觉得"这个箭头选中不了"）。
+    #[test]
+    fn r10_wedge_bbox_and_hit_cover_the_head() {
+        let (p0, p1, w) = ((100i32, 100i32), (400i32, 100i32), 24i32);
+        let hs = ArrowHead::Large;
+        /* 头长 = arrow_len(24, 300) × 1.35 = 80 × 1.35 = 108；头半宽 = 0.52 × 108 */
+        let head_half = arrow_len(w, 300.0) * hs.k() * 0.52;
+        assert!((head_half - 56.16).abs() < 0.01, "头半宽变了：{head_half}");
+        let op = Op::Arrow(
+            p0,
+            p1,
+            0xFFFFFF,
+            w,
+            EndStyle::None,
+            EndStyle::Arrow,
+            ArrowKind::Solid,
+            hs,
+        );
+        let r = op.bbox();
+        assert!(
+            (r[1] as f32) <= 100.0 - head_half,
+            "bbox 上边 {} 没盖住头（需要 ≤ {}）",
+            r[1],
+            100.0 - head_half
+        );
+        assert_eq!(r[1], 41, "bbox 上边 = 100 − (ceil(56.16) + 2) = 41");
+        assert_eq!(r[2], 418, "bbox 宽 = 线段 300 + 2×59");
+        assert_eq!(r[3], 118, "bbox 高 = 2×59");
+        unsafe {
+            let (c, bmp) = mk_ctx(600, 340, Palette::dark());
+            /* ① 头部两翼：离轴 40px（远超线身半径 12+4），但在楔形里（该处半宽 52） */
+            assert!(
+                c.op_hit(&op, 300, 60),
+                "点头部的两翼没命中 —— R6 的可调态根本进不去"
+            );
+            /* ② 同一个 x、离轴 80px：楔形外（半宽 52），必须不命中 */
+            assert!(!c.op_hit(&op, 300, 20), "楔形外面的空白也被算成命中了");
+            /* ③ 线身本身仍要命中（细杆段：距尖 250px 处，半宽只有 ~14） */
+            assert!(c.op_hit(&op, 150, 100), "线身正中反而没命中");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== R10-5：头部三档对三型都生效 ==================== */
+
+    /// 线框 / 开口的**头长**必须吃头部档位（小 < 中 < 大，且能算出具体值）。
+    ///
+    /// 判据用**几何**（头底中点到尖端的距离）+ **像素**（头部所在带的墨量）两条：
+    /// 只量几何的话，"参数传进去了但绘制没读"这种错会漏（几何纯函数是对的，
+    /// 画的时候忘了传 `head_size.k()`）；只量像素的话，看不出"到底乘没乘对"。
+    #[test]
+    fn r10_head_size_scales_outline_and_open_heads() {
+        let (p0, p1, w) = ((100i32, 110i32), (400i32, 110i32), 6i32);
+        let base = arrow_len(w, 300.0);
+        /* ① 线框：B/E 的中点 = 头底中点，它到尖端的距离就是头长 */
+        for (h, want) in [
+            (ArrowHead::Small, base * 0.75),
+            (ArrowHead::Normal, base),
+            (ArrowHead::Large, base * 1.35),
+        ] {
+            let poly = outline_arrow_poly(p0, p1, w, h.k());
+            let bx = (poly[1].0 + poly[3].0) / 2.0;
+            assert!(
+                (p1.0 as f32 - bx - want).abs() < 0.01,
+                "{h:?} 线框头长 {} != {want}",
+                p1.0 as f32 - bx
+            );
+            /* 尖端严格等于 p1（缩放不许把尖挪走） */
+            assert_eq!((poly[2].0, poly[2].1), (p1.0 as f32, p1.1 as f32), "{h:?} 线框尖端跑了");
+            /* 起点侧的半宽不吃档位（杆与平口封边不变） */
+            let half0 = (poly[0].1 - p0.1 as f32).abs();
+            assert!((half0 - (w as f32 * 0.5).max(1.5)).abs() < 0.01, "{h:?} 线框杆宽被档位改了");
+        }
+        /* ② 开口：两须根的中点 = 头底中点，距离同样是头长 */
+        for (h, want) in [
+            (ArrowHead::Small, base * 0.75),
+            (ArrowHead::Normal, base),
+            (ArrowHead::Large, base * 1.35),
+        ] {
+            let [a, b] = open_arrow_barbs(p0, p1, w, h.k());
+            let bx = (a.0 + b.0) / 2.0;
+            assert!(
+                (p1.0 as f32 - bx - want).abs() < 0.01,
+                "{h:?} 开口头长 {} != {want}",
+                p1.0 as f32 - bx
+            );
+            /* 两须仍分居轴线两侧、且关于轴对称（张角没被缩放搞歪） */
+            assert!((a.1 - p0.1 as f32) * (b.1 - p0.1 as f32) < 0.0, "{h:?} 开口两须同侧");
+            assert!(
+                ((a.1 + b.1) / 2.0 - p0.1 as f32).abs() < 1e-3,
+                "{h:?} 开口两须不对称"
+            );
+        }
+        /* ③ 像素层：两型的"头部带"墨量必须随档位严格递增 */
+        unsafe {
+            let (mut c, bmp) = mk_ctx(520, 220, Palette::dark());
+            let head_ink = |c: &Ctx, hl: f32| -> usize {
+                /* 头部带：x ∈ [尖端-hl, 尖端]，整条高度（只数头部，不含后面的杆） */
+                let mut n = 0;
+                for x in (400 - hl as i32)..=400 {
+                    for y in 60..=160 {
+                        if inked(c, x, y) {
+                            n += 1;
+                        }
+                    }
+                }
+                n
+            };
+            for k in [ArrowKind::Outline, ArrowKind::Open] {
+                let mut prev = 0usize;
+                for h in ArrowHead::ALL {
+                    clear(&c);
+                    c.draw_op(&Op::Arrow(
+                        p0,
+                        p1,
+                        0xFFFFFF,
+                        w,
+                        EndStyle::None,
+                        EndStyle::Arrow,
+                        k,
+                        h,
+                    ));
+                    let hl = arrow_len(w, 300.0) * h.k();
+                    let n = head_ink(&c, hl);
+                    assert!(n > 30, "{k:?} {h:?}：头部带只有 {n} 个墨点（几乎没画）");
+                    assert!(
+                        n > prev,
+                        "{k:?} {h:?}：头部墨量没随档位增长（{prev} → {n}）"
+                    );
+                    prev = n;
+                }
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 6 型 × 3 档 = 18 种组合：**每种都要画出非空箭头、尖端在 p1、起点端无墨**。
+    ///
+    /// 这条是"档位不许把某一种画坏"的兜底：缩放大头时最容易出的事是
+    /// ① 头把整条线吃掉（只剩一个三角）；② 头反过来盖到起点（单头约束破了）；
+    /// ③ 极端档位下几何退化成一条空线。
+    ///
+    /// **R11-2 改了组合数**：3 型 × 3 档 = 9 → **6 型 × 3 档 = 18**。
+    /// 原期望 `seen == 9`，新期望 `seen == 18`。
+    /// 为什么**：owner 要把箭头的下拉扩到六种，而"头部大小"那一格对**六种都得能用**
+    /// ——后三种（圆头 / 平头 / 直线）的端点收口不吃头长（那是端点装饰器的性质，
+    /// 头长对它们天然无影响），但**不许画坏、不许错位、不许 panic**。
+    #[test]
+    fn r10_eighteen_kind_size_combinations_all_draw_and_point_at_p1() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(560, 240, Palette::dark());
+            let (p0, p1, w) = ((100i32, 120i32), (440i32, 120i32), 8i32);
+            let mut seen = 0usize;
+            for k in ArrowKind::ALL {
+                for h in ArrowHead::ALL {
+                    seen += 1;
+                    clear(&c);
+                    c.draw_op(&Op::Arrow(
+                        p0,
+                        p1,
+                        0xFFFFFF,
+                        w,
+                        EndStyle::None,
+                        EndStyle::Arrow,
+                        k,
+                        h,
+                    ));
+                    /* ① 非空（笔画真的有像素） */
+                    let n = ink_total(&c);
+                    assert!(n > 400, "{k:?} {h:?}：只画了 {n} 个像素");
+                    /* ② 尖端在 p1：尖端往回 1px 的那一列必须有墨 */
+                    let mut tip = false;
+                    for y in 112..=128 {
+                        tip |= inked(&c, 439, y);
+                    }
+                    assert!(tip, "{k:?} {h:?}：尖端不在 p1（x=439 一列全空）");
+                    /* ③ 起点端外侧 5~20px 无墨（单头约束的像素侧） */
+                    for d in 5..=20 {
+                        for t in -14i32..=14 {
+                            assert!(
+                                !inked(&c, p0.0 - d, p0.1 + t),
+                                "{k:?} {h:?}：起点外侧 (d={d}, t={t}) 有墨"
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(seen, 18, "组合数不是 6×3");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== R10-4：箭头端点可拖 ==================== */
+
+    /// 造一条箭头 op（水平、p0=(100,100) → p1=(300,100)，w=6）。
+    fn arrow_op() -> Op {
+        Op::Arrow(
+            (100, 100),
+            (300, 100),
+            0xFF0000,
+            6,
+            EndStyle::None,
+            EndStyle::Arrow,
+            ArrowKind::Solid,
+            ArrowHead::Normal,
+        )
+    }
+
+    /// 拖头：只有 `p1` 变，`p0` 一动不动；再拖尾：反过来。
+    #[test]
+    fn r10_arrow_end_drag_moves_only_that_end() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.ops.push(arrow_op());
+            c.edit_op = Some(0);
+            c.cur_op = Some(0);
+            c.render();
+            /* ① 拖头到 (420, 260)：p0 必须还是 (100,100) */
+            assert!(c.arrow_end_to(0, 1, 420, 260), "拖头没生效");
+            match c.ops.first() {
+                Some(Op::Arrow(p0, p1, ..)) => {
+                    assert_eq!(*p0, (100, 100), "拖头把尾也带走了");
+                    assert_eq!(*p1, (420, 260), "头没到落点");
+                }
+                _ => panic!("op 不是箭头"),
+            }
+            /* ② 拖尾到 (40, 20)：p1 必须保持上一步的值 */
+            assert!(c.arrow_end_to(0, 0, 40, 20), "拖尾没生效");
+            match c.ops.first() {
+                Some(Op::Arrow(p0, p1, ..)) => {
+                    assert_eq!(*p0, (40, 20), "尾没到落点");
+                    assert_eq!(*p1, (420, 260), "拖尾把头也带走了");
+                }
+                _ => panic!("op 不是箭头"),
+            }
+            /* ③ 同一个落点再拖一次 = 没有变化（调用方据此不必重绘） */
+            assert!(!c.arrow_end_to(0, 1, 420, 260), "原地拖也报了'变了'");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 拖拽全程只产生**一条**撤销记录；撤销后两个端点都回到原位。
+    #[test]
+    fn r10_arrow_end_drag_commits_exactly_one_undo() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.ops.push(arrow_op());
+            c.edit_op = Some(0);
+            c.cur_op = Some(0);
+            c.render();
+            /* 按下那一刻记快照（`on_mouse` 的 down 分支就是这一句） */
+            c.end_before = c.ops.get(0).cloned();
+            c.drag = Drag::ArrowEnd(0, 1);
+            /* 逐帧拖 5 次（真机上是每个 WM_MOUSEMOVE 一次） */
+            for x in [320i32, 340, 360, 380, 400] {
+                assert!(c.arrow_end_to(0, 1, x, 160), "第 {x} 帧没生效");
+            }
+            assert!(c.el_undo.is_empty(), "拖动过程中不许记历史");
+            /* 松手 */
+            c.commit_arrow_end(0);
+            assert_eq!(c.el_undo.len(), 1, "一次手势必须正好一条撤销记录");
+            match c.ops.first() {
+                Some(Op::Arrow(_, p1, ..)) => assert_eq!(*p1, (400, 160)),
+                _ => panic!("op 不是箭头"),
+            }
+            /* Ctrl+Z：两个端点都回到拖动前 */
+            c.undo_one();
+            assert!(c.el_undo.is_empty(), "撤销之后栈该空了");
+            match c.ops.first() {
+                Some(Op::Arrow(p0, p1, ..)) => {
+                    assert_eq!(*p0, (100, 100), "撤销后尾没回原位");
+                    assert_eq!(*p1, (300, 100), "撤销后头没回原位");
+                }
+                _ => panic!("op 不是箭头"),
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 未选中 / 选中的不是箭头 → 把手不存在（矩形全 0、命中必然 None）。
+    #[test]
+    fn r10_arrow_end_handles_only_exist_for_a_selected_arrow() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            /* ① 什么都没选中：两个端点位置都点不出把手 */
+            c.edit_op = None;
+            c.render();
+            assert_eq!(c.el_ends, [[0; 4]; 2], "没选中却算出了把手矩形");
+            assert_eq!(c.el_end_hit(100, 100), None, "没选中也点中了尾把手");
+            assert_eq!(c.el_end_hit(300, 100), None, "没选中也点中了头把手");
+            assert_eq!(c.el_end_hit(200, 100), None, "没选中也点中了箭头中段");
+            /* ② 选中的是矩形（不是箭头） */
+            c.ops.push(Op::Rect([80, 80, 200, 120], 0xFF0000, 3, false));
+            c.edit_op = Some(0);
+            c.render();
+            assert_eq!(c.el_ends, [[0; 4]; 2], "矩形不该有箭头端点把手");
+            assert_eq!(c.el_end_hit(80, 80), None, "矩形上点出了端点把手");
+            /* ③ 选中箭头 → 两个把手都在，且**热区半径 ≥ 7px**（看得见也点得到） */
+            c.ops.push(arrow_op());
+            c.edit_op = Some(1);
+            c.render();
+            assert_eq!(c.el_ends[0][2], END_HIT_R * 2 + 1, "尾把手热区宽不对");
+            assert!(
+                END_HIT_R >= 7,
+                "命中半径 {END_HIT_R} 小于 7px —— 这正是 owner 说的'看得见点不到'"
+            );
+            assert_eq!(c.el_end_hit(100, 100), Some((1, 0)), "尾把手没命中");
+            assert_eq!(c.el_end_hit(300, 100), Some((1, 1)), "头把手没命中");
+            assert_eq!(
+                c.el_end_hit(100 + END_HIT_R + 1, 100),
+                None,
+                "热区之外也算命中了：{}",
+                END_HIT_R + 1
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 夹在画布内 + 松手时长度 < 2px 要**整条退回**（不落库、不记撤销）。
+    #[test]
+    fn r10_arrow_end_drag_clamps_and_rolls_back_tiny_length() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.ops.push(arrow_op());
+            c.edit_op = Some(0);
+            c.render();
+            /* ① 拖到画布外：夹到 (0,0) / (w-1, h-1) */
+            assert!(c.arrow_end_to(0, 1, -500, -500));
+            match c.ops.first() {
+                Some(Op::Arrow(_, p1, ..)) => assert_eq!(*p1, (0, 0), "端点没夹在画布内"),
+                _ => panic!("op 不是箭头"),
+            }
+            assert!(c.arrow_end_to(0, 1, 9999, 9999));
+            match c.ops.first() {
+                Some(Op::Arrow(_, p1, ..)) => assert_eq!(*p1, (599, 399)),
+                _ => panic!("op 不是箭头"),
+            }
+            /* ② 拖到和 p0 重合（长度 0 < 2px）后松手 → 整条退回，且不留撤销记录 */
+            c.end_before = c.ops.get(0).cloned();
+            assert!(c.arrow_end_to(0, 1, 100, 100), "拖到重合这一步本身要生效（实时显示）");
+            c.commit_arrow_end(0);
+            match c.ops.first() {
+                Some(Op::Arrow(p0, p1, ..)) => {
+                    assert_eq!(*p0, (100, 100), "退回之后尾该在原位");
+                    assert_eq!(*p1, (599, 399), "退回的是'本次拖拽之前'的样子");
+                }
+                _ => panic!("op 不是箭头"),
+            }
+            assert!(c.el_undo.is_empty(), "零长度的拖拽不许留撤销记录");
+            /* 回退必须**说一句**：不说明的话用户只看到"箭头突然变回原样" */
+            let msg = c.notice.as_ref().map(|(m, _)| m.as_str()).unwrap_or("");
+            assert_eq!(msg, "箭头太短，已还原", "回退没提示（实际 {msg:?}）");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 端点把手的绘制真的落在画布上（不是"只算了矩形没画"）。
+    #[test]
+    fn r10_arrow_end_handles_are_painted() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.ops.push(arrow_op());
+            c.edit_op = Some(0);
+            clear(&c);
+            c.render();
+            /* 两个端点的圆心必须是墨（白圈 + 内块，至少圆心不会空） */
+            assert!(inked(&c, 100, 100), "尾端点没画出把手");
+            assert!(inked(&c, 300, 100), "头端点没画出把手");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 下拉展开时，样式格里的图标与 ▾ **仍然看得见**（两套主题都要）。
+    ///
+    /// 这条是 QA-R10-① 的真身：展开态原来把底色写死成 `0xE8E8E8`（浅色 hover 灰），
+    /// 而深色主题的 `pal.icon` 是 `0xE6E6E2` —— 差 2/255，等于图标整个消失。
+    /// 现在底色走 `pal.hover`、展开标记改用 1px 强调色描边，两套主题都有对比度。
+    ///
+    /// ⚠️ 探针坐标必须带 `subbar[0] / subbar[1]`：`subbar_items()` 给的是**相对**矩形
+    /// （QA 那一版漏了这两个偏移，读到的是画布左上角的空白，所以两边都是 [0,0,0,0]）。
+    #[test]
+    fn r10_arrow_style_cell_keeps_icon_visible_when_dropdown_is_open() {
+        fn px(c: &Ctx, x: i32, y: i32) -> [u8; 4] {
+            if x < 0 || y < 0 || x >= c.w || y >= c.h {
+                return [0; 4];
+            }
+            unsafe {
+                let p = std::slice::from_raw_parts(c.bits as *const u8, (c.w * c.h * 4) as usize);
+                let o = ((y as usize) * (c.w as usize) + x as usize) * 4;
+                [p[o], p[o + 1], p[o + 2], p[o + 3]]
+            }
+        }
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 700, Palette::dark());
+            c.sel = Some([40, 40, 500, 300]);
+            c.tool = Tool::Arrow;
+            c.bar = [200, 260, 900, BAR_H];
+            c.subbar_layout();
+            let (items, _) = c.subbar_items();
+            let a = items
+                .iter()
+                .find(|(k, _)| *k == SubKind::ArrowStyle)
+                .expect("缺样式下拉格")
+                .1;
+            /* ⚠ 坐标必须**在每次 render 之后**从 `c.subbar` 现取：`subbar_items()` 给的是
+               相对矩形，而 `render()` 里的 `bar_layout` 会把主条重新摆位，于是二级条原点
+               可能和我手工设的 `c.bar` 算出来的不一样（先取会把探针指到上一版的位置）。 */
+            let contrast = |c: &Ctx| -> i32 {
+                let (cx, cy) = (c.subbar[0] + a[0], c.subbar[1] + a[1]);
+                let bg = px(c, cx + 3, cy + 4);
+                let icon = px(c, cx + 23, cy + a[3] / 2);
+                (bg[0] as i32 - icon[0] as i32).abs()
+                    + (bg[1] as i32 - icon[1] as i32).abs()
+                    + (bg[2] as i32 - icon[2] as i32).abs()
+            };
+            c.arrow_kind = ArrowKind::Solid;
+            /* ① 收着的时候 */
+            c.drop = None;
+            clear(&c);
+            c.render();
+            assert!(contrast(&c) > 60, "收起时图标对比度只有 {}——图标本身就没画出来", contrast(&c));
+            /* ② **展开的时候**（QA-R10-① 的现场） */
+            c.drop = Some(DropKind::Arrow);
+            clear(&c);
+            c.render();
+            assert!(
+                contrast(&c) > 60,
+                "下拉展开时图标对比度只有 {}/765 —— 图标被底色吃掉了",
+                contrast(&c)
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== ① F1 = 重新抓一帧 ==================== */
+
+    /// F1 之后必须成立的状态：**清得干干净净**（这是"重抓"那条路里可测的一半）。
+    ///
+    /// 抓屏本身被 `#[cfg(not(test))]` 挡在真机路径上（见 `recapture_base`），
+    /// 但"重截之后不许留半截状态"是需求里写死的一条，必须能测：
+    /// ops / 选区 / 块 / 撤销栈空，工具回 `Select`，可调态与旋转态清掉，
+    /// 所有浮层（菜单 / 二级面板 / 「更多」/ 下拉 / 取色面板）全关，`done` 仍为 `None`。
+    #[test]
+    fn r10_f1_leaves_a_clean_canvas_and_all_overlays_closed() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            /* ---- 造一个"什么都有"的现场 ---- */
+            c.sel = Some([10, 10, 300, 200]);
+            c.areas = vec![[10, 10, 300, 200], [320, 20, 100, 100]];
+            c.ops.push(Op::Rect([20, 20, 50, 40], 0xFF0000, 3, false));
+            c.ops.push(Op::Arrow(
+                (30, 80),
+                (200, 80),
+                0x00FF00,
+                4,
+                EndStyle::None,
+                EndStyle::Arrow,
+                ArrowKind::Solid,
+                ArrowHead::Large,
+            ));
+            c.redo.push(Op::Rect([1, 1, 2, 2], 0xFF0000, 3, false));
+            c.el_undo.push((0, None));
+            c.el_redo.push((1, None));
+            c.note_new_op(1);
+            c.edit_op = Some(1);
+            c.preview = Some(Op::Rect([5, 5, 10, 10], 0xFF0000, 3, false));
+            c.menu_open = true;
+            c.menu_hover = Some(0);
+            c.sub_open = Some(0);
+            c.sub_hover = Some(0);
+            c.more_open = true;
+            c.more_row = Some(0);
+            c.drop = Some(DropKind::Arrow);
+            c.drop_hover = Some(1);
+            c.drop_scroll = 2;
+            c.color_open = true;
+            c.color_hsv = Some((0.5, 0.5, 0.5));
+            c.tool = Tool::Arrow;
+
+            /* 走**真实入口**（`cfg(test)` 里抓屏那一步是空实现） */
+            c.restart_snip();
+
+            assert!(c.done.is_none(), "F1 是「重来」，不是「取消」");
+            assert!(c.sel.is_none(), "选区必须清掉（回到框选态）");
+            assert!(c.areas.is_empty(), "已确认的块也要清");
+            assert!(c.ops.is_empty(), "标注必须清掉");
+            assert!(c.redo.is_empty(), "重做栈也要清");
+            assert!(c.el_undo.is_empty() && c.el_redo.is_empty(), "元素级撤销栈也要清");
+            assert!(c.preview.is_none(), "正在拖的那一笔不许留");
+            assert_eq!(c.tool, Tool::Select, "必须回到「选择（框选）」态");
+            assert_eq!(c.cur_op, None, "「当前元素」必须清");
+            assert_eq!(c.edit_op, None, "可调态必须清");
+            assert_eq!(c.rot_drag, None, "旋转态必须清");
+            assert!(!c.menu_open && c.menu_hover.is_none(), "主菜单没关");
+            assert!(c.sub_open.is_none() && c.sub_hover.is_none(), "二级面板没关");
+            assert!(!c.more_open && c.more_row.is_none(), "「更多」面板没关");
+            assert!(c.drop.is_none() && c.drop_hover.is_none(), "下拉没关");
+            assert!(!c.color_open && c.color_hsv.is_none(), "取色面板没关");
+            assert_eq!(c.drop_scroll, 0, "下拉滚动位置没复位");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 抓帧失败那条分支（QA 指出原来**不可测**）：只提示一句，状态仍然干净、不半截。
+    ///
+    /// 抓屏本体被 `#[cfg(not(test))]` 挡着，所以 `restart_snip` 的失败分支在单测里走不到；
+    /// 现在成功/失败都收口在 `finish_restart(captured: bool)`，这里直接喂 `false`
+    /// —— 断的是**用户能看到的那一面**（提示语 + 界面确实回到了干净的框选态）。
+    #[test]
+    fn r10_f1_capture_failure_only_warns_and_keeps_state_clean() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([10, 10, 200, 100]);
+            c.ops.push(Op::Rect([20, 20, 50, 40], 0xFF0000, 3, false));
+            c.reset_snip_state();
+            c.finish_restart(false);
+            let msg = c.notice.as_ref().map(|(m, _)| m.as_str()).unwrap_or("");
+            assert_eq!(
+                msg, "重新抓屏失败：底图仍是上一帧，可再按 F1 重试",
+                "抓帧失败必须说一句人话（实际 {msg:?}）"
+            );
+            assert!(c.done.is_none(), "抓帧失败不许把会话取消掉");
+            assert!(c.ops.is_empty() && c.sel.is_none(), "失败路径也只许留干净状态");
+            /* 阳性对照：成功那条**不许**弹这句（否则用户每次 F1 都看到"失败"） */
+            c.notice = None;
+            c.finish_restart(true);
+            assert!(c.notice.is_none(), "抓帧成功却弹了失败提示");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 头部档位的轮换是**闭**的：小 → 中 → 大 → 小（三下回原点），且 k 单调。
+    #[test]
+    fn r10_arrow_head_cycle_is_closed_and_monotone() {
+        assert_eq!(ArrowHead::ALL.len(), 3, "必须正好三档");
+        assert_eq!(ArrowHead::Small.next(), ArrowHead::Normal);
+        assert_eq!(ArrowHead::Normal.next(), ArrowHead::Large);
+        assert_eq!(ArrowHead::Large.next(), ArrowHead::Small, "转一圈必须回到起点");
+        assert!((ArrowHead::Small.k() - 0.75).abs() < 1e-6);
+        assert!((ArrowHead::Normal.k() - 1.0).abs() < 1e-6);
+        assert!((ArrowHead::Large.k() - 1.35).abs() < 1e-6);
+        assert!(ArrowHead::Small.k() < ArrowHead::Normal.k());
+        assert!(ArrowHead::Normal.k() < ArrowHead::Large.k());
+        for h in ArrowHead::ALL {
+            assert!(!h.label().is_empty(), "{h:?} 没有标签");
+        }
+    }
+}
+
+/* ====================================================================
+   QA（严过关）R10 独立验收模块 —— 与 `r10_tests` **不共用任何夹具/期望值**，
+   逐条按 owner 口径自己写。文件名与 `r10_tests` 分开，是为了让"哪条是工程师写的
+   回归锁、哪条是独立复核"在 `cargo test` 输出里一眼可分。
+   每一条都做过变异测试（把生产代码改成"错的那种写法"必须变红），见交付报告。
+   ==================================================================== */
+
+#[cfg(test)]
+mod qa_r10_indep {
+    use super::bar_preview::mk_ctx;
+    use super::*;
+
+    unsafe fn clear(c: &Ctx) {
+        let px = std::slice::from_raw_parts_mut(c.bits, (c.w * c.h * 4) as usize);
+        px.fill(0);
+    }
+
+    unsafe fn px_at(c: &Ctx, x: i32, y: i32) -> [u8; 4] {
+        let px = std::slice::from_raw_parts(c.bits as *const u8, (c.w * c.h * 4) as usize);
+        let o = ((y as usize) * (c.w as usize) + x as usize) * 4;
+        [px[o], px[o + 1], px[o + 2], px[o + 3]]
+    }
+
+    fn inked(c: &Ctx, x: i32, y: i32) -> bool {
+        if x < 0 || y < 0 || x >= c.w || y >= c.h {
+            return false;
+        }
+        let p = unsafe { px_at(c, x, y) };
+        p[0] != 0 || p[1] != 0 || p[2] != 0
+    }
+
+    fn qa_arrow(p0: (i32, i32), p1: (i32, i32), w: i32, k: ArrowKind, hs: ArrowHead) -> Op {
+        Op::Arrow(p0, p1, 0xFF0000, w, EndStyle::None, EndStyle::Arrow, k, hs)
+    }
+
+    /// 一条水平箭头（尾巴 (100,100)、头 (300,100)、线宽 6）
+    fn horizon() -> Op {
+        qa_arrow(
+            (100, 100),
+            (300, 100),
+            6,
+            ArrowKind::Solid,
+            ArrowHead::Normal,
+        )
+    }
+
+    /* ---------- ① 端点拖拽只动一端 ---------- */
+
+    /// 拖头时**尾 p0 逐帧一像素不动**，且尾巴附近的画面不许跟着变；反之亦然。
+    #[test]
+    fn qa_i1_end_drag_never_touches_the_other_end() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.ops.push(horizon());
+            c.edit_op = Some(0);
+            c.cur_op = Some(0);
+            clear(&c);
+            c.render();
+            /* 尾巴那一侧的把手圆心必须有墨（正对照：证明这一帧真的画了） */
+            assert!(inked(&c, 100, 100), "尾把手没画出来，后面几条无从谈起");
+
+            for (nx, ny) in [(310, 110), (350, 140), (420, 260), (200, 320)] {
+                assert!(c.arrow_end_to(0, 1, nx, ny), "拖头到 ({nx},{ny}) 没生效");
+                match c.ops.first() {
+                    Some(Op::Arrow(p0, p1, ..)) => {
+                        assert_eq!(*p0, (100, 100), "拖头把尾带走了（落点 {nx},{ny}）");
+                        assert_eq!(*p1, (nx, ny), "头没落到 ({nx},{ny})");
+                    }
+                    _ => panic!("op 不是箭头"),
+                }
+                /* 实时帧：**只画箭头本体**。
+                   ⚠ QA 第 1 轮自己的错：原来这一步在可调态下 `render()`，于是
+                   `draw_edit_sel` 的虚线选框（bbox pad = max(头半宽, w) + 2，再 pad 3）
+                   自己就在尾巴左上方落墨（t=(310,110) 时框角正好是 (81,81)），
+                   被我误判成"整条箭头被平移"。改成临时收起可调态再画，
+                   测的就只剩"本体有没有跟着动"。 */
+                let keep = c.edit_op.take();
+                clear(&c);
+                c.render();
+                for x in 60..=94 {
+                    for y in 80..=120 {
+                        assert!(
+                            !inked(&c, x, y),
+                            "拖头到 ({nx},{ny}) 之后箭头本体在尾巴左侧 ({x},{y}) 有墨（整条被平移了？）"
+                        );
+                    }
+                }
+                /* 正对照：本体真的画出来了（中段必须有墨），否则上面的"干净"毫无意义 */
+                let mut mid_ink = 0;
+                for x in 150..=250 {
+                    for y in 60..=160 {
+                        if inked(&c, x, y) {
+                            mid_ink += 1;
+                        }
+                    }
+                }
+                assert!(
+                    mid_ink > 100,
+                    "拖头到 ({nx},{ny}) 之后箭头本体只剩 {mid_ink} 个墨点 —— 本体根本不在，干干净净也算通过就没意义"
+                );
+                /* 恢复可调态：尾巴把手必须还在原位（那是"还能继续拖"的 affordance） */
+                c.edit_op = keep;
+                clear(&c);
+                c.render();
+                assert!(inked(&c, 100, 100), "拖头到 ({nx},{ny}) 之后尾把手不见了");
+                assert!(c.el_ends[0][2] > 0, "尾把手的命中几何被清掉了");
+            }
+
+            /* 反向：拖尾时 p1 一像素不动 */
+            for (nx, ny) in [(60, 60), (40, 200), (150, 380)] {
+                assert!(c.arrow_end_to(0, 0, nx, ny), "拖尾到 ({nx},{ny}) 没生效");
+                match c.ops.first() {
+                    Some(Op::Arrow(p0, p1, ..)) => {
+                        assert_eq!(*p0, (nx, ny), "尾没落到 ({nx},{ny})");
+                        assert_eq!(*p1, (200, 320), "拖尾把头带走了（落点 {nx},{ny}）");
+                    }
+                    _ => panic!("op 不是箭头"),
+                }
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------- ② 真实鼠标链路：多帧移动 + 一次 up = 一条 undo ---------- */
+
+    /// 走 `on_mouse` / `on_move` 的**真实分派**（不是直接调 `arrow_end_to`）：
+    /// 按下 → 5 帧移动 → 松开，全程必须只产生 1 条 undo，撤销后两端逐字段回原位。
+    #[test]
+    fn qa_i2_real_mouse_drag_commits_exactly_one_undo() {
+        /* 本用例独占全局 `CTX`（见 `CTX_TEST_LOCK` 的注释） */
+        let _ctx_guard = TestCtxGuard::new();
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.ops.push(horizon());
+            c.edit_op = Some(0);
+            c.cur_op = Some(0);
+            c.tool = Tool::Select; /* 选区把手属于这个工具，所以这是最容易撞车的那条路 */
+            c.render();
+            let orig = c.ops[0].clone();
+
+            *CTX.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+            on_mouse(true, 300, 100); /* 按在**头把手**上 */
+            {
+                let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                let cc = g.as_mut().expect("ctx 还在");
+                assert!(
+                    matches!(cc.drag, Drag::ArrowEnd(0, 1)),
+                    "按在头把手上没有进入端点拖拽（drag 不是 ArrowEnd(0,1)）"
+                );
+                assert!(cc.end_before.is_some(), "按下时必须记「拖动前快照」");
+                assert!(cc.el_undo.is_empty(), "按下那一刻不许就已写撤销栈");
+            }
+            for (x, y) in [(320, 120), (340, 140), (360, 160), (380, 180), (400, 200)] {
+                on_move(x, y);
+                let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                let cc = g.as_mut().expect("ctx 还在");
+                assert!(
+                    cc.el_undo.is_empty(),
+                    "拖动途中（{x},{y}）就写了撤销栈 —— 一次手势会变成多条历史"
+                );
+                assert!(
+                    matches!(cc.drag, Drag::ArrowEnd(0, 1)),
+                    "拖动途中（{x},{y}）丢了拖拽态"
+                );
+            }
+            on_mouse(false, 400, 200); /* 松手 */
+
+            let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+            let mut c = g.take().expect("ctx 还在");
+            drop(g);
+
+            assert_eq!(
+                c.el_undo.len(),
+                1,
+                "一次拖拽必须正好一条撤销记录（实际 {}）",
+                c.el_undo.len()
+            );
+            assert!(matches!(c.drag, Drag::None), "松手后拖拽态没清");
+            assert!(c.end_before.is_none(), "松手后「拖动前快照」没清");
+            match c.ops.first() {
+                Some(Op::Arrow(_, p1, ..)) => assert_eq!(*p1, (400, 200), "头没落在松手处"),
+                _ => panic!("op 不是箭头"),
+            }
+            /* Ctrl+Z：整条 op 必须逐字段回到拖动前 */
+            c.undo_one();
+            assert!(c.el_undo.is_empty(), "撤销之后元素撤销栈该空");
+            assert!(c.ops[0] == orig, "撤销后 op 与拖动前不是逐字段相等");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------- ③ 未选中 / 非箭头 → 把手几何全 0 且命不中 ---------- */
+
+    /// 关键点是**陈旧几何**：`el_ends` 里还留着上一帧箭头的矩形时，只要当前
+    /// 可调态不是那条箭头，`el_end_hit` 就必须返回 None（否则"点空处拖出幽灵端点"）。
+    #[test]
+    fn qa_i3_stale_handles_never_hit() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            /* ① 什么都没选中 */
+            c.edit_op = None;
+            c.el_ends = [[0; 4]; 2];
+            c.render();
+            assert_eq!(c.el_ends, [[0; 4]; 2], "没选中却算出了把手矩形");
+            assert_eq!(c.el_end_hit(100, 100), None, "没选中也点中了尾把手");
+            assert_eq!(c.el_end_hit(300, 100), None, "没选中也点中了头把手");
+
+            /* ② 选中箭头 → 有几何 */
+            c.ops.push(horizon());
+            c.edit_op = Some(0);
+            c.render();
+            assert!(c.el_ends[0][2] > 0, "夹具没建立：选中箭头时必须有把手几何");
+            assert_eq!(c.el_end_hit(100, 100), Some((0, 0)), "正对照失败：真选中反而点不到");
+
+            /* ③ 撤掉可调态但**不重绘**（el_ends 还是陈旧的）→ 必须点不中 */
+            c.edit_op = None;
+            assert!(
+                c.el_ends[0][2] > 0,
+                "前提不成立：这份几何本该还是陈旧的（说明上一步没写过 el_ends）"
+            );
+            assert_eq!(
+                c.el_end_hit(100, 100),
+                None,
+                "没选中却命中了端点把手 —— 陈旧几何没有设防"
+            );
+
+            /* ④ 可调态指向**另一个元素**（矩形），几何仍然是箭头那份 → 必须点不中 */
+            c.ops.push(Op::Rect([80, 80, 200, 120], 0x00FF00, 3, false));
+            c.edit_op = Some(1);
+            assert_eq!(
+                c.el_end_hit(100, 100),
+                None,
+                "选中的是矩形，却命中了端点把手"
+            );
+            assert_eq!(c.el_end_hit(300, 100), None, "同上（头端）");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------- ④ 松手长度 < 2px 回退、边界正好 2px 落库 ---------- */
+
+    #[test]
+    fn qa_i4_rollback_threshold_is_exactly_two_pixels() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            /* ① 1px / 1.41px（斜向）→ 整条退回，且不留历史 */
+            for (dx, dy, label) in [(1i32, 0i32, "1px 水平"), (1, 1, "1.41px 斜向")] {
+                c.ops.clear();
+                c.el_undo.clear();
+                c.ops.push(horizon());
+                c.edit_op = Some(0);
+                c.end_before = c.ops.get(0).cloned();
+                assert!(c.arrow_end_to(0, 1, 100 + dx, 100 + dy), "{label}：拖到重合要实时生效");
+                c.commit_arrow_end(0);
+                match c.ops.first() {
+                    Some(Op::Arrow(_, p1, ..)) => {
+                        assert_eq!(*p1, (300, 100), "{label}：太短必须整条退回拖动前的样子")
+                    }
+                    _ => panic!("op 不是箭头"),
+                }
+                assert!(c.el_undo.is_empty(), "{label}：回退不许留撤销记录");
+            }
+            /* ② 正好 2px → 落库 + 一条历史（判据是 `< 2` 不是 `<= 2`） */
+            c.ops.clear();
+            c.el_undo.clear();
+            c.ops.push(horizon());
+            c.edit_op = Some(0);
+            c.end_before = c.ops.get(0).cloned();
+            assert!(c.arrow_end_to(0, 1, 102, 100));
+            c.commit_arrow_end(0);
+            match c.ops.first() {
+                Some(Op::Arrow(_, p1, ..)) => {
+                    assert_eq!(*p1, (102, 100), "正好 2px 必须算落库（只有 < 2px 才回退）")
+                }
+                _ => panic!("op 不是箭头"),
+            }
+            assert_eq!(c.el_undo.len(), 1, "2px 的手势要记一条撤销");
+            /* ③ 按了一下没动 → 什么都不记 */
+            c.el_undo.clear();
+            c.end_before = c.ops.get(0).cloned();
+            c.commit_arrow_end(0);
+            assert!(c.el_undo.is_empty(), "没变化的按下不许记撤销");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------- ⑤ 楔形几何：八个方向 + 三档 + 零长度 ---------- */
+
+    #[test]
+    fn qa_i5_wedge_geometry_holds_in_eight_directions() {
+        let dirs = [
+            (1, 0),
+            (1, 1),
+            (0, 1),
+            (-1, 1),
+            (-1, 0),
+            (-1, -1),
+            (0, -1),
+            (1, -1),
+        ];
+        for (dx, dy) in dirs {
+            let p0 = (300i32, 300i32);
+            let p1 = (300 + dx * 180, 300 + dy * 180);
+            let w = 8i32;
+            let mut prev_hl = 0.0f32;
+            for h in ArrowHead::ALL {
+                let q = wedge_arrow_poly(p0, p1, w, h.k());
+                assert_eq!(q.len(), 5, "方向 ({dx},{dy}) {h:?}: 楔形必须 5 顶点");
+                assert_eq!(
+                    (q[2].0, q[2].1),
+                    (p1.0 as f32, p1.1 as f32),
+                    "方向 ({dx},{dy}) {h:?}: 尖端必须**就是** p1"
+                );
+                for (x, y) in q {
+                    assert!(x.is_finite() && y.is_finite(), "方向 ({dx},{dy}) 出 NaN");
+                }
+                let tail_w = ((q[0].0 - q[4].0).powi(2) + (q[0].1 - q[4].1).powi(2)).sqrt();
+                let head_w = ((q[1].0 - q[3].0).powi(2) + (q[1].1 - q[3].1).powi(2)).sqrt();
+                assert!(
+                    tail_w < head_w,
+                    "方向 ({dx},{dy}) {h:?}: 尾宽 {tail_w} 不细于头宽 {head_w}（不是楔形）"
+                );
+                /* 头长 = 头底中点到尖端 */
+                let bx = (q[1].0 + q[3].0) / 2.0;
+                let by = (q[1].1 + q[3].1) / 2.0;
+                let hl = ((p1.0 as f32 - bx).powi(2) + (p1.1 as f32 - by).powi(2)).sqrt();
+                assert!(
+                    hl > prev_hl,
+                    "方向 ({dx},{dy}): 档位头长没严格递增（{prev_hl} → {hl}，{h:?}）"
+                );
+                prev_hl = hl;
+                /* 有向面积符号必须一致（法向被写反 / 顶点顺序被颠倒都会翻号） */
+                let mut area = 0.0f32;
+                for i in 0..5 {
+                    let j = (i + 1) % 5;
+                    area += q[i].0 * q[j].1 - q[j].0 * q[i].1;
+                }
+                assert!(
+                    area < 0.0,
+                    "方向 ({dx},{dy}) {h:?}: 多边形绕向反了（有向面积 {area}）"
+                );
+            }
+        }
+        /* 零长度：不许 NaN，尖端仍在 p0，方向兜底成"向右"（头底落在 p0 左侧） */
+        for w in [1i32, 3, 8, 24] {
+            let z = wedge_arrow_poly((50, 50), (50, 50), w, 1.35);
+            for (x, y) in z {
+                assert!(x.is_finite() && y.is_finite(), "零长度 NaN（w={w}）：{z:?}");
+            }
+            assert_eq!((z[2].0, z[2].1), (50.0, 50.0), "零长度尖端必须在 p0");
+            assert!(z[1].0 < 50.0, "零长度没兜底成「向右」（w={w}）：{z:?}");
+        }
+    }
+
+    /* ---------- ⑥ 六型像素两两不同 + 起点端无墨（斜向） ---------- */
+
+    /// 用**斜向**箭头（水平那条太容易"恰好都对"）：六型整屏墨迹两两不同，
+    /// 且起点外侧 5~20px 的整条带（垂直方向 ±14px）六种都不许有墨。
+    ///
+    /// **R11-2 改了范围**：从 3 型两两比（3 对）扩到 **6 型两两比（15 对）**。
+    #[test]
+    fn qa_i6_six_kinds_are_pairwise_distinct_on_a_diagonal() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            let (p0, p1, w) = ((100i32, 80i32), (460i32, 320i32), 8i32);
+            let (fx, fy) = ((p1.0 - p0.0) as f32, (p1.1 - p0.1) as f32);
+            let len = (fx * fx + fy * fy).sqrt();
+            let (ux, uy) = (fx / len, fy / len);
+            let (nx, ny) = (-uy, ux);
+            let mut sigs: Vec<Vec<bool>> = Vec::new();
+            for k in ArrowKind::ALL {
+                clear(&c);
+                c.draw_op(&Op::Arrow(
+                    p0,
+                    p1,
+                    0xFFFFFF,
+                    w,
+                    EndStyle::None,
+                    EndStyle::Arrow,
+                    k,
+                    ArrowHead::Normal,
+                ));
+                /* 起点端外侧 5~20px：单头约束的像素侧。
+                   ⚠ QA 第 1 轮自己的错：`pline` 的粗线是**沿 Bresenham 每步铺一个
+                   w×w 轴对齐方块**，于是"杆自己的平口"在斜向会探出到距端点
+                   ~(w/2)·√2 ≈ 5.7px 处。那不是"第二个头"，是杆的 butt 端。
+                   所以把 p0 周围那个 w+2 见方的 butt 方块排除掉再判 —— 剩下的才是
+                   "杆以外、离端点 5~20px 的带"，那里有任何墨都说明多画了一个头。 */
+                let half = w / 2 + 1;
+                for d in 5..=20 {
+                    for t in -14i32..=14 {
+                        let x = (p0.0 as f32 - ux * d as f32 + nx * t as f32).round() as i32;
+                        let y = (p0.1 as f32 - uy * d as f32 + ny * t as f32).round() as i32;
+                        if (x - p0.0).abs() <= half && (y - p0.1).abs() <= half {
+                            continue; /* 杆自己的平口，不算"第二个头" */
+                        }
+                        assert!(
+                            !inked(&c, x, y),
+                            "{k:?}: 起点外侧（d={d}, t={t}）有墨 —— 出现了第二个头"
+                        );
+                    }
+                }
+                let mut v = Vec::with_capacity((c.w * c.h) as usize);
+                for y in 0..c.h {
+                    for x in 0..c.w {
+                        v.push(inked(&c, x, y));
+                    }
+                }
+                assert!(
+                    v.iter().filter(|b| **b).count() > 400,
+                    "{k:?}: 几乎没画出东西（墨点数 {}）",
+                    v.iter().filter(|b| **b).count()
+                );
+                sigs.push(v);
+            }
+            for i in 0..sigs.len() {
+                for j in (i + 1)..sigs.len() {
+                    assert_ne!(
+                        sigs[i], sigs[j],
+                        "第 {i} 型 与 第 {j} 型 画出来一模一样"
+                    );
+                }
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------- ⑦ F1 也要清掉端点把手与拖动前快照 ---------- */
+
+    #[test]
+    fn qa_i7_f1_clears_end_drag_state_and_handle_geometry() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([10, 10, 300, 200]);
+            c.ops.push(qa_arrow(
+                (100, 100),
+                (300, 100),
+                6,
+                ArrowKind::Solid,
+                ArrowHead::Large,
+            ));
+            c.edit_op = Some(0);
+            c.render();
+            assert!(c.el_ends[0][2] > 0, "夹具没建立：选中箭头时该有把手几何");
+            c.end_before = c.ops.get(0).cloned();
+            c.drag = Drag::ArrowEnd(0, 1);
+
+            c.restart_snip();
+
+            assert!(
+                c.end_before.is_none(),
+                "F1 之后「拖动前快照」还在 —— 下一次拖端点会拿一个过期的旧 op 去比长度"
+            );
+            assert_eq!(c.el_ends, [[0; 4]; 2], "F1 之后端点把手几何没清");
+            assert!(matches!(c.drag, Drag::None), "F1 之后拖拽态没清");
+            assert!(c.ops.is_empty() && c.sel.is_none(), "F1 必须回到干净框选态");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------- ⑧ 拖动途中目标消失 → 必须停手 ---------- */
+
+    #[test]
+    fn qa_i8_drag_stops_when_the_target_disappears() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.ops.push(horizon());
+            c.ops.push(qa_arrow(
+                (100, 220),
+                (300, 220),
+                6,
+                ArrowKind::Outline,
+                ArrowHead::Normal,
+            ));
+            c.edit_op = Some(0);
+            c.render();
+            /* ① 拖到一半被撤销（Ctrl+Z 会清 `edit_op`） */
+            let bystander = c.ops[1].clone();
+            c.edit_op = None;
+            assert!(
+                !c.arrow_end_to(0, 1, 400, 300),
+                "目标已经不可调了，还在改它的端点"
+            );
+            assert!(c.ops[1] == bystander, "停手时把别的元素改了");
+            match &c.ops[0] {
+                Op::Arrow(_, p1, ..) => {
+                    assert_eq!(*p1, (300, 100), "停手没生效：端点还是被挪了")
+                }
+                _ => panic!("op 不是箭头"),
+            }
+            /* ② 可调态已经指向**另一个**元素 → 也不许改 0 号 */
+            c.edit_op = Some(1);
+            assert!(
+                !c.arrow_end_to(0, 1, 400, 300),
+                "edit_op 指向别的元素时不许再改 0 号箭头"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------- ⑨ R10-5：头部档位对线框 / 开口也生效之后的不变量 ---------- */
+
+    /// R10-5 把 `head_scale` 也接进了 `outline_arrow_poly` / `open_arrow_barbs`。
+    /// 这动了一条**业主口径**（R10-3：「线框 / 开口两型的像素表现一个字节都不许变」），
+    /// 所以必须钉住两条：
+    /// · **Normal（k = 1.0）必须是恒等** —— `x * 1.0f32 == x` 精确成立，于是老 op
+    ///   （第 8 字段是 Normal 的那些）画出来与 R10-4 逐字节一致，"老观感不变"才成立；
+    /// · 三档头长对这两型也**严格递增**，否则"档位对它们没反应"这个 UX 空洞只是在
+    ///   数据层被补上了、画面上仍然没有。
+    #[test]
+    fn qa_i9_normal_head_scale_is_the_identity_for_outline_and_open() {
+        for (p0, p1, w) in [
+            ((100i32, 100i32), (400i32, 100i32), 6i32),
+            ((30, 40), (500, 380), 3),
+            ((200, 200), (210, 260), 24),
+        ] {
+            let (dx, dy) = ((p1.0 - p0.0) as f32, (p1.1 - p0.1) as f32);
+            let len = (dx * dx + dy * dy).sqrt();
+            let hl = arrow_len(w, len);
+            /* ① 线框：尖端到头底中点的距离 == arrow_len（乘 1.0 不许改变它） */
+            let hl_of = |k: f32| -> f32 {
+                let q = outline_arrow_poly(p0, p1, w, k);
+                let bx = (q[1].0 + q[3].0) / 2.0;
+                let by = (q[1].1 + q[3].1) / 2.0;
+                ((p1.0 as f32 - bx).powi(2) + (p1.1 as f32 - by).powi(2)).sqrt()
+            };
+            let got = hl_of(1.0);
+            assert!(
+                (got - hl).abs() < 0.01,
+                "线框 Normal 档头长 {got} != arrow_len {hl} —— 1.0 不是恒等，老 op 会变形"
+            );
+            /* ② 开口：两须尖的中点到尖端的距离同样 == arrow_len */
+            let barb_hl = |k: f32| -> f32 {
+                let [a, b] = open_arrow_barbs(p0, p1, w, k);
+                let mx = (a.0 + b.0) / 2.0;
+                let my = (a.1 + b.1) / 2.0;
+                ((p1.0 as f32 - mx).powi(2) + (p1.1 as f32 - my).powi(2)).sqrt()
+            };
+            let got2 = barb_hl(1.0);
+            assert!(
+                (got2 - hl).abs() < 0.01,
+                "开口 Normal 档头长 {got2} != arrow_len {hl} —— 1.0 不是恒等"
+            );
+            /* ③ 两型的三档头长都必须严格递增（否则"档位对它们没反应"） */
+            for (name, f) in [("线框", &hl_of as &dyn Fn(f32) -> f32), ("开口", &barb_hl)] {
+                let (s, n, l) = (f(0.75), f(1.0), f(1.35));
+                assert!(
+                    s < n && n < l,
+                    "{name}：三档头长没有严格递增（{s} / {n} / {l}）"
+                );
+            }
+        }
+    }
+}
+
+/* ====================================================================
+   QA 独立验收发现的**当前就是红的**两条（只加测试、不改生产代码）。
+   它们不是"等着改绿"的验收条目，而是两条**可复现的缺陷证据**：
+   修不修由 owner / 主理人定，但只要判据没变，它们就该是红的。
+   ==================================================================== */
+
+#[cfg(test)]
+mod qa_r10_findings {
+    use super::bar_preview::mk_ctx;
+    use super::*;
+
+    unsafe fn clear(c: &Ctx) {
+        let px = std::slice::from_raw_parts_mut(c.bits, (c.w * c.h * 4) as usize);
+        px.fill(0);
+    }
+
+    unsafe fn px_at(c: &Ctx, x: i32, y: i32) -> [u8; 4] {
+        let px = std::slice::from_raw_parts(c.bits as *const u8, (c.w * c.h * 4) as usize);
+        let o = ((y as usize) * (c.w as usize) + x as usize) * 4;
+        [px[o], px[o + 1], px[o + 2], px[o + 3]]
+    }
+
+    /// **[QA-R10-① · P2] 深色主题下箭头样式下拉一展开，那一格里的图标就看不见了。**
+    ///
+    /// `SubKind::ArrowStyle` 的「展开中」底色写死 `0xE8E8E8`（浅色主题的 hover 灰），
+    /// 而图标与 ▾ 用的是 `pal.icon` —— 深色主题下它是 `0xE6E6E2`。
+    /// 两个值差 2/255，等于"当前样式"这个 affordance 在下拉展开期间整个消失。
+    /// （对照：`SubKind::Font` 也写死了 `0xE8E8E8`，但它紧接着被 `0xFDFDFD` 整块盖掉，
+    ///  所以那个写死值从来没生效过 —— 箭头这一格是直接把它当底色用了。）
+    #[test]
+    fn qa_f1_open_dropdown_must_not_erase_the_arrow_icon() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 700, Palette::dark());
+            c.sel = Some([40, 40, 500, 300]);
+            c.tool = Tool::Arrow;
+            c.bar = [200, 260, 900, BAR_H];
+            c.subbar_layout();
+            let (items, _) = c.subbar_items();
+            let a = items
+                .iter()
+                .find(|(k, _)| *k == SubKind::ArrowStyle)
+                .expect("缺「样式下拉」那一格")
+                .1;
+            c.arrow_kind = ArrowKind::Solid;
+            c.drop = Some(DropKind::Arrow); /* 下拉展开 */
+            clear(&c);
+            c.render();
+            /* ⚠ QA 第 1 轮自己的错：`subbar_items()` 给的矩形是**相对二级条**的，
+               必须加上 render 之后的 `c.subbar` 原点（工程师那条图标用例就是这么取的）。
+               直接拿 `a[0]` 当绝对坐标会全采到画布空白（两个采样点都是 [0,0,0,0]）。 */
+            let (sx, sy) = (c.subbar[0], c.subbar[1]);
+            assert!(c.subbar[2] > 0, "二级条没算出来：{:?}", c.subbar);
+            let bg = px_at(&c, sx + a[0] + 3, sy + a[1] + 4);
+            let icon = px_at(&c, sx + a[0] + 23, sy + a[1] + a[3] / 2);
+            let d = (bg[0] as i32 - icon[0] as i32).abs()
+                + (bg[1] as i32 - icon[1] as i32).abs()
+                + (bg[2] as i32 - icon[2] as i32).abs();
+            assert!(
+                d > 60,
+                "下拉展开时样式图标的对比度只有 {d}/765（底色 {bg:?} vs 图标 {icon:?}）—— 图标看不见了"
+            );
+            /* 「这一格是开着的」现在只靠一圈 1px 强调色描边表达 —— 那一圈必须真的在。
+               否则图标虽然看得见，用户也分不出"开着的格"和"鼠标划过的格"。 */
+            let accent = c.pal.active;
+            let ar = ((accent >> 16) & 0xFF) as i32;
+            let ag = ((accent >> 8) & 0xFF) as i32;
+            let ab = (accent & 0xFF) as i32;
+            let mut accent_hit = 0;
+            for dy in 0..a[3] {
+                for dx in 0..a[2] {
+                    let q = px_at(&c, sx + a[0] + dx, sy + a[1] + dy);
+                    let e = (q[2] as i32 - ar).abs()
+                        + (q[1] as i32 - ag).abs()
+                        + (q[0] as i32 - ab).abs();
+                    if e < 40 {
+                        accent_hit += 1;
+                    }
+                }
+            }
+            assert!(
+                accent_hit >= 20,
+                "展开态没有强调色描边（只在 {} 个像素上找到 accent {accent:#08X}）—— \
+                 「这一格开着」与「鼠标划过」在画面上分不出来",
+                accent_hit
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **[QA-R10-② · P2] 端点把手被选区角点抢走 —— 违反 owner 的「端点把手 > 选区把手」。**
+    ///
+    /// 复现：用箭头工具从选区**左上角**起笔画一条斜箭头 → 点中它进入可调态 →
+    /// 再去拖尾巴那个把手。`on_mouse` 里 `handle_hit`（选区的 8 个把手，热区 ±6）
+    /// 排在 `el_end_hit`（端点，热区 ±8）**之前**，于是这一下变成"拉选区"，
+    /// 端点拖不动；而且用户看到的反馈是整块选区变形，很难联想到是端点被抢了。
+    #[test]
+    fn qa_f2_endpoint_handle_must_beat_the_selection_corner() {
+        /* 本用例独占全局 `CTX`（见 `CTX_TEST_LOCK` 的注释） */
+        let _ctx_guard = TestCtxGuard::new();
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([100, 100, 300, 200]);
+            c.areas = vec![[100, 100, 300, 200]];
+            c.tool = Tool::Select;
+            c.ops.push(Op::Arrow(
+                (100, 100),
+                (400, 300),
+                0xFF0000,
+                6,
+                EndStyle::None,
+                EndStyle::Arrow,
+                ArrowKind::Solid,
+                ArrowHead::Normal,
+            ));
+            c.edit_op = Some(0);
+            c.cur_op = Some(0);
+            c.render();
+            assert!(c.el_ends[0][2] > 0, "前提：尾把手几何存在");
+            assert!(
+                c.handle_hit(100, 100).is_some(),
+                "前提：这一点同时也是一个选区角点"
+            );
+
+            *CTX.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+            on_mouse(true, 100, 100);
+            let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+            let c = g.take().expect("ctx 还在");
+            drop(g);
+            assert!(
+                matches!(c.drag, Drag::ArrowEnd(0, 0)),
+                "端点把手被选区角点抢走了（drag 不是 ArrowEnd(0,0)）—— 与「端点把手 > 选区把手」不符"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+}
+
+/* ================================================================================================
+   R11 · 本轮四条改动的回归锁（工程师寇豆码）
+
+   ① 右键 = **移除当前块**（恢复 0.6.8 语义）—— 用例放在 `bar_preview` 模块里
+      （紧挨老用例 `right_click_cancels_the_whole_session_once` 被改写的那一条）；
+   ② 箭头下拉扩到 **六型**（实心 / 线框 / 开口 / 圆头 / 平头 / 直线）；
+   ③ 旋转过的文字：选中虚线框必须**跟着旋转**；
+   ④ 文字输入态的边框改成**虚线**（与选中态同一套 dash 语汇）。
+   ================================================================================================ */
+#[cfg(test)]
+mod r11_tests {
+    use super::bar_preview::mk_ctx;
+    use super::*;
+
+    unsafe fn clear(c: &Ctx) {
+        let px = std::slice::from_raw_parts_mut(c.bits, (c.w * c.h * 4) as usize);
+        px.fill(0);
+    }
+
+    unsafe fn px_at(c: &Ctx, x: i32, y: i32) -> [u8; 4] {
+        let px = std::slice::from_raw_parts(c.bits as *const u8, (c.w * c.h * 4) as usize);
+        let o = ((y as usize) * (c.w as usize) + x as usize) * 4;
+        [px[o], px[o + 1], px[o + 2], px[o + 3]]
+    }
+
+    fn inked(c: &Ctx, x: i32, y: i32) -> bool {
+        if x < 0 || y < 0 || x >= c.w || y >= c.h {
+            return false;
+        }
+        let p = unsafe { px_at(c, x, y) };
+        p[0] != 0 || p[1] != 0 || p[2] != 0
+    }
+
+    fn ink_total(c: &Ctx) -> usize {
+        let mut n = 0usize;
+        for y in 0..c.h {
+            for x in 0..c.w {
+                if inked(c, x, y) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /* ==================== ② 箭头下拉扩到六型 ==================== */
+
+    /// R11-2：六型画在画布上必须**两两可分**（整幅墨迹掩码两两比）。
+    ///
+    /// 为什么不用"两个探针"那套签名：圆头 / 平头 / 直线与老三型的差别**全在端点**，
+    /// 探针只要有一个落在杆上就会撞车 —— 所以这里比**整幅掩码**，
+    /// 而且差多少像素也要看一眼（只差 1 个像素不算"一眼分得出来"）。
+    #[test]
+    fn r11_six_arrow_kinds_are_pairwise_distinguishable() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(560, 240, Palette::dark());
+            let (p0, p1, w) = ((100i32, 120i32), (440i32, 120i32), 8i32);
+            let mut masks: Vec<Vec<bool>> = Vec::new();
+            for k in ArrowKind::ALL {
+                clear(&c);
+                c.draw_op(&Op::Arrow(
+                    p0,
+                    p1,
+                    0xFFFFFF,
+                    w,
+                    EndStyle::None,
+                    EndStyle::Arrow,
+                    k,
+                    ArrowHead::Normal,
+                ));
+                let n = ink_total(&c);
+                assert!(n > 400, "{k:?}：只画了 {n} 个像素");
+                let mut v = Vec::with_capacity((c.w * c.h) as usize);
+                for y in 0..c.h {
+                    for x in 0..c.w {
+                        v.push(inked(&c, x, y));
+                    }
+                }
+                masks.push(v);
+            }
+            for i in 0..masks.len() {
+                for j in (i + 1)..masks.len() {
+                    let d = masks[i]
+                        .iter()
+                        .zip(masks[j].iter())
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    assert!(
+                        d > 20,
+                        "第 {i} 型与第 {j} 型只差 {d} 个像素 —— 一眼分不出来"
+                    );
+                }
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R11-2：六型的 `ends()` 逐型钉死 —— **起点恒为 `None`**，终点按型走。
+    #[test]
+    fn r11_arrow_kinds_have_the_expected_single_decorated_end() {
+        let want: [(ArrowKind, EndStyle); 6] = [
+            (ArrowKind::Solid, EndStyle::Arrow),
+            (ArrowKind::Outline, EndStyle::Arrow),
+            (ArrowKind::Open, EndStyle::Arrow),
+            (ArrowKind::Round, EndStyle::Round),
+            (ArrowKind::Flat, EndStyle::Square),
+            (ArrowKind::Straight, EndStyle::None),
+        ];
+        assert_eq!(ArrowKind::ALL.len(), 6, "箭头的类型必须是六种");
+        for (k, tail) in want {
+            assert_eq!(k.ends(), (EndStyle::None, tail), "{k:?} 的端点装饰不对");
+            assert_eq!(
+                k.ends().0,
+                EndStyle::None,
+                "{k:?}：起点那一端必须永远是干净的"
+            );
+        }
+        /* 顺序：实心楔形 / 线框 / 开口 / 圆头 / 平头 / 直线 */
+        assert_eq!(
+            ArrowKind::ALL,
+            [
+                ArrowKind::Solid,
+                ArrowKind::Outline,
+                ArrowKind::Open,
+                ArrowKind::Round,
+                ArrowKind::Flat,
+                ArrowKind::Straight,
+            ],
+            "六型的顺序变了"
+        );
+    }
+
+    /// R11-2：下拉里的**每一行都要有真实的小图标**（不是空行、不是纯文字）。
+    ///
+    /// 判据：把箭头下拉打开画一遍，逐行取"图标区"（`x+10 .. x+36`）与**该行的底色**
+    /// 逐像素比，必须**有墨**。底色取图标区左边那一列（`x+5`）——
+    /// 它落在行底色里、图标之外，所以悬停行 / 非悬停行都能取到正确的参照。
+    #[test]
+    fn r11_arrow_dropdown_rows_all_have_real_icons() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 700, Palette::dark());
+            c.sel = Some([40, 40, 500, 300]);
+            c.tool = Tool::Arrow;
+            c.bar = [200, 260, 900, BAR_H];
+            c.subbar_layout();
+            c.drop_open(DropKind::Arrow);
+            c.drop_layout();
+            assert!(c.drop_rect[2] > 0, "箭头下拉没算出来");
+            c.render();
+            let [dx, dy, _dw, _dh] = c.drop_rect;
+            let rows = c.drop_rows(DropKind::Arrow);
+            assert_eq!(rows, 6, "箭头下拉必须六行");
+            for row in 0..rows {
+                let iy = dy + DROP_PAD + row as i32 * DROP_ITEM_H;
+                let cy = iy + DROP_ITEM_H / 2;
+                let bg = px_at(&c, dx + 5, cy);
+                let mut ink = 0usize;
+                for x in (dx + 10)..(dx + 36) {
+                    for y in (iy + 2)..(iy + DROP_ITEM_H - 2) {
+                        if px_at(&c, x, y) != bg {
+                            ink += 1;
+                        }
+                    }
+                }
+                assert!(ink > 0, "第 {row} 行没有图标（下拉六行都必须有真实小图标）");
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== ③ 旋转过的文字：选中框跟着转 ==================== */
+
+    /// 画布上墨迹的外接矩形（**跳过** `skip` 那块 —— 浮层按钮不算框的一部分）。
+    fn ink_bbox_except(c: &Ctx, skip: [i32; 4]) -> [i32; 4] {
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for y in 0..c.h {
+            for x in 0..c.w {
+                if !inked(c, x, y) {
+                    continue;
+                }
+                if skip[2] > 0
+                    && x >= skip[0]
+                    && x < skip[0] + skip[2]
+                    && y >= skip[1]
+                    && y < skip[1] + skip[3]
+                {
+                    continue;
+                }
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+        if x1 < x0 {
+            return [0, 0, 0, 0];
+        }
+        [x0, y0, x1 - x0 + 1, y1 - y0 + 1]
+    }
+
+    /// R11-3：`rot_rect_corners` 的角度口径必须与**文字绘制**完全一致。
+    ///
+    /// 钉四件事：0° 就是原来的四个角；90° 宽高互换；负角度 ≡ `360 − |deg|`；
+    /// 四个角到中心的距离恒定（中心永远不动）。
+    #[test]
+    fn r11_rot_rect_corners_follow_the_text_angle_convention() {
+        let eps = 0.01f32;
+        /* ① 0°：左上 → 右上 → 右下 → 左下 */
+        let c0 = rot_rect_corners(100.0, 100.0, 40.0, 20.0, 0);
+        let want0 = [(80.0, 90.0), (120.0, 90.0), (120.0, 110.0), (80.0, 110.0)];
+        for i in 0..4 {
+            assert!(
+                (c0[i].0 - want0[i].0).abs() < eps && (c0[i].1 - want0[i].1).abs() < eps,
+                "0° 的第 {i} 个角不对：{:?} != {:?}",
+                c0[i],
+                want0[i]
+            );
+        }
+        /* ② 90°：宽高互换（竖着的框），且仍是**顺时针**（局部右上角跑到正下方） */
+        let c90 = rot_rect_corners(100.0, 100.0, 40.0, 20.0, 90);
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (x, y) in c90 {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        assert!(
+            (x1 - x0 - 20.0).abs() < eps,
+            "90° 的外接宽必须是原来的高 20：{}",
+            x1 - x0
+        );
+        assert!(
+            (y1 - y0 - 40.0).abs() < eps,
+            "90° 的外接高必须是原来的宽 40：{}",
+            y1 - y0
+        );
+        /* 顺时针：局部右上角 (+20, −10) 转 90° → (+10, +20) */
+        assert!(
+            (c90[1].0 - 110.0).abs() < eps && (c90[1].1 - 120.0).abs() < eps,
+            "90° 的右上角不对（方向反了？）：{:?}",
+            c90[1]
+        );
+        /* ③ 负角度 ≡ 360 − |deg| */
+        let cn = rot_rect_corners(100.0, 100.0, 40.0, 20.0, -30);
+        let cp = rot_rect_corners(100.0, 100.0, 40.0, 20.0, 330);
+        for i in 0..4 {
+            assert!(
+                (cn[i].0 - cp[i].0).abs() < eps && (cn[i].1 - cp[i].1).abs() < eps,
+                "负角度与 360−|deg| 不等价：{:?} vs {:?}",
+                cn[i],
+                cp[i]
+            );
+        }
+        /* ④ 中心永远不动：四个角到中心的距离恒定 */
+        let base = (20.0f32 * 20.0 + 10.0 * 10.0).sqrt();
+        for (x, y) in rot_rect_corners(100.0, 100.0, 40.0, 20.0, 30) {
+            let r = ((x - 100.0).powi(2) + (y - 100.0).powi(2)).sqrt();
+            assert!(
+                (r - base).abs() < eps,
+                "转 30° 后角到中心的距离变了：{r} != {base}"
+            );
+        }
+    }
+
+    /// R11-3：转过角度的矩形，其**外接框**必须比轴对齐时更大（30° 两边都变大）。
+    ///
+    /// 这条是"框跟着转"的**几何层**判据 —— 像素层那条（`..._follows_the_rotation`）
+    /// 还要受"按钮压在框上"的影响，纯几何这条不受。
+    #[test]
+    fn r11_rotated_frame_bounding_box_is_larger_than_the_axis_aligned_one() {
+        let (w, h) = (40.0f32, 20.0f32);
+        let a = rot_rect_corners(100.0, 100.0, w, h, 0);
+        let b = rot_rect_corners(100.0, 100.0, w, h, 30);
+        let bbox = |c: [(f32, f32); 4]| -> (f32, f32) {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for (x, y) in c {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+            (x1 - x0, y1 - y0)
+        };
+        let (aw, ah) = bbox(a);
+        let (bw, bh) = bbox(b);
+        assert!((aw - w).abs() < 0.01 && (ah - h).abs() < 0.01, "0° 的外接框不对：{aw}×{ah}");
+        assert!(bw > aw, "转 30° 之后外接宽没有变大：{bw} <= {aw}");
+        assert!(bh > ah, "转 30° 之后外接高没有变大：{bh} <= {ah}");
+    }
+
+    /// R11-3：**像素层** —— 转过 45° 的文字，虚线框必须**跑出轴对齐框**，
+    /// 而且那两颗按钮必须跟着**旋转后的右上角**走。
+    #[test]
+    fn r11_rotated_text_selection_frame_follows_the_rotation() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            let mut st = TextStyle::default();
+            st.size = 20;
+            let w0 = c.text_width("Hi", &st);
+            let h0 = st.size + st.size / 3;
+            let pad = 4;
+
+            /* ① 轴对齐：走的是老路径（框 = 那个矩形） */
+            c.ops.push(Op::Text("Hi".into(), 200, 200, 0xFF0000, st.clone()));
+            c.edit_op = Some(0);
+            c.cur_op = Some(0);
+            clear(&c);
+            c.draw_edit_sel();
+            let acts0 = c.el_acts;
+            let r = c.op_rect(&c.ops[0].clone());
+            let box4 = [r[0] - pad, r[1] - pad, r[2] + pad * 2, r[3] + pad * 2];
+
+            /* ② 转 45°：框必须跟着转 */
+            st.angle = 45;
+            c.ops[0] = Op::Text("Hi".into(), 200, 200, 0xFF0000, st.clone());
+            clear(&c);
+            c.draw_edit_sel();
+            let acts1 = c.el_acts;
+            let b = ink_bbox_except(&c, acts1);
+            let inside = b[0] >= box4[0]
+                && b[1] >= box4[1]
+                && b[0] + b[2] <= box4[0] + box4[2]
+                && b[1] + b[3] <= box4[1] + box4[3];
+            assert!(
+                !inside,
+                "转 45° 之后的虚线框仍然整个待在轴对齐框里 —— 框根本没跟着转（{b:?} vs {box4:?}）"
+            );
+
+            /* ③ 按钮跟着旋转后的右上角走 */
+            let cx = 200.0 + w0 as f32 / 2.0;
+            let cy = 200.0 + h0 as f32 / 2.0;
+            let cs = rot_rect_corners(cx, cy, (w0 + pad * 2) as f32, (h0 + pad * 2) as f32, 45);
+            let want_x = ((cs[1].0 as i32) - 60).clamp(4, (c.w - 60 - 4).max(4));
+            assert_eq!(
+                acts1[0], want_x,
+                "按钮的横向位置没跟着旋转后的右上角走（{acts1:?} vs {want_x}）"
+            );
+            let above = (cs[1].1 as i32) - 28 - 6;
+            let want_y = if above >= 4 {
+                above
+            } else {
+                ((cs[2].1 as i32) + 6).clamp(4, (c.h - 28 - 4).max(4))
+            };
+            assert_eq!(
+                acts1[1], want_y,
+                "按钮的纵向位置没跟着旋转后的右上角走（{acts1:?} vs {want_y}）"
+            );
+            /* 轴对齐那一帧按钮还贴在老位置（老路径没变） */
+            assert_ne!(
+                acts1[0], acts0[0],
+                "转了 45° 按钮却还在原来的横向位置 —— 没跟着角走"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== ④ 文字输入态的边框改成虚线 ==================== */
+
+    /// R11-4：输入框那一圈必须是**虚线**（沿一条边采样，必须看到"有墨 / 没墨"交替），
+    /// 而且仍然是**黑**的（`EDIT_BORDER_INK`）、框内仍然透明。
+    ///
+    /// 原期望（AM-0007 · R5）：整圈是**连续实线**（`pframe`）。
+    /// 新期望（R11-4）：整圈是**虚线** —— dash 语汇与选中态同一套（4px 实 / 4px 空、1px）。
+    /// 为什么：owner 反馈"输入框的边框太重了"，一圈连续黑线看着像系统输入框。
+    #[test]
+    fn r11_edit_border_is_dashed_and_still_black() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            let r = [100, 100, 120, 40];
+            /* 白底：黑墨才分得清"有墨 / 没墨" */
+            let px = std::slice::from_raw_parts_mut(c.bits, (600 * 400 * 4) as usize);
+            for p in px.chunks_exact_mut(4) {
+                p[0] = 255;
+                p[1] = 255;
+                p[2] = 255;
+                p[3] = 255;
+            }
+            c.editor = 0x1234;
+            c.edit_rect = r;
+            c.draw_edit_border();
+            let px = std::slice::from_raw_parts(c.bits as *const u8, (600 * 400 * 4) as usize);
+            let on = |x: i32, y: i32| -> bool {
+                let o = ((y as usize) * 600 + x as usize) * 4;
+                px[o] == 0 && px[o + 1] == 0 && px[o + 2] == 0
+            };
+            /* ① 上边必须是虚线：有墨 / 没墨交替出现 */
+            let seq: Vec<bool> = (r[0]..r[0] + r[2]).map(|x| on(x, r[1])).collect();
+            let ink = seq.iter().filter(|b| **b).count();
+            assert!(ink > 0, "上边一个墨点都没有 —— 边框根本没画");
+            assert!(
+                ink < seq.len(),
+                "上边是**实线**（{ink}/{len} 个点都有墨）—— 边框没改成虚线",
+                len = seq.len()
+            );
+            let changes = seq.windows(2).filter(|w| w[0] != w[1]).count();
+            assert!(
+                changes >= 2,
+                "上边不是虚线（有墨/没墨只交替了 {changes} 次）：{seq:?}"
+            );
+            /* ② 左边也一样 */
+            let seq_v: Vec<bool> = (r[1]..r[1] + r[3]).map(|y| on(r[0], y)).collect();
+            let ink_v = seq_v.iter().filter(|b| **b).count();
+            assert!(
+                ink_v > 0 && ink_v < seq_v.len(),
+                "左边不是虚线（{ink_v}/{len} 个点都有墨）",
+                len = seq_v.len()
+            );
+            /* ③ 四个角都必须是实的（每条边的第一段就压在角上） */
+            for x in [r[0], r[0] + r[2]] {
+                assert!(on(x, r[1]), "边框左上/右上角 (x={x}) 没画");
+                assert!(on(x, r[1] + r[3]), "边框左下/右下角 (x={x}) 没画");
+            }
+            /* ④ 框内仍然透明（不许涂成色块） */
+            assert!(
+                !on(r[0] + r[2] / 2, r[1] + r[3] / 2),
+                "输入框内部被涂成了色块"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== ⑤ 双击文字 → 行内编辑 ==================== */
+
+    /// R11-5.1-①：双击判定 —— 同一落点连续两下 = 双击；隔得远 = 不是。
+    ///
+    /// ⚠ **R11 · P3-2 改了用法**：判定（`is_double_click`）与记录（`note_click`）
+    /// **分开了** —— 记录必须在**每一记**左键按下时做（哪怕那一按走 early return），
+    /// 所以这里两件事都要调（`on_mouse` 的最前段就是这两句）。
+    #[test]
+    fn r11_double_click_is_detected_by_time_and_distance() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            /* 第一下：不是双击 */
+            assert!(!c.is_double_click(100, 100), "第一下就判成双击了");
+            c.note_click(100, 100);
+            /* 第二下：同一个点 → 是 */
+            assert!(c.is_double_click(100, 100), "同一落点连续两下没判成双击");
+            c.note_click(100, 100);
+            /* 第三下：与 Windows 一致（DOWN / DBLCLK / DOWN）→ 不是双击 */
+            assert!(
+                !c.is_double_click(100, 100),
+                "三击的第三下不该再算双击（与 Windows 的 DOWN/DBLCLK/DOWN 一致）"
+            );
+            c.note_click(100, 100);
+            /* 隔得远 → 不是（哪怕很快） */
+            assert!(
+                !c.is_double_click(100 + 500, 100),
+                "隔了 500px 还判成双击 —— 距离判据失效"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R11 · P3-2**：每一记左键按下都刷新"上一次按下" ——
+    /// 否则"点文字 → 点工具条 → 再点文字"会被**误判成双击** → 误开行内编辑。
+    ///
+    /// 这里直接验那条链：中间那一记**点的是工具条**（`on_mouse` 会走 early return），
+    /// 但它**照样刷新**了"上一次按下"，所以第三记与它离得远 → 不是双击。
+    #[test]
+    fn r11_every_left_click_refreshes_the_double_click_state() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            /* ① 点文字 */
+            assert!(!c.is_double_click(200, 200), "第一下不该是双击");
+            c.note_click(200, 200);
+            /* ② 点工具条（离文字很远） */
+            assert!(!c.is_double_click(20, 380), "第二下不该是双击");
+            c.note_click(20, 380);
+            /* ③ 再点文字：与"上一次按下"（工具条那记）离得远 → 不是双击 */
+            assert!(
+                !c.is_double_click(200, 200),
+                "点文字 → 点工具条 → 再点文字 被误判成双击了（last_click 没刷新）"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R11 · P3-1**：选中框的留白是 **4px**（R11-5.2 要求的；原来 3px）。
+    ///
+    /// 这条把"框 = op_rect 外扩 4px"钉死 —— 改回 3px 会红。
+    #[test]
+    fn r11_selection_frame_uses_four_pixel_padding() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            let mut st = TextStyle::default();
+            st.size = 20;
+            c.ops.push(Op::Text("Hi".into(), 200, 200, 0xFF0000, st));
+            c.edit_op = Some(0);
+            c.cur_op = Some(0);
+            let r = c.op_rect(&c.ops[0].clone());
+            clear(&c);
+            c.draw_edit_sel();
+            let b = ink_bbox_except(&c, c.el_acts);
+            assert_eq!(b[0], r[0] - 4, "选框左边必须是 op_rect 外扩 4px");
+            assert_eq!(b[1], r[1] - 4, "选框上边必须是 op_rect 外扩 4px");
+            assert_eq!(b[2], r[2] + 8, "选框右边必须是 op_rect 外扩 4px");
+            assert_eq!(b[3], r[3] + 8, "选框下边必须是 op_rect 外扩 4px");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R11 · P3-2（真实鼠标链路）**：工具条上的那一按**照样**刷新"上一次按下"。
+    ///
+    /// 这条走的是 `on_mouse` 的**真实分派**（不是直接调 `note_click`）——
+    /// 工具条那一格会走 early return，所以"刷新点放太晚"这条缺陷只有走真实链路才抓得到。
+    #[test]
+    fn r11_every_left_click_refreshes_the_double_click_state_in_the_real_mouse_path() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            c.areas = vec![[0, 0, 600, 400]];
+            c.tool = Tool::Select;
+            c.bar = [200, 260, 900, BAR_H];
+            let mut st = TextStyle::default();
+            st.size = 20;
+            c.ops.push(Op::Text("Hi".into(), 200, 200, 0xFF0000, st));
+            c.render();
+            /* 独占权在这一句里就握住了（`with_test_ctx` 是"碰全局 ctx"的推荐入口） */
+            let (c, ()) = with_test_ctx(c, || {
+                /* ① 点文字 */
+                on_mouse(true, 200, 200);
+                /* ② 点工具条（走 early return，但**照样要刷新**"上一次按下"） */
+                on_mouse(true, 210, 270);
+            });
+            let last = c.last_click.expect("每一次左键按下都该被记下来");
+            assert_eq!(
+                (last.1, last.2),
+                (210, 270),
+                "工具条上的那一按也必须刷新\"上一次按下\"（QA P3-2）—— 不刷新的话，下一记点文字会被误判成双击"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R11 · P1-①**：`reedit_op` 必须跟着 `ops` 的下标搬家。
+    ///
+    /// 场景（QA 实测）：`ops = [Rect(块A), Text1"A"(块B), Text2"B"(块B)]`，
+    /// 双击 Text1（`reedit_op = Some(1)`）→ 右键删掉块A → `ops` 前移成
+    /// `[Text1, Text2]` → **`reedit_op` 必须从 1 搬到 0**。
+    /// 不搬的话，提交时会写到**另一条文字**上，而 Text1 一个字没变。
+    #[test]
+    fn r11_reedit_op_follows_the_index_shift_after_a_block_removal() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            let a = [10, 10, 100, 100];
+            let b = [200, 100, 200, 100];
+            let mut st = TextStyle::default();
+            st.size = 20;
+            c.ops.push(Op::Rect([20, 20, 40, 40], 0xFF0000, 3, false));
+            c.ops.push(Op::Text("A".into(), 220, 120, 0x112233, st.clone()));
+            c.ops.push(Op::Text("B".into(), 220, 160, 0x445566, st.clone()));
+            /* 双击第一条文字 → 正在行内编辑它 */
+            c.edit_op = Some(1);
+            c.cur_op = Some(1);
+            c.reedit_op = Some(1);
+            /* 右键删掉块 A → ops 前移，Text2 落到下标 1 */
+            c.sel = Some(a);
+            c.areas = vec![a, b];
+            c.right_click_rollback();
+            assert_eq!(c.ops.len(), 2, "块 A 里的矩形必须被剔掉");
+            assert_eq!(
+                c.reedit_op,
+                Some(0),
+                "reedit_op 必须跟着搬家（1 → 0）—— 不搬的话提交会写到别的文字上"
+            );
+            /* 提交：必须改**原来那条**（现在是下标 0），另一条一个字都不许动 */
+            c.finish_text_commit("XYZ", 220, 120);
+            match &c.ops[0] {
+                Op::Text(s, ..) => assert_eq!(s, "XYZ", "改的不是原来那条文字"),
+                _ => panic!("第 0 条不是文字"),
+            }
+            match &c.ops[1] {
+                Op::Text(s, ..) => assert_eq!(s, "B", "另一条文字被误改了（QA P1 的原始症状）"),
+                _ => panic!("第 1 条不是文字"),
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R11 · M1（变异会红）**：元素级撤销栈的**下标**必须跟着搬家，
+    /// 而指向**已被剔除**的那个元素的条目必须直接丢掉。
+    ///
+    /// 变异 M1（`remap_el_stack` 不搬下标）会让本条红。
+    #[test]
+    fn r11_element_undo_stack_index_is_remapped_after_a_block_removal() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            let a = [10, 10, 100, 100];
+            let b = [200, 100, 200, 100];
+            let mut st = TextStyle::default();
+            st.size = 20;
+            c.ops.push(Op::Rect([20, 20, 40, 40], 0xFF0000, 3, false));
+            c.ops.push(Op::Text("A".into(), 220, 120, 0x112233, st.clone()));
+            c.ops.push(Op::Text("B".into(), 220, 160, 0x445566, st.clone()));
+            /* 两条元素级撤销记录：一条指向下标 1（会活下来），一条指向下标 0（会被剔掉） */
+            c.push_el_undo(1, c.ops[1].clone());
+            c.push_el_undo(0, c.ops[0].clone());
+            assert_eq!(c.el_undo.len(), 2, "前提：两条记录都在");
+            c.sel = Some(a);
+            c.areas = vec![a, b];
+            c.right_click_rollback();
+            /* ① 指向被剔除元素的记录必须丢掉（撤销 = 让已删的元素复活 = 与"移除这块"矛盾） */
+            assert_eq!(
+                c.el_undo.len(),
+                1,
+                "指向已被剔除元素的撤销条目必须丢掉"
+            );
+            /* ② 剩下的那条下标必须从 1 搬到 0 */
+            assert_eq!(
+                c.el_undo[0].0, 0,
+                "元素级撤销栈的下标必须跟着搬家（1 → 0）—— 否则 Ctrl+Z 会改到别的元素上"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R11 · M9（变异会红）**：旋转后的虚线框必须**真的有空档**（4 实 / 4 空）。
+    ///
+    /// 变异 M9（`dash_seg` 去掉空档 → 虚线变实线）会让本条红。
+    /// 量法按 QA 的要求：**沿边按弧长分桶**统计墨量（不沿边逐像素采样 ——
+    /// 抗锯齿的斜线会把逐点采样糊掉）。
+    #[test]
+    fn r11_rotated_dashed_frame_really_has_gaps() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.sel = Some([0, 0, 600, 400]);
+            let mut st = TextStyle::default();
+            st.size = 20;
+            st.angle = 45;
+            c.ops.push(Op::Text("Hello".into(), 200, 200, 0xFF0000, st));
+            c.edit_op = Some(0);
+            c.cur_op = Some(0);
+            clear(&c);
+            c.draw_edit_sel();
+            let acts = c.el_acts;
+            let r = c.op_rect(&c.ops[0].clone());
+            let pad = 4;
+            let cx = r[0] as f32 + r[2] as f32 / 2.0;
+            let cy = r[1] as f32 + r[3] as f32 / 2.0;
+            let cs = rot_rect_corners(cx, cy, (r[2] + pad * 2) as f32, (r[3] + pad * 2) as f32, 45);
+            const BUCKETS: usize = 32;
+            for e in 0..4 {
+                let a = cs[e];
+                let b = cs[(e + 1) % 4];
+                let mut ink = vec![0usize; BUCKETS];
+                for k in 0..BUCKETS {
+                    for s in 0..8 {
+                        let t = (k as f32 + (s as f32 + 0.5) / 8.0) / BUCKETS as f32;
+                        let x = (a.0 + (b.0 - a.0) * t).round() as i32;
+                        let y = (a.1 + (b.1 - a.1) * t).round() as i32;
+                        /* 按钮画在框上面，会污染采样 —— 那一块不算 */
+                        if acts[2] > 0
+                            && x >= acts[0]
+                            && x < acts[0] + acts[2]
+                            && y >= acts[1]
+                            && y < acts[1] + acts[3]
+                        {
+                            continue;
+                        }
+                        if inked(&c, x, y) {
+                            ink[k] += 1;
+                        }
+                    }
+                }
+                let empty = ink.iter().filter(|n| **n == 0).count();
+                let full = ink.iter().filter(|n| **n >= 6).count();
+                assert!(
+                    empty >= 2,
+                    "第 {e} 条边没有空档（{empty}/{BUCKETS} 个桶是空的）—— 虚线变成实线了"
+                );
+                assert!(
+                    full >= 2,
+                    "第 {e} 条边没有实段（{full}/{BUCKETS} 个桶是满的）"
+                );
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R11 · P2-1**：后三型（圆头 / 平头 / 直线）的选中框必须**贴着真实墨迹**，
+    /// 不能照实心楔形算（QA 实测：直线 w=3 时墨迹高 3px、框高 20px = 6.67×）。
+    #[test]
+    fn r11_slim_arrow_frame_is_tight_around_the_ink() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 300, Palette::dark());
+            for k in [ArrowKind::Round, ArrowKind::Flat, ArrowKind::Straight] {
+                let op = Op::Arrow(
+                    (100, 150),
+                    (500, 150),
+                    0xFFFFFF,
+                    3,
+                    EndStyle::None,
+                    k.ends().1,
+                    k,
+                    ArrowHead::Normal,
+                );
+                clear(&c);
+                c.draw_op(&op);
+                let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+                for y in 0..c.h {
+                    for x in 0..c.w {
+                        if inked(&c, x, y) {
+                            x0 = x0.min(x);
+                            y0 = y0.min(y);
+                            x1 = x1.max(x);
+                            y1 = y1.max(y);
+                        }
+                    }
+                }
+                let ink_h = y1 - y0 + 1;
+                let r = c.op_rect(&op);
+                assert!(
+                    (r[3] as f32) < (ink_h as f32) * 1.6,
+                    "{k:?}：框高 {} 比墨迹高 {} 宽太多（QA P2-1 的判据是 < 1.6×）",
+                    r[3],
+                    ink_h
+                );
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R11 · P2-2**：圆头 / 平头的**端点装饰**必须跟着头部大小档变
+    /// （QA 实测：三档墨量一模一样 —— 925/925/925 —— 那是坑 #46）。
+    #[test]
+    fn r11_round_and_flat_follow_the_head_size() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 300, Palette::dark());
+            for k in [ArrowKind::Round, ArrowKind::Flat] {
+                let mut heights = Vec::new();
+                let mut inks = Vec::new();
+                for h in ArrowHead::ALL {
+                    clear(&c);
+                    c.draw_op(&Op::Arrow(
+                        (100, 150),
+                        (500, 150),
+                        0xFFFFFF,
+                        8,
+                        EndStyle::None,
+                        k.ends().1,
+                        k,
+                        h,
+                    ));
+                    /* 只量**端点装饰**：x ≥ 497 的那一段（线身到 496 就停了） */
+                    let (mut y0, mut y1) = (i32::MAX, i32::MIN);
+                    for y in 100..200 {
+                        for x in 497..530 {
+                            if inked(&c, x, y) {
+                                y0 = y0.min(y);
+                                y1 = y1.max(y);
+                            }
+                        }
+                    }
+                    assert!(y1 >= y0, "{k:?} {h:?}：端点附近一个墨点都没有");
+                    heights.push(y1 - y0 + 1);
+                    inks.push(ink_total(&c));
+                }
+                assert!(
+                    heights[0] < heights[1] && heights[1] < heights[2],
+                    "{k:?}：端点装饰的尺寸没跟着头部档位变大（{heights:?}）"
+                );
+                assert!(
+                    inks[0] < inks[1] && inks[1] < inks[2],
+                    "{k:?}：端点装饰的墨量没跟着头部档位变大（{inks:?}）"
+                );
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **R11 · P2-2**：直线（`ArrowKind::Straight`）没有头 ⇒ 二级条那颗「头部」格
+    /// **不可用**：不可命中、不画成可用的样子、点了不弹提示。
+    #[test]
+    fn r11_straight_arrow_head_cell_is_not_clickable() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 700, Palette::dark());
+            c.sel = Some([40, 40, 500, 300]);
+            c.tool = Tool::Arrow;
+            c.bar = [200, 260, 900, BAR_H];
+            c.subbar_layout();
+            let cell = c.sub_rect(SubKind::ArrowHead).expect("二级条缺箭头头部档格");
+            let cx = cell[0] + cell[2] / 2;
+            let cy = cell[1] + cell[3] / 2;
+            /* ① 别的类型：那颗格是可命中的 */
+            for k in [ArrowKind::Solid, ArrowKind::Outline, ArrowKind::Round, ArrowKind::Flat] {
+                c.arrow_kind = k;
+                assert!(
+                    c.arrow_head_cell_enabled(),
+                    "{k:?}：头部格必须可用"
+                );
+                assert_eq!(
+                    c.subbar_hit(cx, cy),
+                    Some(SubKind::ArrowHead),
+                    "{k:?}：那颗格必须可命中"
+                );
+            }
+            /* ② 直线：不可命中（点了没反应，也不弹提示） */
+            c.arrow_kind = ArrowKind::Straight;
+            assert!(
+                !c.arrow_head_cell_enabled(),
+                "直线没有头 —— 那颗格必须不可用"
+            );
+            assert_eq!(
+                c.subbar_hit(cx, cy),
+                None,
+                "直线没有头 —— 那颗格必须**不可命中**（点了没反应）"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R11-5.1-②：双击的**判定**（纯逻辑）：
+    /// 选中文字（0°）→ 可行内编辑；选中转过角度的文字 → 只说一句；
+    /// 没选中 / 选中的不是文字 → **什么都不触发**。
+    #[test]
+    fn r11_double_click_decides_only_for_text_elements() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            let mut st = TextStyle::default();
+            st.size = 20;
+            /* ① 没选中任何东西 → 什么都不触发 */
+            assert_eq!(c.text_double_click(), None, "没选中元素时不该触发");
+            /* ② 选中的是矩形（不是文字）→ 什么都不触发 */
+            c.ops.push(Op::Rect([10, 10, 40, 40], 0xFF0000, 3, false));
+            c.edit_op = Some(0);
+            assert_eq!(
+                c.text_double_click(),
+                None,
+                "双击矩形不许触发行内编辑"
+            );
+            /* ③ 选中的是 0° 的文字 → 可行内编辑 */
+            c.ops.push(Op::Text("Hi".into(), 100, 100, 0xFF0000, st.clone()));
+            c.edit_op = Some(1);
+            assert_eq!(
+                c.text_double_click(),
+                Some(TextDbl::Edit(1)),
+                "0° 的文字双击必须能行内编辑"
+            );
+            /* ④ 选中的是转过角度的文字 → 只说一句 */
+            let mut st_rot = st.clone();
+            st_rot.angle = 30;
+            c.ops[1] = Op::Text("Hi".into(), 100, 100, 0xFF0000, st_rot);
+            assert_eq!(
+                c.text_double_click(),
+                Some(TextDbl::Rotated(1)),
+                "转过角度的文字双击必须走'不能行内编辑'那一支"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R11-5.1-③：双击**转过角度**的文字 → 说一句「旋转过的文字不能行内编辑」，
+    /// 而且**不许**开输入框。
+    #[test]
+    fn r11_double_click_on_a_rotated_text_says_it_cannot_inline_edit() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            let mut st = TextStyle::default();
+            st.size = 20;
+            st.angle = 30;
+            c.ops.push(Op::Text("Hi".into(), 100, 100, 0xFF0000, st));
+            c.edit_op = Some(0);
+            c.cur_op = Some(0);
+            assert!(c.reedit_text(0), "转过角度的文字双击也要有反应（说一句）");
+            assert_eq!(c.editor, 0, "转过角度的文字不许开输入框");
+            let msg = c.notice.as_ref().expect("必须说一句话").0.clone();
+            assert!(
+                msg.contains("旋转过的文字不能行内编辑"),
+                "提示文案不对：{msg}"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R11-5.1-④：**行内编辑的落库** —— 原地改那一条文字，不新推一条；
+    /// 位置与颜色不变；进撤销栈；删空 = 删掉这条。
+    #[test]
+    fn r11_reediting_a_text_updates_it_in_place() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            let mut st = TextStyle::default();
+            st.size = 20;
+            c.ops.push(Op::Text("Hi".into(), 100, 100, 0x123456, st.clone()));
+            c.edit_op = Some(0);
+            c.cur_op = Some(0);
+            /* 模拟"双击进来、正在编辑第 0 条" */
+            c.reedit_op = Some(0);
+            let got = c.finish_text_commit("Hello", 100, 100);
+            assert_eq!(got, Some(0), "改完还是第 0 条");
+            assert_eq!(c.ops.len(), 1, "不许新推一条文字（画布上会多一条一样的字）");
+            match &c.ops[0] {
+                Op::Text(s, x, y, col, _) => {
+                    assert_eq!(s, "Hello", "内容没改成新文字");
+                    assert_eq!((*x, *y), (100, 100), "位置不许动");
+                    assert_eq!(*col, 0x123456, "颜色不许动");
+                }
+                _ => panic!("不是文字 op"),
+            }
+            /* 进撤销栈：Ctrl+Z 能退回改之前的样子 */
+            assert_eq!(c.el_undo.len(), 1, "改内容必须进元素级撤销栈");
+            c.undo_one();
+            match &c.ops[0] {
+                Op::Text(s, ..) => assert_eq!(s, "Hi", "撤销后内容没退回原样"),
+                _ => panic!("不是文字 op"),
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// R11-5.1-⑤：行内编辑里把字**删空** = 删掉这条元素（与「删除」按钮同一语义）。
+    #[test]
+    fn r11_reediting_a_text_to_empty_deletes_it() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            let mut st = TextStyle::default();
+            st.size = 20;
+            c.ops.push(Op::Text("Hi".into(), 100, 100, 0x123456, st));
+            c.edit_op = Some(0);
+            c.cur_op = Some(0);
+            c.reedit_op = Some(0);
+            let got = c.finish_text_commit("   ", 100, 100);
+            assert_eq!(got, None, "删空不该算一次提交");
+            assert!(c.ops.is_empty(), "删空 = 删掉这条元素");
+            assert_eq!(c.el_undo.len(), 1, "删除必须可撤销");
             DeleteDC(c.mem);
             DeleteObject(bmp);
         }
