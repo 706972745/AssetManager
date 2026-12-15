@@ -44,11 +44,11 @@ use am_core::App;
 
 /* ==================================================================== 台架 */
 
-/// 验收台的根（可用 `AM_QA_TMP` 覆盖；默认就是 owner 指定的位置）。
+/// 验收台的根（可用 `AM_QA_TMP` 覆盖；默认系统临时目录，不写死本机盘符）。
 fn qa_root() -> PathBuf {
     let p = std::env::var("AM_QA_TMP")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("E:/AssetManager/_qa-tmp"));
+        .unwrap_or_else(|_| std::env::temp_dir().join("assetmanager-qa-tmp"));
     let _ = std::fs::create_dir_all(&p);
     p
 }
