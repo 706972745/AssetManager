@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -200,7 +200,8 @@ fn scan_ctl() -> &'static ScanCtl {
 
 /* ---------------- 启动页（splash） ----------------
    照 FontManager 的状态机做：前端每 100ms 轮询 `splash_state`，`finished` 时淡出；
-   Rust 侧按「当前库扫完 + 至少显示 1.5s」的节奏显示主窗，再关掉启动页。
+   Rust 侧按「当前库扫完 + 至少显示 1500ms」的节奏显示主窗，再关掉启动页。
+   **不是"等扫描"**：增量扫描只要 1–6ms，这 1.5 秒是 owner 定的过场（见 `SPLASH_MIN_SHOW`）。
    所有数字都是计数/快照，没有需要维护的不变量，所以中毒也照用（见 splash_lock）。 */
 struct SplashState {
     /// 正在扫的库名（`lib_label`）
@@ -215,7 +216,7 @@ struct SplashState {
     rest: i64,
     /// 主界面已经接手（启动页看到它就淡出）
     finished: bool,
-    /// 启动页真正 show 出来的时刻：最短显示 1.5s 从这里算
+    /// 启动页真正 show 出来的时刻：最短显示 1500ms **从这里算**（见 `wait_splash_min`）
     shown_at: Option<std::time::Instant>,
 }
 
@@ -424,125 +425,17 @@ fn am_total(state: State<AppState>) -> Result<i64, String> {
 
 /* ---------------- 标签（手动落库 / 自动运行时推导） ---------------- */
 
-/// 侧栏用：手工标签 + 使用数
-///
-/// 0.5.14：原来是**同步命令**（跑在主线程）—— 规则标签的计数是全表扫，
-/// 20 万行时每次刷新（打标签 / 文件变化 / 切库）都掉帧。改 async + blocking：
-/// 不碰主线程，锁内仍然是同一份内存快照，语义不变。
-#[tauri::command]
-async fn am_tags(app: AppHandle) -> Result<Vec<am_core::model::TagCount>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        let out = lock(&st).tags();
-        out
-    })
-    .await
-    .map_err(|e| format!("侧栏计数没能算完（{e}）。请重试一次。"))?
-}
 
-/// 侧栏用：自动标签 + 使用数（扩展名 / 类型 / 像素档 / 比例 / 体积档，全在 SQL 里聚合）
-#[tauri::command]
-async fn am_auto_tags(app: AppHandle) -> Result<Vec<am_core::model::TagCount>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        let out = lock(&st).auto_tags();
-        out
-    })
-    .await
-    .map_err(|e| format!("侧栏计数没能算完（{e}）。请重试一次。"))?
-}
-
-/// 当前页每个素材各自的手工标签（一次 IPC 拿一页，别一行一个请求）
-#[tauri::command]
-fn am_asset_tags(ids: Vec<i64>, state: State<AppState>) -> Result<Vec<(i64, Vec<String>)>, String> {
-    lock(&state).tags_for(&ids)
-}
-
-/// 详情面板用：按**原始文件事实**推导这个素材的自动标签，并套上「手工优先」。
-/// 推导在 core 里只有一份实现，界面不另写一套规则（否则两边口径迟早分叉）。
-#[tauri::command]
-fn am_auto_tags_for(
-    asset: Asset,
-    manual: Vec<String>,
-) -> Vec<am_core::autotag::AutoTag> {
-    am_core::autotag::apply_manual_priority(am_core::autotag::derive(&asset), &manual)
-}
-
-/// 批量打标签（单个素材也走这个）。返回真正新增的条数，已经打过的重复调用无害。
-/// 建空标签（侧栏「+ 标签」）。已存在就静默成功，不报错。
-#[tauri::command]
-fn am_tag_create(name: String, state: State<AppState>) -> Result<(), String> {
-    let mut a = lock(&state);
-    a.create_tag(&name)
-}
-
-#[tauri::command]
-fn am_tag_assets(ids: Vec<i64>, tag: String, state: State<AppState>) -> Result<i64, String> {
-    lock(&state).tag_assets(&ids, &tag)
-}
-
-/// 批量去掉标签（标签本身保留，可能别的素材还在用）
-#[tauri::command]
-fn am_untag_assets(ids: Vec<i64>, tag: String, state: State<AppState>) -> Result<i64, String> {
-    lock(&state).untag_assets(&ids, &tag)
-}
-
-/// 从所有素材上移除这个标签（侧栏右键）
-#[tauri::command]
-fn am_delete_tag(tag: String, state: State<AppState>) -> Result<i64, String> {
-    lock(&state).delete_tag(&tag)
-}
 
 /* ---------------- 标签组 / 颜色（0.5.0） ---------------- */
 
-/// 侧栏用：标签组 + 每组多少素材 / 多少个标签
-#[tauri::command]
-fn am_tag_groups(state: State<AppState>) -> Result<Vec<am_core::model::TagGroup>, String> {
-    lock(&state).groups()
-}
 
-/// 改标签颜色（传 null = 恢复默认灰）
-#[tauri::command]
-fn am_tag_set_color(tag: String, color: Option<String>, state: State<AppState>) -> Result<(), String> {
-    lock(&state).set_tag_color(&tag, color.as_deref())
-}
 
-/// 把标签放进分组（null = 移回未分组，分组不存在会自动建）
-#[tauri::command]
-fn am_tag_set_group(tag: String, group: Option<String>, state: State<AppState>) -> Result<(), String> {
-    lock(&state).set_tag_group(&tag, group.as_deref())
-}
 
-/// 标签改名；新名已存在时**合并**（返回合并过去的素材数）
-#[tauri::command]
-fn am_tag_rename(old: String, new: String, state: State<AppState>) -> Result<i64, String> {
-    lock(&state).rename_tag(&old, &new)
-}
 
-#[tauri::command]
-fn am_group_new(name: String, state: State<AppState>) -> Result<(), String> {
-    lock(&state).group_new(&name)
-}
 
-#[tauri::command]
-fn am_group_rename(old: String, new: String, state: State<AppState>) -> Result<(), String> {
-    lock(&state).group_rename(&old, &new)
-}
 
-#[tauri::command]
-fn am_group_set_color(
-    name: String,
-    color: Option<String>,
-    state: State<AppState>,
-) -> Result<(), String> {
-    lock(&state).group_set_color(&name, color.as_deref())
-}
 
-/// 解散分组：**标签不删**，只是回到「未分组」。返回被解散的标签数。
-#[tauri::command]
-fn am_group_delete(name: String, state: State<AppState>) -> Result<i64, String> {
-    lock(&state).group_delete(&name)
-}
 
 /// 同步扫描（CLI / 冒烟用）。界面走 `am_scan_start`（带进度与取消）。
 #[tauri::command]
@@ -722,7 +615,7 @@ fn am_warm_start(app: AppHandle, state: State<AppState>, px: u32) -> Result<Warm
                 .prepare(
                     "SELECT a.id, a.name, a.width, a.height, d.path AS dpath
                      FROM assets a JOIN dirs d ON d.id=a.dir_id
-                     WHERE a.kind=0 ORDER BY a.id",
+                     WHERE a.kind=0 AND a.missing=0 ORDER BY a.id",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = st
@@ -1227,7 +1120,7 @@ async fn am_export_userdata(
     };
     let name = format!(
         "{}-userdata-{}.D-AssetManager",
-        am_core::snapshot::safe_file_stem(&label),
+        am_core::pack::safe_file_stem(&label),
         local_stamp()
     );
     /* 落点一律由用户选（2026-11-25 owner：导出的东西全部改自定义位置）。
@@ -1508,9 +1401,61 @@ struct MoveOutcome {
     skipped: Vec<String>,
     renamed: Vec<String>,
     replaced: Vec<String>,
-    /// 跟着文件走过去的用户数据（评分/备注/来源/标签/分组/快照条目）。
+    /// 跟着文件走过去的**分类归属**（0.8：分类只有一份，归属就是 `shelf_items` 的一行）。
     /// 0.4.5 起跨库移动不再是"搬完变白纸"——搬了多少条，这里如实报。
-    carried: am_core::CarryStat,
+    carried: am_core::carry::RebindReport,
+}
+
+/// 路径 → 全局素材 id（认不出就跳过：库外文件没有归属可搬）。
+///
+/// 为什么不在 core 里做：那是"界面/命令层"的事 —— core 的 `carry::capture` 收的是 gid，
+/// 由调用方负责把"用户拖的这些东西"翻译成"索引里的哪几行"（core 不知道拖拽语义）。
+fn gids_of_paths(a: &App, paths: &[String]) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    for p in paths {
+        let Some(lib_id) = a.lib_for_path(p) else { continue };
+        let Ok(conn) = a.conn_for_path(p) else { continue };
+        if let Ok(Some(local)) = am_core::db::asset_id_by_path(conn, p) {
+            out.push(am_core::gid(lib_id, local));
+        }
+    }
+    out
+}
+
+/// 移动**之前**拍下分类归属（`carry::capture`）。
+///
+/// 失败不让移动失败 —— 文件该搬还是要搬，只是这次没有归属要带（报告里如实为 0）。
+fn capture_shelf_carries(
+    a: &App,
+    paths: &[String],
+) -> Result<Vec<am_core::carry::Carry>, String> {
+    let gids = gids_of_paths(a, paths);
+    if gids.is_empty() {
+        return Ok(Vec::new());
+    }
+    am_core::carry::capture(a.shelf_db(), a, &gids)
+}
+
+/// 移动 + 重扫**之后**把归属搬到新 gid（`carry::rebind_moved`）。
+///
+/// 搬运失败**不当作移动失败** —— 文件已经动了，报错只会让用户以为要重来；
+/// 认不回来的那些留占位（交给 `am_shelf_repair` 慢慢认）。
+fn rebind_moved_shelves(
+    a: &App,
+    carries: &[am_core::carry::Carry],
+    pairs: &[(String, String)],
+) -> am_core::carry::RebindReport {
+    match am_core::carry::rebind_moved(a.shelf_db(), a, carries, pairs) {
+        Ok(rep) => rep,
+        Err(e) => {
+            eprintln!("[AssetManager] 移动后的归属搬运失败（文件已经搬好，分类归属留给 repair）：{e}");
+            am_core::carry::RebindReport {
+                carries: carries.len(),
+                skipped: carries.len() as i64,
+                ..Default::default()
+            }
+        }
+    }
 }
 
 /// 真移动（T02）。`policy` 由「同名三选」决定；索引在同一个命令里刷新，
@@ -1534,8 +1479,9 @@ fn am_move(
     let first = paths
         .first()
         .ok_or_else(|| "没有要移动的文件".to_string())?;
-    /* 抓数据必须在 mv 之前：重扫会 DELETE 源行，连带级联清掉标签关联 */
-    let carries = app.capture_carry(&paths)?;
+    /* 抓归属必须在 mv 之前：重扫会 DELETE 源行，`shelf_items.asset_gid` 随即指向空。
+       0.8 搬的是 gid（`carry`），不再搬"标签名 / 分组名"（旧 `AssetCarry` 已删）。 */
+    let carries = capture_shelf_carries(&app, &paths)?;
     /* 哪些是整目录移动，也得在 mv 之前记 —— 移动之后源路径就没了 */
     let dirs = dir_keys(&paths);
     let ops = fsops::FsOps::new(app.conn_for_path(first)?);
@@ -1559,7 +1505,7 @@ fn am_move(
     /* 重扫完再写回：目标库的新行这时才存在。
        搬运失败**不当作移动失败** —— 文件已经动了，报错只会让用户以为要重来。 */
     let pairs: Vec<(String, String)> = ext.pairs.clone();
-    let carried = app.apply_carry(&carries, &pairs).unwrap_or_default();
+    let carried = rebind_moved_shelves(&app, &carries, &pairs);
 
     Ok(MoveOutcome {
         moved: ext.report.moved,
@@ -1610,7 +1556,7 @@ fn am_move_start(
                 let list: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
                     /* 抓数据必须在 mv 之前（重扫会删源行）；抓不到就继续搬，只是没有可带的东西。
                        放在 `res` 块外：块里只做搬运，搬完还要用这批快照写回目标库。 */
-                    let carries = a.capture_carry(&paths).unwrap_or_default();
+                    let carries = capture_shelf_carries(&a, &paths).unwrap_or_default();
                     let dirs = dir_keys(&paths);
                     let res = {
                     let Some(first) = list.first().cloned() else {
@@ -1657,7 +1603,7 @@ fn am_move_start(
                         resync_moved_dirs(&mut a, &dir_moves_of(&ext.pairs, &dirs));
                         /* 重扫完再写回：目标库的新行这时才存在 */
                         let pairs: Vec<(String, String)> = ext.pairs.clone();
-                        let carried = a.apply_carry(&carries, &pairs).unwrap_or_default();
+                        let carried = rebind_moved_shelves(&a, &carries, &pairs);
                         outcome = Some(MoveOutcome {
                             moved: ext.report.moved,
                             skipped: ext.report.skipped,
@@ -1689,13 +1635,13 @@ fn am_move_start(
                     bits.push(format!("跳过 {} 项", o.skipped.len()));
                 }
                 /* 跨库/跨目录移动带走了什么，明说一句：
-                   "标签 3 · 分组 1 · 快照 2" 比一句"移动成功"让人放心得多 */
+                   "归属 3 条（2 个分类）" 比一句"移动成功"让人放心得多 */
                 let c = &o.carried;
-                if c.carried > 0 && (c.tags + c.colls + c.snaps) > 0 {
-                    bits.push(format!(
-                        "带走批注：标签 {} · 分组 {} · 快照 {}",
-                        c.tags, c.colls, c.snaps
-                    ));
+                if c.rebound > 0 {
+                    bits.push(format!("带走归属 {} 条（{} 个分类）", c.rebound, c.shelves));
+                }
+                if c.skipped > 0 {
+                    bits.push(format!("{} 条归属没认回来（已留占位）", c.skipped));
                 }
                 if bits.is_empty() {
                     "没有移动任何文件".into()
@@ -1730,8 +1676,10 @@ fn am_delete(paths: Vec<String>, state: State<AppState>) -> Result<usize, String
         .filter_map(|p| p.parent().map(|x| x.to_path_buf()))
         .collect();
     refresh_dirs(&mut app, &dirty);
-    /* 删掉的图可能把标签/分组/快照腾空 → 清掉空壳（宽限保护刚建的那些） */
-    let _ = app.prune_empty_shelves(am_core::EMPTY_SHELF_GRACE);
+    /* 删掉的图可能把某个分类腾空。0.8 **不在这里顺手清空壳**：
+       清理是显式动作（`am_shelf_prune_empty`，默认 dry-run），
+       删除路径上再叠一层破坏性遍历，出事时说不清是谁干的。
+       空成员不会丢任何东西 —— 分类还在侧栏，用户自己决定留不留。 */
     Ok(entries.len())
 }
 
@@ -2000,21 +1948,7 @@ fn am_rename_apply(
     Ok(out)
 }
 
-/// T34：给标签设自动规则（传 null 就清掉规则）
-#[tauri::command]
-fn am_tag_set_rule(
-    tag: String,
-    rule: Option<am_core::reg::AutoRule>,
-    state: State<AppState>,
-) -> Result<(), String> {
-    let mut app = lock(&state);
-    app.set_tag_rule(&tag, rule.as_ref())
-}
 
-#[tauri::command]
-fn am_tag_get_rule(tag: String, state: State<AppState>) -> Result<Option<am_core::reg::AutoRule>, String> {
-    lock(&state).tag_rule(&tag)
-}
 
 /// 每个库的**独立 DB 文件**在哪、多大（T28：用户要能看见"一个库一个文件"）
 #[tauri::command]
@@ -2338,7 +2272,8 @@ fn serve_thumb(app: &AppHandle, req: &tauri::http::Request<Vec<u8>>) -> Response
        原文件本来就是 1080×11942，直接给原图更小更快。这条不占解码配额。
        超过 48 MB 的（巨型 PNG / PSD 导出）退回 1600 档 —— 一次读几十上百兆不值当。 */
     if px == 0 {
-        let big = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 48 * 1024 * 1024;
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let big = size > 48 * 1024 * 1024;
         if !big {
             return match std::fs::read(&path) {
                 Ok(bytes) => Response::builder()
@@ -2349,6 +2284,19 @@ fn serve_thumb(app: &AppHandle, req: &tauri::http::Request<Vec<u8>>) -> Response
                     .unwrap(),
                 Err(_) => not_found(),
             };
+        }
+        /* ★ P3：退回 1600 档这件事**必须留一行日志** —— 以前完全静默，用户报
+           "贴图糊"时无从查起（前端只拿到一张 1600 的图，看不出后端缩过档）。
+           这里在**协议处理线程**上：`log_runtime` 是追加写、不 fsync，直接调没问题；
+           ⚠ 不要在这里加 `perf_tick` 一类的高频打点 —— 每读一次原图都会走这里。 */
+        if let Some(d) = LOG_DIR.get() {
+            log_runtime(
+                d,
+                &format!(
+                    "thumb px=0 退回 1600：id={id} size={}MB (>48MB)",
+                    size / (1024 * 1024)
+                ),
+            );
         }
     }
     let px = if px == 0 { 1600 } else { px };
@@ -2424,7 +2372,32 @@ fn serve_thumb(app: &AppHandle, req: &tauri::http::Request<Vec<u8>>) -> Response
 
    三种来源（素材库 / 截图 / 剪贴板）在窗口看来完全一样：都是一条 `PeekItem`。 */
 
-const PEEK_LONG_EDGE: f64 = 342.0;
+/// 贴图的**默认长边**。`0.0` 在这里是**哨兵**，不是"没有尺寸"。
+///
+/// 老口径 342 DIP（果核看图那种"随手看一眼"的大小）已被 owner 2026-12-11 推翻：
+/// 「任何情况下的贴图，都是先按照原始尺寸先显示在屏幕上，缩小还是放大由用户自行设定」。
+/// 所以默认值从 342 变成 0 = **按原图像素 1:1**。
+///
+/// ⚠️ 两种语义共存，别混：
+/// · `<= 0`（哨兵）= 原尺寸（由 `peek_target_size` 解释成逻辑尺寸）；
+/// · `> 0` = **逻辑长边**，来源只有两个：用户滚轮缩放（`am_peek_zoom` 回写）、
+///   以及老存档里那个 342。`am_peek_zoom` 缩放一次就把哨兵换成真实的正数，
+///   重启还原按用户设定走 —— 这是 owner 说"缩小还是放大由用户自行设定"的落点。
+const PEEK_LONG_EDGE: f64 = 0.0;
+
+/// 启动预热那扇**空壳**贴图窗的初始长边（逻辑 px）。
+///
+/// 它只是给 WebView2 一个能建窗的尺寸，换图时立刻被 `spawn_peek` 的 `set_size` 覆盖，
+/// 所以必须是个**具体数值** —— 传上面的哨兵会建出一扇 0×0 的窗口。
+const PEEK_SPARE_EDGE: f64 = 342.0;
+
+/// **0.7.0 及以前**贴图窗的默认长边（逻辑 px）。只在**旧存档迁移**时用：
+/// 老 `peeks.json` 里存的就是这个数，靠它把"从来没被用户调过的记录"认出来。
+///
+/// ⚠️ 它现在只是**历史值**，和 `PEEK_SPARE_EDGE` 数值相同纯属巧合 ——
+/// 别把两者合并：热备窗那个可以随界面需要随便改，这个一旦改了，
+/// 已经装到用户机器上的旧存档就再也认不出来了。
+const PEEK_LEGACY_LONG_EDGE: f64 = 342.0;
 
 /// 当前 UI 主题（0=主窗还没推过 1=浅 2=深）。主窗在主题变化时推上来，
 /// 建贴图窗口时注入 boot —— 贴图是独立 webview，读不到主窗那侧的偏好。
@@ -2816,14 +2789,60 @@ fn mime_of(p: &Path) -> &'static str {
     }
 }
 
+/// 贴图窗口里那块「图」的**逻辑**尺寸（不含 `PEEK_GLOW` 边，比例按 `w:h`）。
+///
+/// `long_edge` 两种语义（见 `PEEK_LONG_EDGE`）：
+/// · **> 0** = 长边就是这个逻辑像素数；夹在 [96, 4096] 里；
+/// · **<= 0** = 哨兵「原尺寸」：长边 = 图自己的长边，**不夹 `PEEK_MAX_EDGE`**。
+///
+/// 哨兵那条为什么不能夹上限：4096 那道钳制是给"用户滚轮放大"用的（`am_peek_zoom`
+/// 自己也夹了一次）。原图放不下应该由 `peek_fit_box` 的"**只缩不放**"处理 ——
+/// 屏幕装得下就一个像素都不动，装不下才等比缩。在这里先按 4096 裁一刀，
+/// owner 要的"原始尺寸"就永远出不来（一张 6000px 的图贴出来只有 4096）。
+///
+/// ⚠️ **单位**：返回逻辑像素，而入参 `w/h` 是图的**物理像素**。哨兵那条把 `w/h`
+/// 原样当逻辑返回，所以调用方必须先把 scale 折进去（唯一入口 `peek_target_size`）——
+/// 直接拿 `item.w/h` 调这里，200% 缩放下贴图就是 2 倍大。
 fn peek_size_for(w: u32, h: u32, long_edge: f64) -> (f64, f64) {
     let (w, h) = if w > 0 && h > 0 { (w as f64, h as f64) } else { (4.0, 3.0) };
-    let long = long_edge.clamp(PEEK_MIN_EDGE, PEEK_MAX_EDGE);
+    let long = if long_edge > 0.0 {
+        long_edge.clamp(PEEK_MIN_EDGE, PEEK_MAX_EDGE)
+    } else {
+        /* 原尺寸：长边取图自己那条边，**只兜下限**（96）。
+           一个 8×8 的小图标按 1:1 建出 8px 的窗口，用户既看不清也抓不住边；
+           下限抬到 96 只是"别给一个不能操作的窗口"，比例关系仍然是 1:1。 */
+        w.max(h).max(PEEK_MIN_EDGE)
+    };
     if w >= h {
         (long, (long * h / w).max(24.0))
     } else {
         ((long * w / h).max(24.0), long)
     }
+}
+
+/// 贴图**目标逻辑尺寸**（图那一块，不含发光边）。`rec.long_edge` 的唯一解释点。
+///
+/// ## 单位（T3 最容易错的一条：这里错了就是"贴图整整 2 倍 / 一半大"）
+/// `w/h` = 图的**物理像素**（解码出来的真实像素），而 `build_peek_window` 的
+/// `inner_size(lw, lh)` 收的是**逻辑像素**，Windows 再乘 `scale` 才是物理像素。
+/// 所以原尺寸那条要求"窗口物理像素 = 图像素"时，逻辑长边必须是 `图像素 / scale`：
+///
+/// ```text
+///   (4000px 的图, scale = 2.0) → 2000 逻辑 px → ×2 = 4000 物理 px  ✅ 1:1
+///   (4000px 的图, scale = 2.0) → 4000 逻辑 px → ×2 = 8000 物理 px  ❌ 2 倍
+/// ```
+///
+/// 分母只出现在这一处。`am_peek_zoom`（用 `win.scale_factor()` 自己折过）和
+/// `am_peek_ratio`（把当前窗口的物理尺寸折回逻辑）都在各自的口径里算完了，
+/// **不要**再乘一遍。
+fn peek_target_size(w: u32, h: u32, long_edge: f64, scale: f64) -> (f64, f64) {
+    if long_edge > 0.0 {
+        /* 用户（或老存档）给的值本来就是逻辑长边 */
+        return peek_size_for(w, h, long_edge);
+    }
+    let s = if scale.is_finite() && scale > 0.1 { scale } else { 1.0 };
+    let (pw, ph) = peek_size_for(w, h, 0.0);
+    (pw / s, ph / s)
 }
 
 /// 把一个**物理像素**的「图」矩形夹进它所在显示器的可见区：**只缩不放**，位置也拉回屏内。
@@ -2839,6 +2858,12 @@ fn peek_size_for(w: u32, h: u32, long_edge: f64) -> (f64, f64) {
 /// 规则：**放得下就一个像素都不动**（"截图贴图 1:1 摆回原位"这条卖点不能丢），
 /// 放不下才等比缩到屏内，并留 12px 边 —— 贴满整屏的贴图，边缘阴影会被屏幕切掉，
 /// 而且鼠标没有任何空位可以抓。
+///
+/// ⚠️ **生产代码里现在一个调用点都没有**（owner 2026-12-11「宁可超出屏幕也绝不缩」，
+/// 见 `place_peek_window` / `spawn_peek` 里的 S1 注释）。留着的理由：算术是纯的、
+/// 有单测（`peek_fit_keeps_window_on_screen`），以后真要"放不下就缩"只有它一份实现。
+/// `#[allow(dead_code)]` 就是这个状态的白纸黑字 —— 谁把它接回生产路径，请先读 S1。
+#[allow(dead_code)]
 fn peek_fit_box(
     mons: &[tauri::Monitor],
     x: f64,
@@ -2853,6 +2878,47 @@ fn peek_fit_box(
         return (x, y, w, h);
     };
     peek_fit_in((x, y, w, h), peek_monitor_rect(&m))
+}
+
+/// 把"图的**物理**目标尺寸"夹进**光标所在那块屏**的工作区：只缩不放。
+///
+/// ## 为什么必须有这一条（T3 把默认改成原尺寸之后）
+/// `peek_fit_box` 原来只挂在 **`place` 那条路**上（截图贴图 1:1 原位）。默认长边从
+/// 342 变成"原尺寸"之后，**素材贴图**也会冒出比屏幕大的窗：一张 6000×4000 的照片
+/// 贴到 2560 的屏上，窗口就是 6000px 宽 —— 屏幕外的部分永远看不到，而且这种窗口
+/// 拖动会"弹回原位"（推导见 `peek_fit_box` 的注释）。
+/// owner 要的"先按原始尺寸显示"在**屏幕放得下**时是逐像素成立的；放不下只能缩，
+/// 缩完用户还能用滚轮放回去（`am_peek_zoom`）。
+///
+/// 为什么按**光标那块屏**算：贴图窗口随后会 `peek_center_on_cursor` 居中到光标，
+/// 按主屏算的话，双屏用户在副屏贴大图仍然会超出去。
+///
+/// 纯算术在 `peek_fit_in` 里（已单测）；这里只负责"挑显示器 + 取它的 scale"。
+///
+/// ## 为什么是**光标那块屏**，而不是主窗那块（P7，QA 实测）
+/// 贴图窗随后 `peek_center_on_cursor` 居中到光标，落点就是光标那块屏。而
+/// `app_scale` 取的是**主窗**的 `scale_factor()`：主窗 100% + 光标在 150% 屏时，
+/// 3000px 的图会被算成 `3000 / 1.0` 逻辑 px → 建窗时再 ×1.5 = **4500 物理 px**。
+/// 1:1 的分母必须是**落点那块屏**的 scale，所以这里把它一起带出来。
+///
+/// ## 兜底顺序（P4）
+/// 光标屏 → `primary_monitor()` → `None`。最后那一档交给调用方按 `PEEK_MAX_EDGE`
+/// 夹一次：**宁可小，不可大于屏幕** —— 比屏幕还大的窗口拖不动、一拖就弹回
+/// （推导见 `peek_fit_box` 的注释），那是比"贴着原尺寸差几十像素"严重得多的故障。
+fn peek_target_screen(app: &AppHandle) -> Option<(tauri::Monitor, f64)> {
+    /* 光标位置只能从"任意一扇活窗口"上问（`cursor_position` 是全局的物理坐标）。
+       一扇窗口都没有（启动还原的极早期）也不放弃：下面还有主屏兜底。 */
+    let cur = app
+        .get_webview_window("main")
+        .or_else(|| app.webview_windows().into_values().next())
+        .and_then(|w| w.cursor_position().ok());
+    let m = match cur {
+        Some(p) => app.monitor_from_point(p.x, p.y).ok().flatten(),
+        None => None,
+    }
+    .or_else(|| app.primary_monitor().ok().flatten())?;
+    let sc = m.scale_factor();
+    Some((m, if sc.is_finite() && sc > 0.1 { sc } else { 1.0 }))
 }
 
 /// 只夹位置：保证 (x, y, w, h) 这扇窗整体落在它所在显示器里（放不下就贴左上角）。
@@ -2920,6 +2986,9 @@ fn peek_monitor_rect(m: &tauri::Monitor) -> (f64, f64, f64, f64) {
 ///
 /// `screen` = (x, y, w, h) 物理像素。返回的 (x, y, w, h) 保证：
 /// ① 宽高**只缩不放**（放得下时逐值相同）；② 整块落在屏幕内（留 12px 边）。
+///
+/// ⚠️ 与 `peek_fit_box` 同一个状态：**零生产调用点**，只有单测在用（S1）。
+#[allow(dead_code)]
 fn peek_fit_in(
     (x, y, w, h): (f64, f64, f64, f64),
     screen: (f64, f64, f64, f64),
@@ -2993,36 +3062,43 @@ fn item_of_file(p: &Path) -> Option<PeekItem> {
     })
 }
 
-/// 素材贴图该用哪张源图。
+/// 这个扩展名该向 `thumb://` 要**多大**的图：`0` = 原图，`1600` = 缩略图档。
 ///
-/// 以前一律 1600 档缩略图：一张**还没出过 1600 缩略图**的素材，第一次贴要现解码现编码，
-/// 实测 90~180ms，全压在"按下 → 看见图"这段路上（`qa-tmp/peek-perf.log` 的 `fe_load`）。
-/// 现在：
-/// · **小图 + 浏览器能直接画** → 直接给原文件（`px=0` 只是读文件，不再编码），
-///   顺带拿到全分辨率（滚轮放大不再糊）；
-/// · 大图 / PSD·RAW·HEIC 这类画不出来的 → 仍然 1600 档缩略图。
+/// owner 2026-12-11：「任何情况下的贴图，都是先按照原始尺寸先显示在屏幕上，
+/// 缩小还是放大由用户自行设定」。
 ///
-/// 阈值 8MP / 8MB：再大浏览器解码就比缩略图慢了（24MP JPEG 全解约 300ms，还占内存）。
+/// 以前是"小图（≤8MP 且 ≤8MB）才给原图，否则降 1600 档"：那等于"贴上去就已经不是
+/// 原尺寸了"，用户滚轮放大只会更糊；更糟的是**同一张图贴两次可能不一样大**
+/// （取决于它当时出没出过缩略图）。
+///
+/// **唯一的例外**：浏览器根本画不出来的格式（PSD / AI / RAW / HEIC …）仍然给 1600
+/// 档缩略图 —— 把原文件喂给 WebView 只会得到一张破图，缩略图是它唯一能看见的形式。
+/// 这条例外不是"偷懒降档"，是"原图根本没有可显示的形式"。
+///
+/// 代价照实说：24MP JPEG 全解约 300ms、内存也高。这是"先按原尺寸"这条要求换来的，
+/// 缓解在下游 —— `peek_fit_box` 的"只缩不放"（屏幕装不下才缩），不在这里降档。
+fn peek_src_px(ext: &str) -> u32 {
+    let drawable = matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif");
+    if drawable {
+        0
+    } else {
+        1600
+    }
+}
+
+/// 素材贴图该用哪张源图（判据只有一条：浏览器能不能直接画，见 `peek_src_px`）。
 fn peek_src_of(a: &Asset) -> String {
     let ext = Path::new(&a.path)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let drawable = matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif"
-    );
-    let area = a.width.unwrap_or(0).max(0) as u64 * a.height.unwrap_or(0).max(0) as u64;
-    let small = area > 0 && area <= 8_000_000;
-    let light = std::fs::metadata(&a.path)
-        .map(|m| m.len() <= 8 * 1024 * 1024)
-        .unwrap_or(false);
-    if drawable && small && light {
-        format!("http://thumb.localhost/{}?px=0&r={}", a.id, a.mtime)
-    } else {
-        format!("http://thumb.localhost/{}?px=1600&r={}", a.id, a.mtime)
-    }
+    format!(
+        "http://thumb.localhost/{}?px={}&r={}",
+        a.id,
+        peek_src_px(&ext),
+        a.mtime
+    )
 }
 
 /// 一张素材 → 一条可贴的 `PeekItem`。
@@ -3063,6 +3139,68 @@ fn peeks_file() -> PathBuf {
         .cloned()
         .unwrap_or_else(|| exe_dir())
         .join("peeks.json")
+}
+
+/// 贴图默认尺寸偏好是不是「固定尺寸」。
+///
+/// 每次 `spawn_peek` 读一次 `ui-prefs.json`（几百字节，~100µs），相对建窗几十毫秒
+/// 可以忽略；**不做进程内缓存**是因为设置页随时能改它，缓存的失效点比这点开销更麻烦
+/// （而且缓存漏刷新的症状是"设置改了没生效"，最难查）。
+fn peek_size_is_fixed(app: &AppHandle) -> bool {
+    normalize_peek_size(&read_ui_prefs(app).peek_size) == "fixed"
+}
+
+/// 这次贴图**用哪个长边值**：设置与存档记录合成出来的最终值（S2）。
+///
+/// 优先级：
+/// 1. `long_edge > 0` —— 用户在这张图上滚轮缩过 → **以记录为准**，设置不许覆盖它
+///    （owner 要的是"新贴的默认尺寸"由设置决定，不是"每次点开都把你刚调好的大小改回去"）；
+/// 2. 否则看设置：`original` → 哨兵 `0`（原尺寸 1:1，默认）；`fixed` → 旧默认长边 342
+///    （owner 原话「和之前没改的尺寸一样」）。
+fn peek_effective_long_edge(long_edge: f64, pref_fixed: bool) -> f64 {
+    if long_edge > 0.0 {
+        return long_edge;
+    }
+    if pref_fixed {
+        PEEK_LEGACY_LONG_EDGE
+    } else {
+        PEEK_LONG_EDGE
+    }
+}
+
+/// 旧存档迁移：把"从没被用户调过"的 `long_edge = 342`（0.7.0 及以前的默认值）
+/// 改成哨兵 `0`（= 原尺寸）。返回改了几条。
+///
+/// 为什么必须迁：owner 2026-12-11「旧贴图重启后仍是小图。用现在最新的贴最大图，源尺寸」。
+/// 老的 `peeks.json` 里躺着 342，`restore_peeks` 照着它建窗 —— 于是升级上来的用户
+/// 那些旧贴图**永远是小图**，而且他不会知道新贴的已经是原尺寸了。
+///
+/// ## 取舍（照实说）
+/// **用户真的手动滚轮缩到 342 的记录也会被一起迁移** —— 服务端分不清"这是旧默认值"
+/// 还是"用户恰好缩到这个刻度"。342 是一个任意刻度、命中概率极低，而
+/// "变成原尺寸"比"永远小图"更符合 owner 现在的意图，所以按迁移处理。
+///
+/// 只迁移 `place.is_none()` 的：截图贴图那条走 `place` 的物理像素 1:1
+/// （`place_peek_window` 的 `set_size(PhysicalSize)`），压根不吃 `long_edge`，
+/// 改它没有意义，还会让存档看不出"这是截图贴图"。
+///
+/// **幂等**：迁完就是 0，再跑一次返回 0 —— 调用方靠这个决定"要不要落盘 / 要不要记日志"。
+///
+/// ## 与 S2 的设置项耦合（重要）
+/// `pref_fixed == true` 时**一条都不迁**：342 正是用户选「固定尺寸」时要的尺寸，
+/// 把它改成 0 等于把用户的设置当场推翻。所以只有设置在 `"original"`（默认）时才迁移。
+fn peek_migrate_legacy_long_edge(list: &mut [PeekRecall], pref_fixed: bool) -> usize {
+    if pref_fixed {
+        return 0;
+    }
+    let mut n = 0;
+    for rec in list.iter_mut() {
+        if rec.place.is_none() && (rec.long_edge - PEEK_LEGACY_LONG_EDGE).abs() < 0.5 {
+            rec.long_edge = PEEK_LONG_EDGE; // 0.0 = 哨兵「原尺寸」
+            n += 1;
+        }
+    }
+    n
 }
 
 fn load_peeks() -> Vec<PeekRecall> {
@@ -3554,13 +3692,15 @@ fn place_peek_window(win: &tauri::WebviewWindow, rec: &PeekRecall, restore: bool
            顺序不能反 —— 先定位后改尺寸的话某些 DPI 下 set_size 会顺带挪一次。 */
         let sc = win.scale_factor().unwrap_or(1.0);
         let g = (PEEK_GLOW * sc).round();
-        /* ★ 与 `spawn_peek` 同一条纪律：**绝不按"几万像素高"的原尺寸建窗**。
-           两处都要夹 —— `spawn_peek` 管"新建"，这里管"复用热备窗 / 开机还原"，
-           漏一处就会从另一条路把超大窗口放出来。 */
-        let mons = win.available_monitors().unwrap_or_default();
-        let (px, py, pw, ph) = peek_fit_box(&mons, px, py, pw, ph);
+        /* ★ **S1（owner 2026-12-11：「宁可超出屏幕也绝不缩」）**：这里**不再**过
+           `peek_fit_box` —— 原位贴图就是图自己的像素尺寸，一张几万像素高的长图
+           会建出一扇比屏幕高好几倍的窗。
+           **代价（owner 明确接受，别再"顺手加回来"）**：这种窗口 Windows 拖不动，
+           拖开一点松手就弹回原位（0.6.18 修过的那条故障，成因见 `peek_fit_box` 的注释）。
+           `peek_clamp_pos` 只夹**位置**（放不下就贴左上角），不影响尺寸，保留。 */
         let ww = (pw + 2.0 * g).round().max(1.0);
         let wh = (ph + 2.0 * g).round().max(1.0);
+        let mons = win.available_monitors().unwrap_or_default();
         let (wx, wy) = peek_clamp_pos(&mons, px - g, py - g, ww, wh);
         let _ = win.set_size(tauri::PhysicalSize::new(ww as u32, wh as u32));
         let _ = win.set_position(tauri::PhysicalPosition::new(wx as i32, wy as i32));
@@ -3645,7 +3785,9 @@ async fn warm_peek(app: &AppHandle) {
         "perf": perf_on(),
     });
     perf_tick("warm", "begin");
-    match build_peek_window(app, &label, PEEK_LONG_EDGE, PEEK_LONG_EDGE, true, &boot) {
+    /* 热备窗是个**空壳**：尺寸随便给个具体值（`PEEK_SPARE_EDGE`），
+       换图时 `spawn_peek` 会立刻 `set_size` 到真正的目标尺寸。 */
+    match build_peek_window(app, &label, PEEK_SPARE_EDGE, PEEK_SPARE_EDGE, true, &boot) {
         Ok(w) => {
             attach_peek_events(&w, &label);
             peek_square_corners(&w);
@@ -3688,44 +3830,55 @@ async fn spawn_peek(
     /* 逻辑尺寸 = 图的尺寸 + 两侧发光边。`inner_size` 收的是逻辑像素，
        所以这里用的是 CSS px 的 PEEK_GLOW（不乘 scale）。 */
     let pad = PEEK_GLOW * 2.0;
-    /* ★ **贴图窗口绝不允许大于屏幕**（0.6.18）：长截图交付带的是
-       `place = [x, y, 宽, 长图高]`，长图能有几万像素高 —— 照它 1:1 建窗，
-       得到的就是一张两万像素高的窗口，Windows 对这种窗口的拖动会"弹回"，
-       用户根本挪不动它（`peek_fit_box` 的注释里有完整推导）。
-       小图（放得下）走这条**完全无感**：`k` 恒为 1，位置也不变。 */
+    /* ★ **S1（owner 2026-12-11：「宁可超出屏幕也绝不缩」）**：原来这里会把
+       `place` 过一遍 `peek_fit_box` 裁进屏幕（0.6.18 那套）。现在**整块删掉** ——
+       `place` 是"截图原位贴图"，图多大窗口就多大，超屏也照摆。
+       代价见 `place_peek_window` 里那段注释（拖不动 / 弹回），owner 已知并接受。 */
     let mut rec = rec;
-    if let Some([px, py, pw, ph]) = rec.place {
-        /* 显示器列表从**任意一扇活窗口**上拿：主窗在托盘里、被隐藏、或者这次是
-           开机还原（主窗还没建好）时都有可能出现 `get_webview_window("main")` 为空。
-           拿不到列表就等于"不夹"—— 那正是这条修复要防的故障，所以必须兜到底。 */
-        let mons = app
-            .get_webview_window("main")
-            .or_else(|| app.webview_windows().into_values().next())
-            .and_then(|w| w.available_monitors().ok())
-            .unwrap_or_default();
-        let (fx, fy, fw, fh) = peek_fit_box(&mons, px, py, pw, ph);
-        if (fw - pw).abs() > 1.0 || (fh - ph).abs() > 1.0 {
-            if let Some(d) = LOG_DIR.get() {
-                log_runtime(
-                    d,
-                    &format!(
-                        "peek fit place {}x{} -> {}x{}",
-                        pw.round(),
-                        ph.round(),
-                        fw,
-                        fh
-                    ),
-                );
-            }
-            rec.place = Some([fx, fy, fw, fh]);
-        }
+    /* ★ P7：1:1 的分母是**贴图落点那块屏**的 scale，不是主窗的 `app_scale`。
+       `app_scale` 只剩 `place` 那条老路径在用（它随后整块按物理像素重设，
+       本来就不吃 scale，见 `place_peek_window`）。 */
+    let target_screen = peek_target_screen(app);
+    let peek_scale = target_screen.as_ref().map(|(_, s)| *s).unwrap_or(app_scale);
+    /* ★ S2：设置决定"新贴的默认尺寸"（`peek_effective_long_edge` 里有优先级）。
+       只对没有 `place` 的记录生效 —— 截图贴图按 `place` 的物理像素 1:1 摆，不吃这个值。 */
+    if rec.place.is_none() {
+        rec.long_edge = peek_effective_long_edge(rec.long_edge, peek_size_is_fixed(app));
     }
-    let (lw, lh) = {
+    /* 这条路径要不要"把物理像素钉死"：只有原尺寸那条需要（窗口物理像素 = 图像素）。
+       `None` = 按老办法用逻辑尺寸建窗。 */
+    let (lw, lh, phys) = {
         let (iw, ih) = match rec.place {
             Some([_, _, w, h]) if w > 2.0 && h > 2.0 => (w / app_scale, h / app_scale),
-            _ => peek_size_for(item.w, item.h, rec.long_edge),
+            /* ★ 一律走 `peek_target_size`：它是哨兵（原尺寸）与 scale 的唯一解释点。
+               以前这里是 `peek_size_for(item.w, item.h, rec.long_edge)` —— 一旦
+               `long_edge` 允许是"原尺寸"，那条路就会把物理像素当逻辑像素用。 */
+            _ => peek_target_size(item.w, item.h, rec.long_edge, peek_scale),
         };
-        (iw + pad, ih + pad)
+        let (lw, lh) = (iw + pad, ih + pad);
+        let mut phys: Option<(f64, f64)> = None;
+        if rec.place.is_none() && rec.long_edge <= 0.0 {
+            /* ★ **S1：绝不缩。** 窗口物理尺寸 = 图像素 + 两边发光边，超屏也照建
+               （owner 2026-12-11：「宁可超出屏幕也绝不缩」）。
+               以前这里会 `peek_fit_in` 夹进工作区，那一步已经**删掉** —— 别再回来。 */
+            let want = (lw * peek_scale, lh * peek_scale);
+            if let (Some((m, _)), Some(d)) = (target_screen.as_ref(), LOG_DIR.get()) {
+                let scr = peek_monitor_rect(m);
+                if want.0 > scr.2 || want.1 > scr.3 {
+                    /* 只记一行，不缩。以后有人报"这扇贴图拖不动"，日志里能直接看到
+                       它本来就比屏幕大 —— 那不是拖拽逻辑坏了，是 S1 的取舍。 */
+                    log_runtime(
+                        d,
+                        &format!(
+                            "peek oversize {:.0}x{:.0} (screen {:.0}x{:.0})",
+                            want.0, want.1, scr.2, scr.3
+                        ),
+                    );
+                }
+            }
+            phys = Some((want.0.round(), want.1.round()));
+        }
+        (lw, lh, phys)
     };
     let boot = peek_boot_json(&rec, &item);
     /* ① 复用热备窗：**这条路径没有任何建窗 / 加载前端包的开销** ——
@@ -3735,7 +3888,20 @@ async fn spawn_peek(
             let _ = win.set_always_on_top(rec.top);
             /* 窗口还藏着，先把尺寸调到这次的目标（`peek_center_on_cursor` 要用它算居中）；
                有 `place` 的话随后会被下面的分支用物理像素覆盖。 */
-            let _ = win.set_size(tauri::LogicalSize::new(lw, lh));
+            match phys {
+                /* P7：原尺寸那条必须按**物理像素**设 —— `LogicalSize` 会被窗口**当前
+                   所在屏**的 scale 换算，混合 DPI 下那个值和 `peek_scale` 不是一个，
+                   1:1 就没了（`place_peek_window` 早就是这么干的）。 */
+                Some((pw, ph)) => {
+                    let _ = win.set_size(tauri::PhysicalSize::new(
+                        pw.max(1.0) as u32,
+                        ph.max(1.0) as u32,
+                    ));
+                }
+                None => {
+                    let _ = win.set_size(tauri::LogicalSize::new(lw, lh));
+                }
+            }
             place_peek_window(&win, &rec, false);
             peek_boot_store(&rec.label, boot.clone());
             perf_tick(&rec.label, "reuse_begin");
@@ -3792,6 +3958,15 @@ async fn spawn_peek(
         }
     };
     peek_square_corners(&win);
+    /* ★ P7：原尺寸那条把**物理像素**钉死（理由同上面复用路径那一段）。
+       必须放在 `place_peek_window` **之前**：非 `place` 的那一支会
+       `peek_center_on_cursor` 按 `outer_size()` 算居中，尺寸没定就没法居中。 */
+    if let Some((pw, ph)) = phys {
+        let _ = win.set_size(tauri::PhysicalSize::new(
+            pw.max(1.0) as u32,
+            ph.max(1.0) as u32,
+        ));
+    }
     perf_tick(&rec.label, "build_ok");
     place_peek_window(&win, &rec, restore);
     attach_peek_events(&win, &rec.label);
@@ -3844,12 +4019,24 @@ async fn am_peek_open(
         return Err("这张素材已经不在库里了".into());
     };
     let (label, reuse) = take_peek_label(&app);
+    /* ★ T3：前端传上来的 `long_edge` **不参与**尺寸计算，一律用哨兵（= 原尺寸）。
+       为什么不可信：它来自 `localStorage["am.peek.longEdge"]`（App.tsx 的 `openPeek`），
+       而**前端已经没有任何地方写这个键了** —— 342 时代存下的值会跟着升级一直留着，
+       服务端分不清它是"用户上次放大到的长边"还是"两年前的一条残留"。
+       owner 2026-12-11 的规则是"**任何情况下**的贴图都先按原始尺寸"，所以这里按哨兵走。
+       参数保留是为了不动 IPC 签名（`peekOpen` / 白名单都还认它），只留一行日志备查。 */
+    if let (Some(d), Some(le)) = (LOG_DIR.get(), long_edge) {
+        log_runtime(
+            d,
+            &format!("peek open 忽略 long_edge={le}（贴图一律先按原始尺寸）"),
+        );
+    }
     let rec = PeekRecall {
         label,
         kind: "asset".into(),
         path: item.path.clone(),
         gid: want,
-        long_edge: long_edge.unwrap_or(PEEK_LONG_EDGE),
+        long_edge: PEEK_LONG_EDGE,
         ..Default::default()
     };
     peeks().lock().unwrap_or_else(|e| e.into_inner()).push(rec.clone());
@@ -4040,9 +4227,23 @@ fn am_peek_track(win: tauri::Window, path: String, gid: i64) {
 
 /// 开机/启动恢复上次没关的贴图
 async fn restore_peeks(app: AppHandle) {
-    let list = load_peeks();
+    let mut list = load_peeks();
     if list.is_empty() {
         return;
+    }
+    /* ★ R2：旧存档迁移（342 → 原尺寸）。放在这里而不是 `load_peeks` 里面，因为
+       迁完要**落盘**，而落盘走 `save_peeks()`（读的是 `PEEKS` 全局）—— 此刻全局
+       还是空的，在 `load_peeks` 里落盘会把存档写成一张空表。
+       这个函数结尾本来就有一句 `save_peeks()`（把 alive 写回），迁移后的值跟着它
+       一起落盘，不需要再存第二次。 */
+    let migrated = peek_migrate_legacy_long_edge(&mut list, peek_size_is_fixed(&app));
+    if migrated > 0 {
+        if let Some(d) = LOG_DIR.get() {
+            log_runtime(
+                d,
+                &format!("peek migrate legacy long_edge={PEEK_LEGACY_LONG_EDGE} -> original n={migrated}"),
+            );
+        }
     }
     {
         let mut g = peeks().lock().unwrap_or_else(|e| e.into_inner());
@@ -4153,6 +4354,108 @@ fn board_tags() -> &'static Mutex<HashMap<String, String>> {
     BOARD_TAGS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 同时最多留几块灵感板窗。
+///
+/// **为什么是 6**（owner 2026-12-11 定）：板窗「最小化」是 `hide()`，**不销毁
+/// webview**（见 `am_board_hide`）—— 每一块板背后都是一个独立的 WebView2 渲染进程，
+/// 实测 40–90 MB。没有上限时开 10 块就常驻 0.5–0.9 GB，而这是"随手拖几块对着看"
+/// 的工具，不该按浏览器标签页的用法吃内存。6 块 ≈ 0.3–0.5 GB 是能接受的上限；
+/// 再多一块就淘汰最久没用的那块（它下次点标签会重开，`boot` 会重新拉数据）。
+const BOARD_MAX_WINDOWS: usize = 6;
+
+/// label → **最后使用时间**（LRU 的账）。
+///
+/// 为什么另开一张表，不塞进 `BOARD_TAGS`：那张表是"label ↔ key"的映射，
+/// 好几个只读调用方（`deliver_targets` / `board_label_of_key`）都靠它，
+/// 往里加一个会变的时间戳等于让"我只要 key"的调用方也跟着锁到写操作。
+///
+/// 记账点必须覆盖三种"用过"：新建（`spawn_board`）、聚焦（`Focused(true)`）、
+/// 收起（`am_board_hide`）—— **收起也算用过**，否则"刚收起来的板"会立刻变成
+/// 最旧的一块，下次开新板就被关掉，用户再点标签发现画布摆位全没了。
+static BOARD_LRU: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+
+fn board_lru() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    BOARD_LRU.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 记一次"这块板刚被用过"。**只拿 `BOARD_LRU` 的锁，转瞬即放**。
+///
+/// ⚠ 它会被窗口事件回调（`Focused(true)`）调用，而那些回调可能在 `show()` /
+/// `set_focus()` **同步**栈里跑 —— 所以任何"正握着 `BOARD_TAGS`"的地方都不许调它
+/// 之后再去关窗（std Mutex 不可重入，见 `close_aux_windows` 的注释）。
+fn board_touch(label: &str) {
+    board_lru()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(label.to_string(), std::time::Instant::now());
+}
+
+/// 板窗没了就从 LRU 账上抹掉（与 `BOARD_TAGS` 的 `Destroyed` 处理成对）。
+fn board_forget(label: &str) {
+    board_lru()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(label);
+}
+
+/// 选一块要淘汰的板窗 —— **纯函数**，这一节唯一需要被钉死的东西。
+///
+/// `entries` = 要计数的全部板，**含正在新建的这一块**（它还没进系统，但马上要占一个
+///            渲染进程，所以必须计入总数）；
+/// `keep`    = 不许动的 label（正在新建的那块 + 当前聚焦的那块 + 同 key 的残留）。
+///
+/// 规则：
+/// ① 总数 ≤ `max` → 不淘汰。6 块及以下正好在预算里，一块都不该被关；
+/// ② 超过 `max` → 淘汰"最后使用时间最早"的一块；同分按 label 字典序，
+///    同样的输入永远给同一个答案（可测、可复现，不靠 HashMap 的迭代顺序）；
+/// ③ 候选被 `keep` 排除空了 → 不淘汰。宁可暂时多留一块，也不能关掉用户正看着的那块。
+fn board_pick_evict(
+    entries: &[(String, std::time::Instant)],
+    max: usize,
+    keep: &[&str],
+) -> Option<String> {
+    if entries.len() <= max {
+        return None;
+    }
+    entries
+        .iter()
+        .filter(|(l, _)| !keep.iter().any(|k| k == l))
+        .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+        .map(|(l, _)| l.clone())
+}
+
+/// 新建一块板之前算一次：要不要关掉旧的一块。返回**要 `close()` 的 label**。
+///
+/// 只在 `spawn_board` 的**新建**分支调用（复用不触发：复用不增加内存，只记账）。
+///
+/// 锁纪律（本文件的老坑，`close_aux_windows` 那一节写得很清楚）：
+/// · 这里只把 `BOARD_LRU` 拍一张快照，**拍完立刻放锁**；
+/// · 真正 `close()` 由调用方在锁外做 —— close 会触发那块板的 `Destroyed` 回调，
+///   回调里要拿 `BOARD_TAGS` / `BOARD_LRU`，持锁 close 就是自己等自己。
+fn board_evict_candidate(app: &AppHandle, new_label: &str, key: &str) -> Option<String> {
+    let entries: Vec<(String, std::time::Instant)> = {
+        let mut lru = board_lru().lock().unwrap_or_else(|e| e.into_inner());
+        /* 新建的这块先记账（"刚开"= 最近使用）；它同时也要进 `keep`，见下 */
+        lru.insert(new_label.to_string(), std::time::Instant::now());
+        lru.iter().map(|(l, t)| (l.clone(), *t)).collect()
+    };
+    /* 当前聚焦的板：只从系统问（`is_focused()` 是 WM_ACTIVATE 的账），问不到就当没有。
+       排除它的理由：用户正看着那块板，关掉它比"多留一块"更糟。 */
+    let focused: Option<String> = app
+        .webview_windows()
+        .into_iter()
+        .find(|(l, w)| l.starts_with("board") && w.is_focused().unwrap_or(false))
+        .map(|(l, _)| l);
+    /* 同一个 key 的残留（上一块正在销毁 / 极端并发开同一块板）：也不许挑它。
+       正常情况下它是 None —— 这条是防"点一下标签，刚开的那块被自己顶掉"。 */
+    let same_key: Option<String> = board_label_of_key(key).filter(|l| l != new_label);
+    let keep: Vec<&str> = [Some(new_label), focused.as_deref(), same_key.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    board_pick_evict(&entries, BOARD_MAX_WINDOWS, &keep)
+}
+
 /// 主程序退出时，把所有**附属窗口**一起关掉：灵感板（`board-N`）与贴图窗（`peek-N`）。
 ///
 /// 为什么要有这个：Tauri 的退出条件是"最后一个窗口关闭"。主窗口点叉号（且没开
@@ -4245,12 +4548,40 @@ fn anim_ext(path: &str) -> bool {
     matches!(ext.as_str(), "gif" | "apng" | "webp")
 }
 
-/// 上板条目统一在这里拼 URL：`src` 是 1024 档缩略图（静止用），
+/// 板窗的缩略图档位：按**这块板的总数**选档，不是按单张的显示尺寸选。
+///
+/// 为什么必须按张数选（2026-12-08）：板窗默认 `fitTo()` 把整块板缩进 450×325 的窗口里，
+/// 也就是**所有 tile 都在视口内 → 每个 tile 都真的挂了 `<img>`**，而每个 tile 实际只占
+/// 40–200 CSS px。一律给 1024 档 = 每张解码约 3.7 MB 位图去显示 100px：200 张的板
+/// 就要 740 MB，`BOARD_MAX = 2000` 的板 7–8 GB，渲染进程直接被 OOM 杀掉。
+/// 主库网格早就按 256/384/512 分档（`app/src/components/Views.tsx` 的档位表），
+/// 只有板子没跟上。实测（headless Edge + 60 张 1024² PNG）：px=1024 → 1196 MB，
+/// px=320 → 976 MB，差 220 MB ≈ 3.7 MB/张。
+///
+/// 分档口径：小板（≤24 张）窗里能看到 3–4 倍放大，保留 1024；中板用 512；
+/// 再大的板每张本来就只有几十像素，384 已经过剩（384 档的图放大 2 倍仍清晰）。
+fn board_px_for(n: usize) -> u32 {
+    match n {
+        0..=24 => 1024,
+        25..=80 => 512,
+        _ => 384,
+    }
+}
+
+/// 上板条目统一在这里拼 URL：`src` 是缩略图（静止用，档位由 `board_px_for` 定），
 /// `raw` 是原文件（动图悬停用）。以前四处各写一份，改档位就会漏一处。
-fn board_item(id: i64, mtime: i64, w: u32, h: u32, name: String, path: String) -> BoardItem {
+fn board_item(
+    id: i64,
+    mtime: i64,
+    w: u32,
+    h: u32,
+    name: String,
+    path: String,
+    px: u32,
+) -> BoardItem {
     BoardItem {
         id,
-        src: format!("http://thumb.localhost/{id}?px=1024&r={mtime}"),
+        src: format!("http://thumb.localhost/{id}?px={px}&r={mtime}"),
         raw: format!("http://thumb.localhost/{id}?px=0&r={mtime}"),
         anim: anim_ext(&path),
         w,
@@ -4260,66 +4591,75 @@ fn board_item(id: i64, mtime: i64, w: u32, h: u32, name: String, path: String) -
     }
 }
 
-/// 取全量素材上板（keyset 分页，单页上限 1000）。返回 `(条目, 命中总数)`。
+/* 0.8：原来这里还有 `board_items_q`（按 AssetQuery 循环分页）与 `board_items_coll`。
+   分类统一成 shelf 之后，上板只走"取 gid → 点查素材"一条路（见下面的
+   `board_items_of_shelf` / `board_items_gids`），那两套实现一起删了。 */
+
+/// 按**分类**取全量素材（灵感板用它）。
 ///
-/// `base` 只决定"是哪个集合"（标签 / 分组 / 快照），分页与上限统一在这里 ——
-/// 以前只有标签一条路，分组想开板就得复制一整份实现。
-fn board_items_q(app: &App, base: AssetQuery) -> Result<(Vec<BoardItem>, usize), String> {
-    let mut out: Vec<BoardItem> = Vec::new();
-    let mut cursor: Option<(i64, i64)> = None;
-    let mut total = 0usize;
-    loop {
-        let q = AssetQuery {
-            limit: Some(1000),
-            cursor,
-            sort: Some("mtime_desc".into()),
-            ..base.clone()
-        };
-        let rows = app.list(&q)?;
-        if rows.is_empty() {
-            break;
-        }
-        total += rows.len();
-        for r in &rows {
-            let (w, h) = (
-                r.width.unwrap_or(0).max(0) as u32,
-                r.height.unwrap_or(0).max(0) as u32,
-            );
-            /* 板上按 1024 档取缩略图：放到两三倍还看得清，又不至于把内存吃光。
-               `r` 带上 mtime，文件改了 URL 就变，WebView 缓存自动失效。 */
-            out.push(board_item(r.id, r.mtime, w, h, r.name.clone(), r.path.clone()));
-        }
-        if out.len() >= BOARD_MAX {
-            break;
-        }
-        match rows.last() {
-            Some(last) => cursor = Some((last.mtime, last.id)),
-            None => break,
+/// 0.8 的入口只剩一条：分类成员都在 `shelf_items`（身份是 gid），
+/// 先把 gid 取出来，再按 `ids` + `libs` 交给 `App::list` 拼出 AssetQuery ——
+/// 旧实现靠 `AssetQuery.tag`（标签名 → 库内 tag_id）那条路已经随旧模型删掉了。
+///
+/// 规则型（`kind='rule'`）没有成员行：按规则**现算**（`RuleQuery::page`，逐库），
+/// 与 `shelf_io::export_json` 的物化口径一致（只是这里不写文件）。
+fn board_items_of_shelf(app: &App, shelf_id: i64) -> Result<(Vec<BoardItem>, usize), String> {
+    /* AM081-530②：打开这块板时顺手清掉本分类对应的孤儿摆位（成员已不在 `shelf_items`
+       的 board_items 行）。只动这个分类自己的板 key；规则型跳过。 */
+    let pruned = ShelfStore::prune_board_orphans(app.shelf_db(), shelf_id)?;
+    if pruned > 0 {
+        log_runtime_opt(&format!("board open shelf #{shelf_id} prune board_items {pruned}"));
+    }
+    let page = am_core::shelf_resolve::resolve_page(app.shelf_db(), app, shelf_id, None, BOARD_MAX)?;
+    let wanted: Vec<i64> = page.items.iter().filter_map(|i| i.gid).collect();
+    board_items_gids(app, &wanted)
+}
+
+/// 按标签名开板（`tag:参考` 这种老 key）：先按名字找那个 `kind='tag'` 的分类。
+///
+/// 找不到就返回空 —— 空标签也允许开板（板的第二个用法是"往空画布上粘图"，
+/// Ctrl+V 会把它存进截图目录并打上这个标签）。
+fn board_items(app: &App, tag: &str) -> Result<(Vec<BoardItem>, usize), String> {
+    let id: Option<i64> = app
+        .shelf_db()
+        .query_row(
+            "SELECT id FROM shelves WHERE kind = 'tag' AND name = ?1",
+            [tag],
+            |r| r.get(0),
+        )
+        .ok();
+    match id {
+        Some(id) => board_items_of_shelf(app, id),
+        None => Ok((Vec::new(), 0)),
+    }
+}
+
+/// 一批 gid → 板上的条目（顺序按调用方给的顺序：分类的 `seq` 就是用户看到的顺序）。
+fn board_items_gids(app: &App, gids: &[i64]) -> Result<(Vec<BoardItem>, usize), String> {
+    let total = gids.len();
+    let cap = gids.len().min(BOARD_MAX);
+    let mut rows_all: Vec<(i64, i64, u32, u32, String, String)> = Vec::with_capacity(cap);
+    /* 分成小块点查（每块 500）：一次查 10 万个 id 会撞 SQLite 的变量上限，
+       也会让"先取回来再拼 URL"这件事白白多占内存。 */
+    for chunk in gids[..cap].chunks(500) {
+        let assets = app.assets_by_ids(chunk)?;
+        // assets_by_ids 返回的顺序不保证与入参一致 → 按入参顺序对齐
+        for g in chunk {
+            if let Some(a) = assets.iter().find(|a| a.id == *g) {
+                let (w, h) = (
+                    a.width.unwrap_or(0).max(0) as u32,
+                    a.height.unwrap_or(0).max(0) as u32,
+                );
+                rows_all.push((a.id, a.mtime, w, h, a.name.clone(), a.path.clone()));
+            }
         }
     }
+    let px = board_px_for(rows_all.len());
+    let mut out: Vec<BoardItem> = Vec::with_capacity(rows_all.len());
+    for (id, mtime, w, h, name, path) in rows_all {
+        out.push(board_item(id, mtime, w, h, name, path, px));
+    }
     Ok((out, total))
-}
-
-/// 按标签取全量素材（灵感板 / 标签→快照都用它）
-fn board_items(app: &App, tag: &str) -> Result<(Vec<BoardItem>, usize), String> {
-    board_items_q(
-        app,
-        AssetQuery {
-            tag: Some(tag.to_string()),
-            ..Default::default()
-        },
-    )
-}
-
-/// 按分组取全量素材
-fn board_items_coll(app: &App, coll: i64) -> Result<(Vec<BoardItem>, usize), String> {
-    board_items_q(
-        app,
-        AssetQuery {
-            collection: Some(coll),
-            ..Default::default()
-        },
-    )
 }
 
 /// 开一块灵感板。同一个标签已经开着就直接聚焦，不重复开。
@@ -4332,18 +4672,28 @@ fn spawn_board(
     title: &str,
     boot: serde_json::Value,
 ) -> Result<(), String> {
-    {
+    /* **先把 label 拷出来，放锁之后再动窗口。** `show` / `set_focus` 会同步派发
+       窗口事件（`Focused(true)` 要记 LRU、`Destroyed` 还要拿 `BOARD_TAGS`），
+       持着 `BOARD_TAGS` 调它们就是自己等自己 —— 这与 `close_aux_windows` 那条
+       "先拷 label 再关"是同一条纪律（std Mutex 不可重入）。 */
+    let reuse: Option<String> = {
         let map = board_tags().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((label, _)) = map.iter().find(|(_, k)| k.as_str() == key) {
-            if let Some(w) = app.get_webview_window(label) {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
-                /* show / 聚焦之后系统会把 DWM 描边和任务栏按钮都"恢复"一遍 ——
-                   「收起」再从标签开回来走的正是这条路，所以这里必须补一刀。 */
-                peek_square_corners(&w);
-                return Ok(());
-            }
+        map.iter()
+            .find(|(_, k)| k.as_str() == key)
+            .map(|(label, _)| label.clone())
+    };
+    if let Some(label) = reuse {
+        if let Some(w) = app.get_webview_window(&label) {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+            /* 聚焦即最近使用：不记这一笔的话，"点标签把板拉回来"不算使用，
+               下一块新板一开，它就会被当成最旧的那块淘汰掉。 */
+            board_touch(&label);
+            /* show / 聚焦之后系统会把 DWM 描边和任务栏按钮都"恢复"一遍 ——
+               「收起」再从标签开回来走的正是这条路，所以这里必须补一刀。 */
+            peek_square_corners(&w);
+            return Ok(());
         }
     }
     let label = format!("board-{}", BOARD_SEQ.fetch_add(1, Ordering::Relaxed));
@@ -4363,6 +4713,10 @@ fn spawn_board(
            一定会先拿到的东西（`window.__AM_BOARD__`），问后端要多一次 IPC 且可能晚于事件。 */
         obj.insert("label".into(), serde_json::json!(label));
     }
+    /* ★ 板窗上限：**只在新建时**算一次（复用不触发。复用不增加内存，只记账）。
+       必须在 `build()` **之前**算：那时新窗还没进 `webview_windows()`，焦点也还停在
+       用户原来那块板上 —— 换成建完再算，"当前聚焦的那块不许淘汰"这条就不成立了。 */
+    let evict = board_evict_candidate(app, &label, key);
     let script = format!("window.__AM_BOARD__ = {boot};");
     let bb = tauri::WebviewWindowBuilder::new(
         app,
@@ -4419,6 +4773,14 @@ fn spawn_board(
     win.on_window_event(move |ev| {
         if matches!(ev, tauri::WindowEvent::Destroyed) {
             board_tags().lock().unwrap_or_else(|e| e.into_inner()).remove(&lbl);
+            /* LRU 账一起清：留着的话"死板的旧时间戳"会一直被选成淘汰对象，
+               而那些 label 已经关不掉了 —— 淘汰名额白费，实际块数照样超。 */
+            board_forget(&lbl);
+        }
+        /* 聚焦 = 最近使用（LRU 的主记账点）。用户的真实使用就是"点一下某块板"，
+           而点一下只会产生这一条事件，不会有任何 IPC。 */
+        if matches!(ev, tauri::WindowEvent::Focused(true)) {
+            board_touch(&lbl);
         }
         /* 缩放 / 拖动 / 重新获得焦点都可能让系统把描边加回来：每次几何事件后补一刀。
            `Moved` 也刷（贴图窗同一条惯例）—— 用户拖动板窗时描边不该冒出来。 */
@@ -4440,6 +4802,26 @@ fn spawn_board(
     }
     if let Some(d) = LOG_DIR.get() {
         log_runtime(d, &format!("board {label} key={key}"));
+    }
+    /* 淘汰：**`close()` 才是真关**（`hide()` 只是藏起来，渲染进程一个字节都不还）。
+       放在 `build()` 成功之后：建失败了就什么都不淘汰，不能"旧的关了、新的没建出来"。
+       失败也**不影响**刚建好的这块板 —— 上限是内存卫生，不是功能前置条件。 */
+    if let Some(old) = evict {
+        let got = app.get_webview_window(&old);
+        let ok = match &got {
+            Some(w) => w.close().is_ok(),
+            None => {
+                /* 窗口已经不在（回调还没跑）：账先抹掉，免得下次又选中它 */
+                board_forget(&old);
+                true
+            }
+        };
+        if let Some(d) = LOG_DIR.get() {
+            log_runtime(
+                d,
+                &format!("board evict {old}（上限 {BOARD_MAX_WINDOWS}）ok={ok}"),
+            );
+        }
     }
     Ok(())
 }
@@ -4495,6 +4877,11 @@ fn am_board_hide(window: tauri::WebviewWindow) -> Result<(), String> {
     if !label.starts_with("board") {
         return Err(format!("{label} 不是灵感板窗口，不能隐藏"));
     }
+    /* 收起也算"用过"：窗口还活着（`hide()` 不销毁 webview），用户随时会再点标签
+       把它拉回来。不记这一笔的话，一块刚收起来的板会被当成最旧的那块，下次开新板
+       就被 `close()` 掉了 —— 用户再点标签时画布摆位（`am_board_place` 存在内存里的
+       那一份）跟着没了。 */
+    board_touch(&label);
     window.hide().map_err(|e| e.to_string())
 }
 
@@ -4513,37 +4900,151 @@ fn am_board_is_top(win: Window) -> Result<bool, String> {
     win.is_always_on_top().map_err(|e| e.to_string())
 }
 
-/// 为**分组**开一块灵感板（结构照快照板：摆位键 `coll:<id>`，粘贴回填到分组）。
-///
-/// 为什么分组也要有板：分组和快照是同一层概念（一批图），
-/// 用户在图库里挑素材时先在分组里摆，再决定要不要固化成快照。
-#[tauri::command]
-async fn am_coll_open(app: AppHandle, state: State<'_, AppState>, coll: i64) -> Result<usize, String> {
-    let (name, items, total) = {
-        let a = lock(&state);
-        let name = a
-            .coll_list()?
-            .into_iter()
-            .find(|c| c.id == coll)
-            .map(|c| c.name)
-            .ok_or_else(|| "这个分组已经不在了".to_string())?;
-        let (items, total) = board_items_coll(&a, coll)?;
-        (name, items, total)
-    };
-    let shown = items.len();
-    let title = format!("灵感板 · 分组 {name}");
+/* ---------------- 全局命令面板（Ctrl+K，owner 2026-12-11） ----------------
+
+   需求原话：「系统级快捷键（不用打开主页面也可以显示出来…支持搜索到分组和快照，
+   并且可以双击快速打开灵感板）」。
+
+   为什么是**一扇独立小窗**而不是主窗里的浮层：
+   · 主窗可能收在托盘里（`hide()`）—— 为了弹一个面板先把整个主界面拉出来，
+     正好违背"不用打开主页面"；
+   · 主窗的 WebView 在"关闭到托盘"之后仍然活着，但用户如果选了「退出到托盘」以外的
+     关闭策略（真关窗），主窗就没了 —— 面板必须能独立存在。
+
+   窗口口径照灵感板：无边框 + 透明 + 置顶 + 不进任务栏 + 居中。
+   失焦自动收起（Spotlight 手感），`Esc` 由前端调 `am_palette_close`。
+   数据（分组 / 快照）走 `am_palette_data`，**每次唤起都重拉** —— 面板是常驻窗口，
+   缓存一份就会列出已经删掉的分组。 */
+
+const PALETTE_LABEL: &str = "palette";
+
+/// 建面板窗（已存在就直接显示 + 唤醒）。`toggle=true` 时"已经在前面"就收起。
+fn palette_show(app: &AppHandle, toggle: bool) -> Result<(), String> {
+    use tauri::Emitter;
+    if let Some(w) = app.get_webview_window(PALETTE_LABEL) {
+        let visible = w.is_visible().unwrap_or(false);
+        let focused = visible && w.is_focused().unwrap_or(false);
+        if toggle && focused {
+            let _ = w.hide();
+            return Ok(());
+        }
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        /* 窗口是常驻的：重新唤起时前端要把输入框清空、光标回到第一行 */
+        let _ = app.emit_to(PALETTE_LABEL, "palette://wake", ());
+        return Ok(());
+    }
     let boot = serde_json::json!({
-        /* 摆位的键：与 spawn_board 的 key 同源，改一处必须改两处 */
-        "board": format!("coll:{coll}"),
-        "coll": { "id": coll, "name": name },
-        "title": title,
-        "items": items,
-        "more": total > shown,
-        "total": total,
+        "theme": match ui_theme() { 1 => "light", _ => "dark" },
+        "hotkey": palette_accel(app),
     });
-    spawn_board(&app, &format!("coll:{coll}"), &title, boot)?;
-    Ok(shown)
+    let script = format!("window.__AM_PALETTE__ = {boot};");
+    let bb = tauri::WebviewWindowBuilder::new(
+        app,
+        PALETTE_LABEL,
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("AssetManager 命令面板")
+    .inner_size(620.0, 440.0)
+    .min_inner_size(420.0, 300.0)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .resizable(false)
+    .skip_taskbar(true)
+    .always_on_top(true)
+    .center()
+    .initialization_script(&script);
+    let win = cdp_win(bb).build().map_err(|e| {
+        if let Some(d) = LOG_DIR.get() {
+            log_runtime(d, &format!("palette build FAIL {e}"));
+        }
+        format!("命令面板窗口创建失败：{e}")
+    })?;
+    /* 失焦即收起。**带 250ms 宽限**：窗口刚建出来时系统会先给一次 Focused(false)
+       （创建 → 显示 → 聚焦之间有一拍），不设宽限就会"按了 Ctrl+K 闪一下就没了"。 */
+    let created = std::time::Instant::now();
+    let handle = win.app_handle().clone();
+    win.on_window_event(move |ev| {
+        if let tauri::WindowEvent::Focused(false) = ev {
+            if created.elapsed() < std::time::Duration::from_millis(250) {
+                return;
+            }
+            if let Some(w) = handle.get_webview_window(PALETTE_LABEL) {
+                let _ = w.hide();
+            }
+        }
+    });
+    let _ = win.set_focus();
+    if let Some(d) = LOG_DIR.get() {
+        log_runtime(d, "palette window created");
+    }
+    Ok(())
 }
+
+/// 面板标题栏/占位符上要写的键位（用户可能改过，不能写死 Ctrl+K）
+fn palette_accel(_app: &AppHandle) -> String {
+    hotkey_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(_, b)| b == "palette")
+        .map(|(a, _)| a.clone())
+        .unwrap_or_else(|| "Ctrl+K".to_string())
+}
+
+/// 面板要搜的两类东西。**每次唤起重拉**，不做缓存（见上面的注释）。
+#[tauri::command]
+fn am_palette_data(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    /* 0.8：候选就是 `shelves` 的两类（分组 / 快照），一条 SQL 各取一次。
+       `count` 用 `shown_count()`（D1 的唯一分支处：rule 读 rule_cnt，其余 live_cnt），
+       脏了（`None`）就退回 `item_cnt` —— 面板里的数字只是给人看的量级，不必精确。 */
+    let a = lock(&state);
+    let pick = |kind: ShelfKind| -> Result<Vec<serde_json::Value>, String> {
+        Ok(ShelfStore::list(a.shelf_db(), Some(kind))?
+            .into_iter()
+            .map(|s| {
+                let count = s.shown_count().unwrap_or(s.item_cnt);
+                serde_json::json!({ "id": s.id, "name": s.name, "count": count })
+            })
+            .collect())
+    };
+    Ok(serde_json::json!({
+        "groups": pick(ShelfKind::Group)?,
+        "snaps": pick(ShelfKind::Snap)?,
+    }))
+}
+
+/// 显示（或切换）命令面板。热键、托盘、设置里的"试一下"都走这一条。
+#[tauri::command]
+async fn am_palette_open(app: AppHandle, toggle: Option<bool>) -> Result<(), String> {
+    palette_show(&app, toggle.unwrap_or(true))
+}
+
+/// 收起面板（Esc / 选中一条之后）。窗口留着复用 —— 重开一次要重新建 WebView，
+/// 那是 100ms 级的操作，而这个面板的用法是"一天按几十次"。
+#[tauri::command]
+fn am_palette_close(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window(PALETTE_LABEL) {
+        w.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 面板里选了"打开主页面"：收起面板 + 把主窗拉到前台。
+#[tauri::command]
+fn am_palette_main(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window(PALETTE_LABEL) {
+        let _ = w.hide();
+    }
+    show_main_window(&app);
+    if let Some(w) = app.get_webview_window("main") {
+        bring_to_front(&w);
+    }
+    Ok(())
+}
+
 
 /// 灵感板摆位：读上次摆的位置/尺寸/组（`[[gid,x,y,w,h,grp], …]`）。读不到就空 —— 板按瀑布流重排
 #[tauri::command]
@@ -4724,6 +5225,18 @@ fn am_system_fonts() -> Vec<String> {
     sysfont::system_fonts().to_vec()
 }
 
+/// 这个扩展名能不能上灵感板。
+///
+/// 判据只有一条（owner 2026-12-11）：**能不能出图**。板子上的东西只有一种形态 ——
+/// 一张图（出不了图的老版本是占位卡，owner 现在明确不要了）。所以：
+/// `builtin_thumbable`（内置解码 / 内嵌预览）或 `shell_thumbable`（系统缩略图提供者）
+/// 二者有一即可。两者都不在的（.txt / .json / .ktx2 / .xcf / .cdr …）**不许上板**，
+/// 由调用方把原因原样回给前端 —— 静默丢弃比拒绝更糟（用户会以为拖坏了）。
+/// 后续插件适配了这些格式，只需要把扩展名加进 `formats.rs` 的两张表之一。
+fn boardable_ext(ext: &str) -> bool {
+    am_core::formats::builtin_thumbable(ext) || am_core::formats::shell_thumbable(ext)
+}
+
 /// 往灵感板上**拖文件进来**（P2.8）：只收已经入库的那几张。
 ///
 /// 为什么不顺便把文件复制/导入进来：板子是"看图的地方"，不是第二个入库入口。
@@ -4737,6 +5250,10 @@ fn am_board_add_paths(
     paths: Vec<String>,
 ) -> Result<(Vec<BoardItem>, Vec<String>), String> {
     let app = lock(&state);
+    /* **批量入口，按这批的条数定档**。以前这里写死 1024 —— 从资源管理器一次拖 200 张
+       进板就是 200 × ~4MB ≈ 800MB 解码位图，正是 `board_px_for` 要挡的那种爆炸。
+       用 `paths.len()` 而不是过滤后的条数：这里只决定桶位，差几个不影响分档。 */
+    let px = board_px_for(paths.len());
     let mut items: Vec<BoardItem> = Vec::new();
     let mut bad: Vec<String> = Vec::new();
     for p in paths {
@@ -4767,6 +5284,16 @@ fn am_board_add_paths(
             bad.push(format!("{p}（索引里没有这一行）"));
             continue;
         };
+        /* 「软件生成不了缩略图的格式不许上板」（owner 2026-12-11）。
+           原因要说到用户能听懂：不是"失败"，是"这个格式还画不出图"。 */
+        let ext = am_core::formats::lower_ext(&a.name);
+        if !boardable_ext(&ext) {
+            bad.push(format!(
+                "{}（这种格式还生成不了缩略图，暂时不能放进灵感板）",
+                a.name
+            ));
+            continue;
+        }
         let g = am_core::ids::gid(lib_id, local);
         items.push(board_item(
             g,
@@ -4775,6 +5302,7 @@ fn am_board_add_paths(
             a.height.unwrap_or(0).max(0) as u32,
             a.name.clone(),
             a.path.clone(),
+            px,
         ));
     }
     Ok((items, bad))
@@ -4841,33 +5369,27 @@ fn save_clip_png(dir: &Path) -> Result<(PathBuf, u32, u32), String> {
     Ok((target, cw, ch))
 }
 
-/// 板上 Ctrl+V 的落点：剪贴板图片存盘入库之后，要**挂到哪个集合**上。
+/// 板上 Ctrl+V 的落点：剪贴板图片存盘入库之后，要**挂到哪个分类**上。
 ///
-/// 三种板（标签板 / 快照板 / 分组板）只有这一步不同，其余（存盘、入库、刷新、回传条目）
-/// 完全一样 —— 所以合成一条路，别再复制第三份。
+/// 0.8 只有一种板一种落点：`shelves` 的一行（标签 / 分组 / 快照 / 自动标签都是它）。
+/// 旧版这里是三变体枚举（Tag / Snapshot / Coll）—— 模型统一之后三个分支做的是同一件事
+/// （往 `shelf_items` 写一行 gid），留着只会让"哪种板能挂"再分叉。
+///
+/// 带上 `name` 只为了失败文案能说清"没进哪一块板"（`id` 对用户没有意义）。
 #[derive(Clone)]
-enum PasteSink {
-    Tag(String),
-    Snapshot(i64),
-    Coll(i64),
+struct PasteSink {
+    id: i64,
+    name: String,
 }
 
 impl PasteSink {
     /// 失败文案里"这次没做成什么"那一句：必须说清落在哪里，只说"失败"用户没法查
     fn describe(&self) -> String {
-        match self {
-            PasteSink::Tag(t) => format!("没打上「{t}」标签"),
-            PasteSink::Snapshot(_) => "没进快照".to_string(),
-            PasteSink::Coll(_) => "没进分组".to_string(),
-        }
+        format!("没加到「{}」里", self.name)
     }
 
     fn log_key(&self) -> String {
-        match self {
-            PasteSink::Tag(t) => format!("tag={t}"),
-            PasteSink::Snapshot(id) => format!("snap={id}"),
-            PasteSink::Coll(id) => format!("coll={id}"),
-        }
+        format!("shelf={}", self.id)
     }
 }
 
@@ -4881,32 +5403,67 @@ impl PasteSink {
 /// 快照例外：快照按**内容哈希**对账，天生跨库（`snapshot_open` 走 `snapshot_resolve`），
 /// 所以照旧落截图目录 —— 那儿本来就是"临时图"该待的地方。
 fn paste_dir(a: &App, sink: &PasteSink) -> Option<PathBuf> {
-    match sink {
-        PasteSink::Snapshot(_) => None,
-        /* 标签板是"当前库的标签"开出来的（`am_board_open` 就是按当前库的口径查的），
-           所以落到当前库根 */
-        PasteSink::Tag(_) => a.current_lib_id().and_then(|id| a.lib_root(id).ok()),
-        /* 分组板：分组自己带着库号（全局 id 的高位），落它自己的库 */
-        PasteSink::Coll(id) => {
-            let (lib_id, _) = am_core::ungid(*id);
-            a.lib_root(lib_id).ok()
-        }
-    }
-    .map(PathBuf::from)
+    /* 落哪个库：**分类成员已经在哪个库，就落哪个库**（取第一条成员的库号）。
+       为什么不用"当前库"：分类是全局的，用户可能在 A 库浏览、却在一块成员全在
+       B 库的分类板上粘图 —— 落到 A 库就等于"粘进去了，下次开板没了"
+       （0.8 之前的原话，同一个坑）。分类还没有成员时才退回当前库。 */
+    let first: Option<i64> = a
+        .shelf_db()
+        .query_row(
+            "SELECT asset_gid FROM shelf_items WHERE shelf_id = ?1 ORDER BY seq LIMIT 1",
+            [sink.id],
+            |r| r.get(0),
+        )
+        .ok();
+    let lib_id = match first {
+        Some(g) => Some(am_core::lib_of(g)),
+        None => a.current_lib_id(),
+    };
+    lib_id.and_then(|id| a.lib_root(id).ok()).map(PathBuf::from)
 }
 
-/// 板上 Ctrl+V 的共用实现：存进板子所属的库 → 入库 → 挂到 `sink` → 回传一条能上板的条目。
+/// 这块板收不收新成员：只有带成员表的 kind 收（`rule` 的成员由规则现算）。
+///
+/// 为什么要抢在**落盘之前**判断：图已经写进用户库里才失败，等于白留一个文件
+/// （而且用户下次还会再粘一次，留第二个）。
+fn reject_rule_sink(a: &App, sink: &PasteSink) -> Result<(), String> {
+    let row = ShelfStore::get(a.shelf_db(), sink.id)?
+        .ok_or_else(|| format!("「{}」已经不在了：重新打开一次那块板", sink.name))?;
+    if !row.kind.has_items() {
+        return Err(format!(
+            "「{}」是自动标签（成员由规则现算）：不能往里粘新图",
+            row.name
+        ));
+    }
+    Ok(())
+}
+
+/// 把一个 gid 加进这块板的分类。返回**真正新增的条数**。
+///
+/// 走 `add_filtered`（唯一写入路径 + 存在性过滤）：库里查不到的 gid 计入 `dropped`，
+/// 所以返回 0 就等于"一条都没挂上"，调用方据此报错而不是假装成功。
+fn bind_gid_to_sink(
+    state: &tauri::State<'_, AppState>,
+    sink: &PasteSink,
+    g: i64,
+) -> Result<usize, String> {
+    let a = lock(state);
+    let app: &App = &a;
+    let rep = ShelfStore::add_filtered(app.shelf_db(), app, sink.id, &[g])?;
+    Ok(rep.inserted)
+}
+
+/// 板上 Ctrl+V 的共用实现：存进板子所属的库 → 入库 → 挂到 `sink` → 回传一条能上板的条目。/// 板上 Ctrl+V 的共用实现：存进板子所属的库 → 入库 → 挂到 `sink` → 回传一条能上板的条目。
 async fn paste_into(
     app: &AppHandle,
     state: &State<'_, AppState>,
     sink: PasteSink,
 ) -> Result<BoardItem, String> {
-    /* 自动标签（`fmt:` / `kind:`…）不能往上挂东西，而且校验在后端最终会报错：
+    /* 自动标签（`kind='rule'`）没有成员表，往里挂东西最终会报错：
        先在这里拦住，**在落盘之前**报出去 —— 否则图已经写进用户库了才失败，白留一个文件。 */
-    if let PasteSink::Tag(t) = &sink {
-        if am_core::autotag::is_reserved_name(t) {
-            return Err("自动标签是只读的：不能往里面粘新图".to_string());
-        }
+    {
+        let a = lock(state);
+        reject_rule_sink(&a, &sink)?;
     }
     let dir = {
         let a = lock(state);
@@ -4944,21 +5501,13 @@ async fn paste_into(
         (lib_id, local)
     };
     let g = am_core::gid(lib_id, local);
-    /* 挂载结果记一笔：分组那边**跨库会被静默丢掉并返回 0**（`coll_add` 的既有口径），
+    /* 挂载结果记一笔：`add_filtered` 会把"库里查不到的 gid"计入 `dropped`，
        日志里有这个数就能直接看出"粘成功但一条没挂上"。 */
-    let bound = {
-        let mut a = lock(state);
-        match &sink {
-            PasteSink::Tag(t) => a.tag_assets(&[g], t)?,
-            PasteSink::Snapshot(id) => a.snapshot_add_assets(*id, &[g])?.added as i64,
-            PasteSink::Coll(id) => a.coll_add(*id, &[g])? as i64,
-        }
-    };
-    /* 刚入库的素材**不可能"本来就在集合里"**：标签/分组返回 0 只可能是被静默丢了
-       （`coll_add` 遇到跨库 id 就是直接忽略、返回 0）。这里必须报出来 ——
-       否则前端照常出卡片 + 提示成功，用户下次开板才发现图没了。
-       快照不在此列：它按内容哈希去重，同一张图重复粘返回 0 是正常结果。 */
-    if bound == 0 && !matches!(&sink, PasteSink::Snapshot(_)) {
+    let bound = bind_gid_to_sink(state, &sink, g)?;
+    /* 刚入库的素材**不可能"本来就在分类里"**：返回 0 只可能是没写进去
+       （库没挂 / 行被删 / 脏 id）。这里必须报出来 ——
+       否则前端照常出卡片 + 提示成功，用户下次开板才发现图没了。 */
+    if bound == 0 {
         return Err(format!(
             "图片已存到 {saved}，但这次{} —— 它和这块板可能不在同一个素材库里",
             sink.describe()
@@ -4987,6 +5536,8 @@ async fn paste_into(
         asset.height.unwrap_or(ch as i64).max(0) as u32,
         asset.name.clone(),
         asset.path.clone(),
+        /* 单张新增（后端只回这一条，前端直接插进板里）→ 最高档 */
+        1024,
     ))
 }
 
@@ -5014,19 +5565,30 @@ async fn paste_into(
 ///
 /// **不新增枚举**（设计 §3.3）：唯一的目标就是"一块板"，而"一块板"在既有代码里
 /// 已经有准确的类型了。`PasteSink` 的三个分支正好就是三种板。
-fn board_sink_of_key(key: &str) -> Option<PasteSink> {
+fn board_sink_of_key(a: &App, key: &str) -> Option<PasteSink> {
     let key = key.trim();
+    /* 0.8 的正规 key：`shelf:<id>`（`am_shelf_open` 写的就是它） */
+    if let Some(n) = key.strip_prefix("shelf:") {
+        let id: i64 = n.trim().parse().ok()?;
+        let row = ShelfStore::get(a.shelf_db(), id).ok()??;
+        return Some(PasteSink { id, name: row.name });
+    }
+    /* 旧 key（`tag:<名字>`）仍可能来自还没更新的板窗 / 托盘：按名字找那个 tag 分类。
+       `coll:` / `snap:` 在老模型里是各库自己的 id，0.8 已经没有意义，一律不认 ——
+       认下来只会挂到一个碰巧同号的别的分类上。 */
     if let Some(t) = key.strip_prefix("tag:") {
         if t.is_empty() {
             return None;
         }
-        return Some(PasteSink::Tag(t.to_string()));
-    }
-    if let Some(n) = key.strip_prefix("coll:") {
-        return n.trim().parse::<i64>().ok().map(PasteSink::Coll);
-    }
-    if let Some(n) = key.strip_prefix("snap:") {
-        return n.trim().parse::<i64>().ok().map(PasteSink::Snapshot);
+        let id: i64 = a
+            .shelf_db()
+            .query_row(
+                "SELECT id FROM shelves WHERE kind = 'tag' AND name = ?1",
+                [t],
+                |r| r.get(0),
+            )
+            .ok()?;
+        return Some(PasteSink { id, name: t.to_string() });
     }
     None
 }
@@ -5042,12 +5604,11 @@ fn snip_write_png(
     sink: &PasteSink,
     png: &[u8],
 ) -> Result<(String, PathBuf), String> {
-    /* 与 paste_into 的第一段同源：自动标签（`fmt:` / `kind:`…）是只读的，
+    /* 与 paste_into 的第一段同源：自动标签（`kind='rule'`）是只读的，
        而且必须**在落盘之前**拦住 —— 否则图已经写进用户库了才失败，白留一个文件。 */
-    if let PasteSink::Tag(t) = sink {
-        if am_core::autotag::is_reserved_name(t) {
-            return Err("自动标签是只读的：不能往里面粘新图".to_string());
-        }
+    {
+        let a = lock(state);
+        reject_rule_sink(&a, sink)?;
     }
     let dir = {
         let a = lock(state);
@@ -5110,19 +5671,10 @@ fn paste_bytes_into(
         (lib_id, local)
     };
     let g = am_core::gid(lib_id, local);
-    /* 与 paste_into 的 ⑤ 段同源。挂载结果记一笔：分组那边**跨库会被静默丢掉并返回 0**
-       （`coll_add` 的既有口径），日志里有这个数就能直接看出"存成功但一条没挂上"。 */
-    let bound = {
-        let mut a = lock(state);
-        match sink {
-            PasteSink::Tag(t) => a.tag_assets(&[g], t)?,
-            PasteSink::Snapshot(id) => a.snapshot_add_assets(*id, &[g])?.added as i64,
-            PasteSink::Coll(id) => a.coll_add(*id, &[g])? as i64,
-        }
-    };
-    /* 同 paste_into：刚入库的素材**不可能"本来就在集合里"**，返回 0 只可能是被静默丢了。
-       快照例外（按内容哈希去重，重复加返回 0 是正常结果）。 */
-    if bound == 0 && !matches!(sink, PasteSink::Snapshot(_)) {
+    /* 与 paste_into 的 ⑤ 段同源。挂载结果记一笔（口径见那边的注释）。 */
+    let bound = bind_gid_to_sink(state, sink, g)?;
+    /* 同 paste_into：刚入库的素材**不可能"本来就在分类里"**，返回 0 只可能是没写进去。 */
+    if bound == 0 {
         return Err(format!(
             "图片已存到 {saved}，但这次{} —— 它和这块板可能不在同一个素材库里",
             sink.describe()
@@ -5151,6 +5703,8 @@ fn paste_bytes_into(
         asset.height.unwrap_or(h as i64).max(0) as u32,
         asset.name.clone(),
         asset.path.clone(),
+        /* 单张新增（截图交付这一条）→ 最高档 */
+        1024,
     ))
 }
 
@@ -5168,25 +5722,19 @@ fn board_display_name(a: &mut App, key: &str) -> String {
     if let Some(t) = key.strip_prefix("tag:") {
         return t.to_string();
     }
-    if let Some(n) = key.strip_prefix("coll:") {
-        let id = n.trim().parse::<i64>().unwrap_or(0);
-        return a
-            .coll_list()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|c| c.id == id)
-            .map(|c| c.name)
-            .unwrap_or_else(|| format!("分组 #{id}"));
-    }
-    if let Some(n) = key.strip_prefix("snap:") {
-        let id = n.trim().parse::<i64>().unwrap_or(0);
-        return a
-            .snapshot_list()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|s| s.id == id)
-            .map(|s| s.name)
-            .unwrap_or_else(|| format!("快照 #{id}"));
+    /* 0.8：`shelf:<id>` 是唯一的活动键形态，名字从全局 `shelves` 反查（一条主键点查）。
+       `coll:` / `snap:` 是旧键 —— 旧表已删、id 反查不到名字，如实显示编号兜底
+       （按 owner「全新软件」的前提，正常数据里不会出现这两种键）。 */
+    if let Some(id) = key
+        .strip_prefix("shelf:")
+        .or_else(|| key.strip_prefix("coll:"))
+        .or_else(|| key.strip_prefix("snap:"))
+        .and_then(|n| n.trim().parse::<i64>().ok())
+    {
+        return match am_core::shelf::ShelfStore::get(a.shelf_db(), id) {
+            Ok(Some(row)) => row.name,
+            _ => format!("分类 #{id}"),
+        };
     }
     key.to_string()
 }
@@ -5262,8 +5810,12 @@ async fn am_board_mount(
     path: String,
 ) -> Result<BoardMounted, String> {
     let key = board.trim().to_string();
-    let sink = board_sink_of_key(&key).ok_or_else(|| {
-        format!("没能认出这块板（{key}）：先在主窗右键标签 / 分组 / 快照，把板重新打开一次")
+    let sink = {
+        let a = lock(&state);
+        board_sink_of_key(&a, &key)
+    }
+    .ok_or_else(|| {
+        format!("没能认出这块板（{key}）：先在主窗右键一个分类，把板重新打开一次")
     })?;
     /* 这块板窗自己的 label（`board-N`）—— 事件要按它投递（D-6）。
        注意与"板显示名"是**两个不同的东西**：window label 是收件地址，
@@ -5274,12 +5826,21 @@ async fn am_board_mount(
             board_display_name(&mut lock(&state), &key)
         ));
     };
-    if let PasteSink::Tag(t) = &sink {
-        if am_core::autotag::is_reserved_name(t) {
-            return Err("自动标签是只读的：不能往里面粘新图".to_string());
-        }
+    {
+        let a = lock(&state);
+        reject_rule_sink(&a, &sink)?;
     }
     let saved = path;
+    /* 和 `am_board_add_paths` 同一条门禁：出不了缩略图的格式不许上板。
+       贴图窗的「加到灵感板 ▸」在菜单层就按同一张表隐藏了，这里再挡一次是给
+       未来别的入口（托盘 / 快捷键 / 插件）留的保险 —— 拒绝的话要能看懂。 */
+    let ext = am_core::formats::lower_ext(&saved);
+    if !boardable_ext(&ext) {
+        return Err(format!(
+            "{}（这种格式还生成不了缩略图，暂时不能放进灵感板）",
+            saved
+        ));
+    }
     let (lib_id, local) = {
         let a = lock(&state);
         let lib_id = a.lib_for_path(&saved).ok_or_else(|| {
@@ -5291,15 +5852,8 @@ async fn am_board_mount(
         (lib_id, local)
     };
     let g = am_core::gid(lib_id, local);
-    let bound = {
-        let mut a = lock(&state);
-        match &sink {
-            PasteSink::Tag(t) => a.tag_assets(&[g], t)?,
-            PasteSink::Snapshot(id) => a.snapshot_add_assets(*id, &[g])?.added as i64,
-            PasteSink::Coll(id) => a.coll_add(*id, &[g])? as i64,
-        }
-    };
-    if bound == 0 && !matches!(&sink, PasteSink::Snapshot(_)) {
+    let bound = bind_gid_to_sink(&state, &sink, g)?;
+    if bound == 0 {
         return Err(format!(
             "这张图这次{} —— 它和这块板可能不在同一个素材库里",
             sink.describe()
@@ -5325,284 +5879,57 @@ async fn am_board_mount(
     })
 }
 
-/// 标签板里的 Ctrl+V：存盘入库后**打上这个标签**，再贴到板上。
+/// 板上的 Ctrl+V：存盘入库后**加进这块板的分类**，再贴到板上。
+///
+/// 参数沿用旧名 `tag`（前端 `boardPaste(tag)` 传的就是板 key，`tag:<名字>` 或 `shelf:<id>`）——
+/// 改参数名会让老调用点静默失败，不值得。解析交给 `board_sink_of_key`。
 #[tauri::command]
 async fn am_board_paste(
     app: AppHandle,
     state: State<'_, AppState>,
     tag: String,
 ) -> Result<BoardItem, String> {
-    let tag = tag.trim().to_string();
-    if tag.is_empty() {
-        return Err("这块灵感板没有对应的标签".into());
+    let key = tag.trim().to_string();
+    if key.is_empty() {
+        return Err("这块灵感板没有对应的分类".into());
     }
-    paste_into(&app, &state, PasteSink::Tag(tag)).await
+    let sink = {
+        let a = lock(&state);
+        board_sink_of_key(&a, &key)
+    }
+    .ok_or_else(|| format!("没能认出这块板（{key}）：先在主窗右键一个分类重新打开它"))?;
+    paste_into(&app, &state, sink).await
 }
 
-/* ---------------- 快照（0.12.0） ----------------
-
-   一个快照 = 一批图片的**内容指纹清单**。导出的是一份几 KB 的 json（不含图片字节），
-   导回来时按哈希在**当前所有库里重新找一遍** —— 改名字、换目录、换库都还认得出。
-   取舍与匹配算法见 `core/src/snapshot.rs` 的头注释。 */
-
-#[derive(Serialize)]
-struct SnapshotZip {
-    path: String,
-    ok: usize,
-    /// 打不进去的文件（读失败等）
-    bad: Vec<String>,
-    /// 快照里有、但这次没找到文件的条数（没进 zip）
-    missing: usize,
-}
+/* 0.8：这里原来有一个"导出快照原图 zip"的返回值结构体。
+   那条命令在 0.8 降级为**不提供**（`am_shelf_export_zip` 恒返回 null，
+   见 `shelf_io::export_zip`），结构体没有构造点，随命令一起删。 */
 
 /* ---------------- 分组（0.2.x） ----------------
    分组的成员是**全局 asset id**，注册库里存一份；素材本身一张都不动。
    界面上的计数由 `App::coll_list` 按"素材现在还在不在"重算。 */
 
-#[tauri::command]
-fn am_coll_list(state: State<'_, AppState>) -> Result<Vec<am_core::reg::CollRow>, String> {
-    lock(&state).coll_list()
-}
 
-#[tauri::command]
-fn am_coll_create(name: String, state: State<'_, AppState>) -> Result<i64, String> {
-    lock(&state).coll_create(&name)
-}
 
-#[tauri::command]
-fn am_coll_rename(id: i64, name: String, state: State<'_, AppState>) -> Result<(), String> {
-    lock(&state).coll_rename(id, &name)
-}
 
-#[tauri::command]
-fn am_coll_delete(id: i64, state: State<'_, AppState>) -> Result<(), String> {
-    lock(&state).coll_delete(id)
-}
 
-#[tauri::command]
-fn am_coll_add(id: i64, ids: Vec<i64>, state: State<'_, AppState>) -> Result<usize, String> {
-    lock(&state).coll_add(id, &ids)
-}
 
-/// 把**整个标签**下的素材加进分组（只建关联，原文件一个字节都不动）。
-///
-/// 为什么要后端做而不是前端先查一遍 id：一个标签可能有几万项，
-/// 前端要分页取完再回传，中间还要序列化两次；这里直接走同一套 keyset 分页取 id。
-#[tauri::command]
-fn am_coll_add_tag(id: i64, tag: String, state: State<'_, AppState>) -> Result<usize, String> {
-    let mut a = lock(&state);
-    let ids = a.ids_by_tag(&tag)?;
-    if ids.is_empty() {
-        return Ok(0);
-    }
-    a.coll_add(id, &ids)
-}
 
-#[tauri::command]
-fn am_coll_remove(id: i64, ids: Vec<i64>, state: State<'_, AppState>) -> Result<usize, String> {
-    lock(&state).coll_remove(id, &ids)
-}
 
-/// 这张素材在哪些分组里（右键菜单打勾用）
-#[tauri::command]
-fn am_coll_of(gid: i64, state: State<'_, AppState>) -> Result<Vec<i64>, String> {
-    lock(&state).coll_of(gid)
-}
 
-#[tauri::command]
-fn am_snapshot_list(state: State<'_, AppState>) -> Result<Vec<am_core::reg::SnapshotRow>, String> {
-    lock(&state).snapshot_list()
-}
 
-/// 快照「记了多少条 / 现在找得回几张」：侧栏计数与网格列表口径不一致时，界面据此提示。
-#[tauri::command]
-fn am_snapshot_stats(
-    snapshot: i64,
-    state: State<'_, AppState>,
-) -> Result<am_core::model::SnapshotStats, String> {
-    lock(&state).snapshot_stats(snapshot)
-}
-#[tauri::command]
-fn am_snapshot_create(name: String, state: State<'_, AppState>) -> Result<i64, String> {
-    lock(&state).snapshot_create(&name)
-}
 
-#[tauri::command]
-fn am_snapshot_rename(id: i64, name: String, state: State<'_, AppState>) -> Result<(), String> {
-    lock(&state).snapshot_rename(id, &name)
-}
 
-#[tauri::command]
-fn am_snapshot_delete(id: i64, state: State<'_, AppState>) -> Result<(), String> {
-    lock(&state).snapshot_delete(id)
-}
 
-/// 把一批素材加进快照（界面上是"选中 → 加入快照"）
-#[tauri::command]
-fn am_snapshot_add(
-    snapshot: i64,
-    ids: Vec<i64>,
-    state: State<'_, AppState>,
-) -> Result<am_core::SnapshotAdd, String> {
-    lock(&state).snapshot_add_assets(snapshot, &ids)
-}
 
-/// 把某个标签下的全部图片加进快照（不移动文件，语义等价于"给这批图打书签"）
-#[tauri::command]
-fn am_snapshot_add_tag(
-    snapshot: i64,
-    tag: String,
-    state: State<'_, AppState>,
-) -> Result<am_core::SnapshotAdd, String> {
-    lock(&state).snapshot_add_tag(snapshot, &tag)
-}
 
-/// 合并 / 差集（P2.9）：几份快照 → 一份新快照。返回 `[新 id, 条数, 新写入行数]`
-#[tauri::command]
-fn am_snapshot_combine(
-    ids: Vec<i64>,
-    name: String,
-    mode: String,
-    state: State<'_, AppState>,
-) -> Result<(i64, usize, usize), String> {
-    lock(&state).snapshot_combine(&ids, &name, &mode)
-}
 
-/// 对账：把快照里的每一条按内容哈希在当前库里找回来（missing 不为 0 只是"这次没找到"）
-#[tauri::command]
-fn am_snapshot_resolve(
-    snapshot: i64,
-    state: State<'_, AppState>,
-) -> Result<am_core::SnapshotResolve, String> {
-    lock(&state).snapshot_resolve(snapshot)
-}
 
-#[tauri::command]
-fn am_snapshot_remove(
-    snapshot: i64,
-    hashes: Vec<String>,
-    state: State<'_, AppState>,
-) -> Result<usize, String> {
-    lock(&state).snapshot_remove(snapshot, &hashes)
-}
 
-/// 灵感板 Delete：按**素材 id** 从快照移除。
-///
-/// 板窗手里只有 gid（`data-img` 就是 `assets.id`），而快照条目的身份是内容哈希 ——
-/// 换算落在 core（`App::snapshot_remove_assets`），别让板窗为了删一张图先 resolve 整份快照。
-#[tauri::command]
-fn am_snapshot_remove_assets(
-    snapshot: i64,
-    ids: Vec<i64>,
-    state: State<'_, AppState>,
-) -> Result<usize, String> {
-    lock(&state).snapshot_remove_assets(snapshot, &ids)
-}
 
-/// 导出快照（json 清单）。返回最终路径，取消 = None
-#[tauri::command]
-async fn am_snapshot_export(
-    state: State<'_, AppState>,
-    snapshot: i64,
-) -> Result<Option<String>, String> {
-    let file = {
-        let a = lock(&state);
-        a.snapshot_export(snapshot)?
-    };
-    let stem = am_core::snapshot::safe_file_stem(&file.name);
-    let picked = rfd::AsyncFileDialog::new()
-        .set_title("导出快照（只含图片编号，不含原图）")
-        .set_file_name(format!("{stem}.S-AssetManager"))
-        .add_filter("AssetManager 快照", &["S-AssetManager"])
-        .save_file()
-        .await;
-    let Some(h) = picked else { return Ok(None) };
-    let path = h.path().to_path_buf();
-    let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("写不了 {}：{e}", path.display()))?;
-    if let Some(d) = LOG_DIR.get() {
-        log_runtime(d, &format!("snapshot export id={snapshot} -> {}", path.display()));
-    }
-    Ok(Some(path.to_string_lossy().to_string()))
-}
 
-/// 导入快照。返回 `(id, 最终名字, 新增条数, 跳过的坏条目)`，取消 = None
-#[tauri::command]
-async fn am_snapshot_import(
-    state: State<'_, AppState>,
-) -> Result<Option<(i64, String, usize, usize)>, String> {
-    let picked = rfd::AsyncFileDialog::new()
-        .set_title("导入快照")
-        /* 新后缀优先，老文件（.json）继续认：用户手里还留着一堆旧备份 */
-        .add_filter("AssetManager 快照", &["S-AssetManager", "json"])
-        .pick_file()
-        .await;
-    let Some(h) = picked else { return Ok(None) };
-    let text = std::fs::read_to_string(h.path())
-        .map_err(|e| format!("读不了 {}：{e}", h.path().display()))?;
-    let mut a = lock(&state);
-    let r = a.snapshot_import(&text)?;
-    if let Some(d) = LOG_DIR.get() {
-        log_runtime(d, &format!("snapshot import {} -> id={} 新增 {} 条", r.1, r.0, r.2));
-    }
-    Ok(Some(r))
-}
 
-/// 导出快照里的**原始图片**，打成 zip 到用户选的位置。
-/// 只有这次真找到的图才进包；找不到的条数照实报出来（不假装成功）。
-#[tauri::command]
-async fn am_snapshot_export_zip(
-    state: State<'_, AppState>,
-    snapshot: i64,
-) -> Result<Option<SnapshotZip>, String> {
-    let (name, files, missing) = {
-        let a = lock(&state);
-        let row = a.snapshot_get(snapshot)?.ok_or_else(|| "这个快照已经不在了".to_string())?;
-        let res = a.snapshot_resolve(snapshot)?;
-        let mut files: Vec<PathBuf> = Vec::new();
-        let mut missing = 0usize;
-        for it in res.items {
-            if it.gid.is_none() {
-                missing += 1;
-                continue;
-            }
-            let p = PathBuf::from(&it.path);
-            if p.is_file() {
-                files.push(p);
-            } else {
-                missing += 1;
-            }
-        }
-        (row.name, files, missing)
-    };
-    if files.is_empty() {
-        return Err("这个快照里一张能导出的图都没有（文件都不在原位）".into());
-    }
-    let stem = am_core::snapshot::safe_file_stem(&name);
-    let picked = rfd::AsyncFileDialog::new()
-        /* 0.4.12：快照的原始图片包**就是 .zip**（owner 2026-11-21 最终口径，
-           0.4.11 改成 .P 又被否了）。散图给人解压，不是资产包；.P 留给设置里的「导出资产包」。 */
-        .set_title("导出原始图片（zip）")
-        .set_file_name(format!("{stem}.zip"))
-        .add_filter("压缩包", &["zip"])
-        .save_file()
-        .await;
-    let Some(h) = picked else { return Ok(None) };
-    let target = h.path().to_path_buf();
-    let t2 = target.clone();
-    let (ok, bad) = tauri::async_runtime::spawn_blocking(move || {
-        am_core::snapshot::zip_files(&t2, &files)
-    })
-    .await
-    .map_err(|e| format!("打包线程挂了：{e}"))??;
-    if let Some(d) = LOG_DIR.get() {
-        log_runtime(
-            d,
-            &format!("snapshot zip id={snapshot} ok={ok} bad={} -> {}", bad.len(), target.display()),
-        );
-    }
-    Ok(Some(SnapshotZip { path: target.to_string_lossy().to_string(), ok, bad, missing }))
-}
+
 
 /* ---------------- 双击导入（0.4.2） ----------------
 
@@ -5674,23 +6001,6 @@ fn am_import_userdata(app: AppHandle, path: String) -> Result<ImportReport, Stri
     })
 }
 
-/// 导入快照清单（`.S`）：落在**当前库**，重名自动加 `(2)`。
-#[tauri::command]
-fn am_snapshot_import_path(app: AppHandle, path: String) -> Result<ImportReport, String> {
-    let text = read_import_text(Path::new(&path))?;
-    let st = app.state::<AppState>();
-    let mut a = lock(&st);
-    let (id, name, added, skipped) = a.snapshot_import(&text)?;
-    Ok(ImportReport {
-        kind: "snapshot".into(),
-        message: format!("已导入快照「{name}」：{added} 张"),
-        added,
-        skipped,
-        snapshot_id: id,
-        snapshot_name: name,
-        ..Default::default()
-    })
-}
 
 /// 导入资产包（`.P`）：**先问用户解压到哪**，再解包 + 扫一遍那个目录入库 + 按清单还原。
 ///
@@ -5718,7 +6028,7 @@ async fn am_import_package(app: AppHandle, path: String) -> Result<Option<Import
     };
     let r = tauri::async_runtime::spawn_blocking(move || -> Result<ImportReport, String> {
         /* 清单读进内存，**不落盘** —— 落下去会被当成一张素材入索引 */
-        let (files, manifest) = am_core::snapshot::unzip_package(&src, &want)?;
+        let (files, manifest) = am_core::pack::unzip_package(&src, &want)?;
         if files == 0 && manifest.is_none() {
             return Err("这个包里一个文件都没有，没什么可导入的。".into());
         }
@@ -5770,6 +6080,45 @@ async fn am_import_package(app: AppHandle, path: String) -> Result<Option<Import
     Ok(Some(r))
 }
 
+/// 双击导入一条分类清单（`schema: 2`）。
+///
+/// 前身是 `am_snapshot_import_path`（删于 0.8）：那条读的是"按内容哈希认身份"的
+/// 旧快照文件，现在同一个入口交给 `shelf_io::import_json` —— 身份是 gid，
+/// 合并 / 改名规则都写在那个模块的头注释里。
+///
+/// 双击导入**不做 dry-run 对话框**：用户已经在确认框里点过"导入"了
+/// （`App.tsx` 的 `openImportFile` 会先弹一次），再预览一遍等于让他点三次。
+#[tauri::command]
+fn am_shelf_import_path(app: AppHandle, path: String) -> Result<ImportReport, String> {
+    let text = read_import_text(Path::new(&path))?;
+    let st = app.state::<AppState>();
+    let a = lock(&st);
+    let r = am_core::shelf_io::import_json(a.shelf_db(), &a, &text, false)?;
+    /* 分类变了，侧栏的 `item_cnt` 是跟着写入维护的，不用整库重扫 —— 但前端要知道刷新 */
+    let mut parts: Vec<String> = vec![format!("分类「{}」", r.name)];
+    if r.inserted > 0 {
+        parts.push(format!("新增 {} 项", r.inserted));
+    }
+    if r.existed > 0 {
+        parts.push(format!("已有 {} 项", r.existed));
+    }
+    if r.dropped > 0 {
+        parts.push(format!("跳过 {} 项", r.dropped));
+    }
+    if let Some(n) = &r.renamed_to {
+        parts.push(format!("已存为「{n}」"));
+    }
+    Ok(ImportReport {
+        kind: "shelf".into(),
+        message: parts.join(" · "),
+        added: r.inserted,
+        skipped: r.dropped,
+        snapshot_id: r.shelf_id,
+        snapshot_name: r.name,
+        ..Default::default()
+    })
+}
+
 /// 双击导入的统一入口：**先嗅探内容**，再分派到上面三条之一。
 #[tauri::command]
 async fn am_open_import_file(app: AppHandle, path: String) -> Result<Option<ImportReport>, String> {
@@ -5777,7 +6126,7 @@ async fn am_open_import_file(app: AppHandle, path: String) -> Result<Option<Impo
     let kind = am_core::file_kind::sniff(&p)?;
     match kind {
         am_core::file_kind::ImportKind::UserData => am_import_userdata(app, path).map(Some),
-        am_core::file_kind::ImportKind::Snapshot => am_snapshot_import_path(app, path).map(Some),
+        am_core::file_kind::ImportKind::Snapshot => am_shelf_import_path(app, path).map(Some),
         am_core::file_kind::ImportKind::Package => am_import_package(app, path).await,
     }
 }
@@ -5801,7 +6150,21 @@ fn am_import_files(
 ) -> Result<am_core::ImportFilesReport, String> {
     let list: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let mut a = lock(&state);
-    a.import_files(&list, Path::new(&target))
+    /* 0.8 W4：复制**继承分类**（施工图 §4.6.5，开关读 `meta` 里的
+       `ui.copy_inherits_classification`，默认开）。返回值仍然是旧的前端合同
+       （`ImportFilesReport`），继承结果只写日志 —— 前端不需要它。 */
+    let out = a.import_files_inherit(&list, Path::new(&target))?;
+    if out.inherit.rebound > 0 || out.inherit.already > 0 || out.inherit.skipped > 0 {
+        log_runtime_opt(&format!(
+            "import 继承分类：carries={} rebound={} already={} skipped={} shelves={}",
+            out.inherit.carries,
+            out.inherit.rebound,
+            out.inherit.already,
+            out.inherit.skipped,
+            out.inherit.shelves
+        ));
+    }
+    Ok(out.report)
 }
 
 /// 选文件（**不加扩展名过滤器**：任何格式都能导入）→ 走同一条 `import_files`。
@@ -5828,7 +6191,9 @@ async fn am_pick_and_import(
         return Ok(None);
     }
     let mut a = lock(&state);
-    a.import_files(&list, Path::new(&target)).map(Some)
+    // 与 `am_import_files` 同一条路（复制继承分类），只是入参来自文件对话框
+    a.import_files_inherit(&list, Path::new(&target))
+        .map(|out| Some(out.report))
 }
 
 /// 资产包导出的返回（前端拼 toast 用）
@@ -5875,7 +6240,7 @@ async fn am_export_package(
         .set_title("导出资产包（整个素材库）")
         .set_file_name(format!(
             "{}.F-AssetManager",
-            am_core::snapshot::safe_file_stem(&lib_name)
+            am_core::pack::safe_file_stem(&lib_name)
         ))
         .add_filter("AssetManager 资产包", &["F-AssetManager"])
         .save_file()
@@ -5956,7 +6321,7 @@ async fn am_export_library_zip(
         .unwrap_or_else(|| "素材库".into());
     let stem = format!(
         "{}-{}",
-        am_core::snapshot::safe_file_stem(&lib_name),
+        am_core::pack::safe_file_stem(&lib_name),
         local_ymd()
     );
 
@@ -6001,69 +6366,1074 @@ async fn am_export_library_zip(
     Ok(Some(out))
 }
 
-/// 快照的灵感板：先把条目对成现在的素材，再把它们铺到无限画布上。
-/// 找不到的条目**不静默丢** —— 窗口标题里写明「N 张这次没找到」。
+
+
+/* ---------------- 0.8 分类（shelves）命令层 ----------------
+
+   **本批纪律：只加不删。** 上面那套 0.7.x 的分类命令（`am_coll_*` / `am_snapshot_*` /
+   `am_tag_*` / `am_group_*`，共 40 条）一个字都不动，旧界面还在用它们；0.8 的新命令
+   在这里**并列**加一份，命名一律 `am_shelf_*`。等前端切完（W5）再由下一批删旧的那 40 条。
+
+   这一层的纪律（照 `am_coll_list` 那批抄的）：
+   · **不写业务逻辑**：每个命令只做「解析入参 → 借锁 → 转调 core → （必要时）把 core 的
+     结构翻成前端 DTO」；
+   · 参数能空的必须显式 `Option<T>`：前端传 `undefined` 时 Tauri 会把整条命令的参数丢掉
+     （`app/src/data/source.ts:309` 有这条注释，踩过一次）；
+   · 所有 DTO 一律 `#[derive(Serialize)]` + `#[serde(rename_all = "camelCase")]`。 */
+
+use am_core::shelf::{ShelfKind, ShelfOpts, ShelfStore};
+use am_core::shelf_recount::RecountState;
+
+/// 侧栏一行 → 前端（`shelf` / `shelf` 的对象名沿用旧版的 `CollRow` 口径：camelCase）。
+type ShelfRowOut = am_core::shelf::ShelfRow;
+
+/// 出网前套用"计数是否可信"的判据（**AM081-510**）。
+///
+/// **规则只有一份**：这里**不重写** `item_cnt > 0 && cnt_at == 0` 那个条件，只调用
+/// [`am_core::shelf::ShelfRow::shown_count`] —— 否则同一行会出现"列表里 `…`、详情里
+/// `0`"，等于把 510 换个地方复发。
+///
+/// 成员型：`live_cnt` 取 `shown_count()`（陈旧/脏 → `None`，前端 `fmtCount` 出 `…`）。
+/// `rule` 型：不动（它的张数在 `rule_cnt`，前端 rule 行读的是 `ruleCnt`）。
+fn shelf_row_out(mut row: am_core::shelf::ShelfRow) -> ShelfRowOut {
+    if row.kind.has_items() {
+        row.live_cnt = row.shown_count();
+    }
+    row
+}
+
+/// 同上，批量版（列表命令用；避免每个调用点各写一遍 `.map`）。
+fn shelf_rows_out(rows: Vec<am_core::shelf::ShelfRow>) -> Vec<ShelfRowOut> {
+    rows.into_iter().map(shelf_row_out).collect()
+}
+
+/// 一页成员（`shelf_resolve::ShelfPage` 的 DTO：core 的结构不实现 Serialize —— 它是
+/// 内部结构，字段改动不该直接影响 IPC 合同）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShelfItemOut {
+    /// 占位时也可能有（gid 还在，只是解析不到素材）
+    gid: Option<i64>,
+    seq: i64,
+    added_at: i64,
+    /// `live` / `libGone` / `rowGone` / `fileGone`（文案 key，前端按它选提示）
+    state: &'static str,
+    name: String,
+    ext: String,
+    size: i64,
+    dir_path: String,
+    rel_dir: String,
+    w: Option<i32>,
+    h: Option<i32>,
+    mtime: i64,
+    hash: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShelfPageOut {
+    items: Vec<ShelfItemOut>,
+    next_cursor: Option<i64>,
+    /// 规则型（`kind='rule'`）的下一页游标（不透明字符串；成员型不输出该字段）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_rule_cursor: Option<String>,
+    total: i64,
+    live: Option<i64>,
+}
+
+impl From<am_core::shelf_resolve::ShelfPage> for ShelfPageOut {
+    fn from(p: am_core::shelf_resolve::ShelfPage) -> Self {
+        ShelfPageOut {
+            items: p
+                .items
+                .into_iter()
+                .map(|i| ShelfItemOut {
+                    gid: i.gid,
+                    seq: i.seq,
+                    added_at: i.added_at,
+                    state: i.state.as_str(),
+                    name: i.name,
+                    ext: i.ext,
+                    size: i.size,
+                    dir_path: i.dir_path,
+                    rel_dir: i.rel_dir,
+                    w: i.w,
+                    h: i.h,
+                    mtime: i.mtime,
+                    hash: i.hash,
+                })
+                .collect(),
+            next_cursor: p.next_cursor,
+            next_rule_cursor: p.next_rule_cursor,
+            total: p.total,
+            live: p.live,
+        }
+    }
+}
+
+/// 标签分组的一行（`shelf_groups::ShelfGroupRow` 的 DTO）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShelfGroupOut {
+    id: i64,
+    name: String,
+    color: Option<String>,
+    sort: i64,
+    created_at: i64,
+}
+
+/// 一张素材分别在哪些分类里（右键菜单 / 详情面板的"归类"区块）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AssetShelves {
+    gid: i64,
+    /// 标签名（含自动标签）
+    tags: Vec<String>,
+    /// 分组 / 快照名
+    groups: Vec<String>,
+}
+
+/// 对账进度（**一次只跑一批**，前端循环调，见 `shelf_recount` 的 D3 注释）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecountProgress {
+    shelf: i64,
+    processed: i64,
+    live: i64,
+    total: i64,
+    done: bool,
+}
+
+impl RecountProgress {
+    fn of(shelf: i64, st: &RecountState) -> Self {
+        RecountProgress {
+            shelf,
+            processed: st.processed,
+            live: st.live,
+            total: st.total,
+            done: st.done,
+        }
+    }
+}
+
+/// 修复报告（`shelf_recount::RepairReport` 的 DTO）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RepairOut {
+    hashed: i64,
+    rebound: i64,
+    rebound_by_triple: i64,
+    skipped_no_hash: i64,
+    skipped_ambiguous: i64,
+    batches: i64,
+}
+
+impl From<am_core::shelf_recount::RepairReport> for RepairOut {
+    fn from(r: am_core::shelf_recount::RepairReport) -> Self {
+        RepairOut {
+            hashed: r.hashed,
+            rebound: r.rebound,
+            rebound_by_triple: r.rebound_by_triple,
+            skipped_no_hash: r.skipped_no_hash,
+            skipped_ambiguous: r.skipped_ambiguous,
+            batches: r.batches,
+        }
+    }
+}
+
+/// 启动时归档旧数据的报告（`migrate_guard::MigrateReport` 的 DTO）。
+///
+/// `didArchive == false` + 两个空数组 = "这份库本来就是干净的，什么都没动"。
+/// 设置页拿它显示"旧数据被我挪到哪了"——**改名不是删除**，用户要能看见这一点。
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MigrateReportOut {
+    /// 被改名归档的文件（完整路径）
+    archived: Vec<String>,
+    /// 触发归档的旧表名
+    legacy: Vec<String>,
+    did_archive: bool,
+    /// 当前真正生效的数据目录（用户最想确认的就是这个）
+    data_dir: String,
+}
+
+/// 启动时的归档报告（只写一次；`am_data_report` 读它）。
+static MIGRATE_REPORT: OnceLock<am_core::migrate_guard::MigrateReport> = OnceLock::new();
+
+/// 对账的跨批状态（`am_shelf_recount` 是"调一次跑一批"，游标必须活在两次调用之间）。
+///
+/// 为什么放在壳层而不是 core：`RecountState` 的语义就是"调用方手里的进度"
+/// （见 `shelf_recount.rs` 的 D3），core 里没有也不该有全局状态。换分类 / 跑完就删。
+static RECOUNT_STATE: OnceLock<Mutex<HashMap<i64, RecountState>>> = OnceLock::new();
+
+fn recount_states() -> &'static Mutex<HashMap<i64, RecountState>> {
+    RECOUNT_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 分类类型参数：`None` / 空串 = 全部四种；认不出来的值**明确报错**（不静默当全部）。
+fn parse_kind(kind: Option<&str>) -> Result<Option<ShelfKind>, String> {
+    match kind.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) => ShelfKind::parse(s)
+            .map(Some)
+            .ok_or_else(|| format!("未知的分类类型：{s}（只有 group / snap / tag / rule）")),
+    }
+}
+
+/* ---- 分类本体 ---- */
+
 #[tauri::command]
-async fn am_snapshot_open(
+fn am_shelf_list(
+    kind: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<ShelfRowOut>, String> {
+    let k = parse_kind(kind.as_deref())?;
+    let a = lock(&state);
+    Ok(shelf_rows_out(ShelfStore::list(a.shelf_db(), k)?))
+}
+
+/// 新建分类。
+///
+/// `rule` 是**追加的可选参数**（不是改名）：`kind = 'rule'` 要求规则非空
+/// （`shelves` 的 CHECK 就是这么写的），所以"建一个自动标签"必须能把规则一起递进来。
+/// 前端不传它就等于"没有规则"，只有 `tag` / `group` / `snap` 能建成。
+#[tauri::command]
+fn am_shelf_create(
+    kind: String,
+    name: String,
+    color: Option<String>,
+    grp: Option<i64>,
+    rule: Option<am_core::reg::AutoRule>,
+    state: State<'_, AppState>,
+) -> Result<i64, String> {
+    let k = parse_kind(Some(&kind))?
+        .ok_or_else(|| "新建分类必须指定 kind（group / snap / tag / rule）".to_string())?;
+    let opts = ShelfOpts {
+        color: color.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()),
+        grp,
+        sort: 0,
+        rule,
+    };
+    let a = lock(&state);
+    ShelfStore::create(a.shelf_db(), k, &name, &opts)
+}
+
+#[tauri::command]
+fn am_shelf_rename(id: i64, name: String, state: State<'_, AppState>) -> Result<(), String> {
+    let a = lock(&state);
+    ShelfStore::rename(a.shelf_db(), id, &name)
+}
+
+/// 删一个分类。`backup = true` 时先把这一行（含成员）写成 JSON 存档再删
+/// （施工图 §9.2 R12 的撤销基础）。备份落在 `<数据目录>/backup/shelf-del-*.json`。
+#[tauri::command]
+fn am_shelf_delete(
+    id: i64,
+    backup: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let a = lock(&state);
+    let path = if backup.unwrap_or(true) {
+        Some(
+            am_core::shelf_reset::backup_dir(&a.data_dir)
+                .join(format!("shelf-del-{}-{}.json", id, db::now_ts())),
+        )
+    } else {
+        None
+    };
+    ShelfStore::delete(a.shelf_db(), id, path.as_deref())
+}
+
+#[tauri::command]
+fn am_shelf_set_color(
+    id: i64,
+    color: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let c = color.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+    let a = lock(&state);
+    ShelfStore::set_color(a.shelf_db(), id, c.as_deref())
+}
+
+#[tauri::command]
+fn am_shelf_set_group(
+    id: i64,
+    grp: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let a = lock(&state);
+    ShelfStore::set_group(a.shelf_db(), id, grp)
+}
+
+#[tauri::command]
+fn am_shelf_get_rule(
+    id: i64,
+    state: State<'_, AppState>,
+) -> Result<Option<am_core::reg::AutoRule>, String> {
+    let a = lock(&state);
+    ShelfStore::get_rule(a.shelf_db(), id)
+}
+
+#[tauri::command]
+fn am_shelf_set_rule(
+    id: i64,
+    rule: am_core::reg::AutoRule,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let a = lock(&state);
+    ShelfStore::set_rule(a.shelf_db(), id, &rule)
+}
+
+#[tauri::command]
+fn am_shelf_copy(
+    src: i64,
+    dst_kind: String,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<ShelfRowOut, String> {
+    let k = parse_kind(Some(&dst_kind))?
+        .ok_or_else(|| "复制到哪种分类？请指定 kind".to_string())?;
+    let a = lock(&state);
+    let new_id = ShelfStore::copy(a.shelf_db(), src, k, &name)?;
+    let row = ShelfStore::get(a.shelf_db(), new_id)?
+        .ok_or_else(|| "刚复制出来的分类又找不到了（并发删除？）".to_string())?;
+    Ok(shelf_row_out(row))
+}
+
+#[tauri::command]
+fn am_shelf_stats(
+    id: i64,
+    state: State<'_, AppState>,
+) -> Result<am_core::shelf_resolve::ShelfStats, String> {
+    let a = lock(&state);
+    let app: &App = &a;
+    am_core::shelf_resolve::stats(app.shelf_db(), app, id)
+}
+
+#[tauri::command]
+fn am_shelf_tag_tree(
+    state: State<'_, AppState>,
+) -> Result<am_core::shelf_groups::ShelfTagTree, String> {
+    let a = lock(&state);
+    /* 自动标签（`kind='rule'`）的命中数：新建 / 改规则后 `rule_cnt` 被置 NULL（脏），
+       超过 TTL 也视为过期。侧栏拉标签树前顺手算一次，行上的数字才是真数（不是 `…`）；
+       没有规则或全新鲜时只走一次轻量 COUNT，不扫素材表（AM081-532）。 */
+    am_core::shelf_rule::RuleQuery::refresh_stale(
+        a.shelf_db(),
+        &a.libs,
+        db::now_ts(),
+        am_core::shelf_rule::RULE_COUNT_TTL,
+    )?;
+    am_core::shelf_groups::tag_tree(a.shelf_db())
+}
+
+/* ---- 成员 ---- */
+
+#[tauri::command]
+fn am_shelf_items_page(
+    id: i64,
+    cursor: Option<i64>,
+    limit: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<ShelfPageOut, String> {
+    // 上限交给 core 的 `paging::clamp_limit`（前端传 100 万也不许一次全取）
+    let limit = limit.unwrap_or(200).clamp(1, 2000) as usize;
+    let a = lock(&state);
+    let app: &App = &a;
+    am_core::shelf_resolve::resolve_page(app.shelf_db(), app, id, cursor, limit)
+        .map(ShelfPageOut::from)
+}
+
+/// 规则型（`kind='rule'`）分类的一页命中（AM081-532）。
+///
+/// 规则没有成员表：按规则跨库现算，分页游标是不透明字符串（`rule_cursor`）。
+/// 前端 `ShelfView` 在 `kind === "rule"` 时走这条，其余 kind 仍走 `am_shelf_items_page`。
+#[tauri::command]
+fn am_shelf_rule_page(
+    id: i64,
+    cursor: Option<String>,
+    limit: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<ShelfPageOut, String> {
+    let limit = limit.unwrap_or(200).clamp(1, 2000) as usize;
+    let a = lock(&state);
+    let app: &App = &a;
+    am_core::shelf_resolve::resolve_rule_page(
+        app.shelf_db(),
+        &app.libs,
+        id,
+        cursor.as_deref(),
+        limit,
+    )
+    .map(ShelfPageOut::from)
+}
+
+#[tauri::command]
+fn am_shelf_items_add(
+    id: i64,
+    gids: Vec<i64>,
+    state: State<'_, AppState>,
+) -> Result<am_core::shelf::AddReport, String> {
+    let a = lock(&state);
+    let app: &App = &a;
+    ShelfStore::add_filtered(app.shelf_db(), app, id, &gids)
+}
+
+#[tauri::command]
+fn am_shelf_items_add_from_shelf(
+    dst: i64,
+    src: i64,
+    cap: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<am_core::shelf::AddReport, String> {
+    let a = lock(&state);
+    let app: &App = &a;
+    ShelfStore::add_from_shelf(app.shelf_db(), app, dst, src, cap.map(|c| c.max(1) as usize))
+}
+
+#[tauri::command]
+fn am_shelf_items_add_from_rule(
+    dst: i64,
+    rule_shelf: i64,
+    cap: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<am_core::shelf::AddReport, String> {
+    let a = lock(&state);
+    let app: &App = &a;
+    ShelfStore::add_from_rule(app.shelf_db(), app, dst, rule_shelf, cap.map(|c| c.max(1) as usize))
+}
+
+#[tauri::command]
+fn am_shelf_items_remove(
+    app: AppHandle,
+    id: i64,
+    gids: Vec<i64>,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let n = {
+        let a = lock(&state);
+        ShelfStore::remove_items(a.shelf_db(), id, &gids)?
+    };
+    /* AM081-529/530①：成员被移除后，**别的窗口**（板窗 Delete / 主窗分类视图）打开的
+       侧栏计数与分类视图都可能过期。`emit` 是广播口径（Tauri 2），主窗在
+       `App.tsx` 里监听 `shelf://changed` → 对账 + 刷侧栏 + 重载分类视图。
+       没有新增 IPC 命令，白名单不变。 */
+    if n > 0 {
+        let _ = app.emit(
+            "shelf://changed",
+            serde_json::json!({ "id": id, "removed": n }),
+        );
+    }
+    Ok(n)
+}
+
+#[tauri::command]
+fn am_shelves_of_asset(gid: i64, state: State<'_, AppState>) -> Result<Vec<ShelfRowOut>, String> {
+    let a = lock(&state);
+    Ok(shelf_rows_out(ShelfStore::of_asset(a.shelf_db(), gid)?))
+}
+
+/// 一批素材各自的归类（右键菜单一次查完；逐张查会变成 N 次 IPC + N 次 prepare）。
+#[tauri::command]
+fn am_shelves_of_assets(
+    gids: Vec<i64>,
+    state: State<'_, AppState>,
+) -> Result<Vec<AssetShelves>, String> {
+    let a = lock(&state);
+    let mut out: Vec<AssetShelves> = Vec::with_capacity(gids.len());
+    for gid in gids {
+        let rows = ShelfStore::of_asset(a.shelf_db(), gid)?;
+        let mut tags: Vec<String> = Vec::new();
+        let mut groups: Vec<String> = Vec::new();
+        for r in rows {
+            match r.kind {
+                ShelfKind::Tag | ShelfKind::Rule => tags.push(r.name),
+                ShelfKind::Group | ShelfKind::Snap => groups.push(r.name),
+            }
+        }
+        out.push(AssetShelves { gid, tags, groups });
+    }
+    Ok(out)
+}
+
+/// 这张素材命中了哪些自动标签（**按规则现算**，不是"它被手工加进了哪个"）。
+#[tauri::command]
+fn am_shelf_rules_for(gid: i64, state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let a = lock(&state);
+    let app: &App = &a;
+    am_core::shelf_rule::names_matching_gid(app.shelf_db(), &app.libs, gid)
+}
+
+/* ---- 标签分组 ---- */
+
+#[tauri::command]
+fn am_shelf_group_list(state: State<'_, AppState>) -> Result<Vec<ShelfGroupOut>, String> {
+    let a = lock(&state);
+    let rows = am_core::shelf_groups::ShelfGroups::list(a.shelf_db())?;
+    Ok(rows
+        .into_iter()
+        .map(|g| ShelfGroupOut {
+            id: g.id,
+            name: g.name,
+            color: g.color,
+            sort: g.sort,
+            created_at: g.created_at,
+        })
+        .collect())
+}
+
+#[tauri::command]
+fn am_shelf_group_new(name: String, state: State<'_, AppState>) -> Result<i64, String> {
+    let a = lock(&state);
+    am_core::shelf_groups::ShelfGroups::create(a.shelf_db(), &name, None)
+}
+
+#[tauri::command]
+fn am_shelf_group_rename(id: i64, name: String, state: State<'_, AppState>) -> Result<(), String> {
+    let a = lock(&state);
+    am_core::shelf_groups::ShelfGroups::rename(a.shelf_db(), id, &name)
+}
+
+#[tauri::command]
+fn am_shelf_group_set_color(
+    id: i64,
+    color: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let c = color.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+    let a = lock(&state);
+    am_core::shelf_groups::ShelfGroups::set_color(a.shelf_db(), id, c.as_deref())
+}
+
+#[tauri::command]
+fn am_shelf_group_delete(id: i64, state: State<'_, AppState>) -> Result<(), String> {
+    let a = lock(&state);
+    am_core::shelf_groups::ShelfGroups::delete(a.shelf_db(), id)
+}
+
+/* ---- 维护 / 破坏性 ---- */
+
+/// 对账：**一次只跑一批**（前端循环调用，直到 `done`）。
+///
+/// 游标活在 [`recount_states`] 里 —— 命令是无状态的，进度必须由壳层记住；
+/// 换一个分类不受影响，跑完（`done`）自动清掉。
+#[tauri::command]
+fn am_shelf_recount(
+    id: i64,
+    batch: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<RecountProgress, String> {
+    let n = batch.unwrap_or(2000).clamp(1, am_core::shelf_recount::BATCH_LIMIT as i64) as usize;
+    let a = lock(&state);
+    let app: &App = &a;
+    let mut st = {
+        let mut map = recount_states().lock().unwrap_or_else(|e| e.into_inner());
+        match map.remove(&id) {
+            // 上一次已经跑完 / 从没跑过 → 从头开始
+            None => am_core::shelf_recount::recount_begin(app.shelf_db(), id)?,
+            Some(s) if s.done => am_core::shelf_recount::recount_begin(app.shelf_db(), id)?,
+            Some(s) => s,
+        }
+    };
+    am_core::shelf_recount::recount_batch(app.shelf_db(), &app.libs, id, &mut st, n)?;
+    if !st.done {
+        // 没跑完 → 把游标放回去，下次接着走
+        let mut map = recount_states().lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(id, st.clone());
+    }
+    Ok(RecountProgress::of(id, &st))
+}
+
+/// 修复：补 hash + 用 hash / `(name,size,mtime)` 把失效的 gid 认回来（全部分类）。
+#[tauri::command]
+fn am_shelf_repair(
+    limit: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<RepairOut, String> {
+    let batch = limit.unwrap_or(am_core::shelf_recount::BATCH_LIMIT as i64).max(1) as usize;
+    let a = lock(&state);
+    let app: &App = &a;
+    am_core::shelf_recount::repair_all(app.shelf_db(), &app.libs, batch).map(RepairOut::from)
+}
+
+/// 清空壳：删掉"一个成员都没有"的分类（`kind <> 'rule'`，宽限 0 秒 —— 用户显式点的）。
+#[tauri::command]
+fn am_shelf_prune_empty(
+    dry_run: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<am_core::shelf_detach::PruneStat, String> {
+    let a = lock(&state);
+    am_core::shelf_detach::prune_empty(a.shelf_db(), 0, dry_run.unwrap_or(true))
+}
+
+/// 清无主占位（附录 A5）：默认**只预览**（`PruneOpts.dry_run` 的默认值就是 true）。
+#[tauri::command]
+fn am_shelf_prune_placeholders(
+    opts: am_core::shelf_detach::PruneOpts,
+    state: State<'_, AppState>,
+) -> Result<am_core::shelf_detach::PrunePreview, String> {
+    let a = lock(&state);
+    let app: &App = &a;
+    am_core::shelf_detach::prune_placeholders(app.shelf_db(), app, &opts)
+}
+
+/// 清空分类数据（power user 的"从头再来"）。`dry_run = true` 只算条数，一个字节都不写。
+#[tauri::command]
+fn am_shelf_maintenance_reset(
+    scope: am_core::shelf_reset::ResetScope,
+    dry_run: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<am_core::shelf_reset::ResetPlan, String> {
+    let dry = dry_run.unwrap_or(true);
+    /* 预览不动连接：dry-run 只读条数，卸载再重载纯属白折腾（而且界面会闪一下"没有库"）。 */
+    if dry {
+        let a = lock(&state);
+        let app: &App = &a;
+        return am_core::shelf_reset::reset(app.shelf_db(), app, &scope, true);
+    }
+
+    /* 真执行：**先把所有库连接摘掉**（照 `am_lib_remove` 的顺序）。
+       为什么必须：`reset` 要把每个 `lib.db` 移进回收站，而 `app.libs` 里的句柄正占着它 ——
+       Windows 上必然 `os error 32（另一个程序正在使用此文件）`。原来的代码没摘，
+       于是"事务已经把分类删完了、紧接着删文件失败"，用户看到报错、分类却已经没了。 */
+    let lib_ids: Vec<i64> = {
+        let a = lock(&state);
+        a.lib_ids()
+    };
+    {
+        let mut a = lock(&state);
+        for id in lib_ids {
+            a.unload_lib(id);
+        }
+    }
+
+    let out = {
+        let a = lock(&state);
+        let app: &App = &a;
+        am_core::shelf_reset::reset(app.shelf_db(), app, &scope, false)
+    };
+
+    /* **无论成功失败都要重读库列表**：失败时若停在"零个库"的状态，界面会以为库全丢了，
+       而用户真正该看到的是"操作失败、库还在"。 */
+    {
+        let mut a = lock(&state);
+        a.reload_libs();
+    }
+
+    let plan = out?;
+    /* 文件没能搬走的那些：**不当作失败**（行已经删了，回滚更难收拾），
+       但必须说清楚 —— 一行日志 + 返回值里带 `failed` 列表。 */
+    let mut stuck: Vec<String> = Vec::new();
+    stuck.extend(plan.lib_files.failed.iter().cloned());
+    stuck.extend(plan.marker_files.failed.iter().cloned());
+    stuck.extend(plan.thumb_dirs.failed.iter().cloned());
+    if !stuck.is_empty() {
+        let msg = format!(
+            "分类已清空，但 {} 个文件未能移入回收站（多半是被预览窗 / 缩略图占用）：{}",
+            stuck.len(),
+            stuck.join("；")
+        );
+        log_runtime_opt(&msg);
+        eprintln!("[AssetManager] {msg}");
+    }
+    // 主窗列表要立刻反映"分类没了"（与其它破坏性命令同一条刷新链路）
+    Ok(plan)
+}
+
+/// 从备份恢复（`path` 省略 = 用备份目录里**最新的一份**）。
+#[tauri::command]
+fn am_shelf_restore_backup(
+    path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<am_core::shelf_reset::RestoreReport, String> {
+    let a = lock(&state);
+    let target = match path.filter(|p| !p.trim().is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => am_core::shelf_reset::list_backups(&a.data_dir)
+            .into_iter()
+            .next()
+            .map(|e| PathBuf::from(e.path))
+            .ok_or_else(|| "备份目录里没有任何备份".to_string())?,
+    };
+    am_core::shelf_reset::restore_backup(a.shelf_db(), &target)
+}
+
+#[tauri::command]
+fn am_shelf_list_backups(
+    state: State<'_, AppState>,
+) -> Result<Vec<am_core::shelf_reset::BackupEntry>, String> {
+    let a = lock(&state);
+    Ok(am_core::shelf_reset::list_backups(&a.data_dir))
+}
+
+/* ---------------- 分类文件的导出 / 导入 / 合并（0.8，`core/src/shelf_io.rs`） ----------------
+
+   前身是 `am_snapshot_export` / `_import` / `_export_zip` / `_combine`（删于 W6）。
+   文件格式换成 `schema: 2`：条目是 `{gid, hash, name, size}` —— 身份是**素材 id**，
+   哈希只作辅助（施工图 §3.2：同内容两份副本必须是两个成员）。 */
+
+/// 导出一个分类为 JSON 清单。返回最终路径，取消 = None。
+///
+/// 前端 `source.shelfExportManifest(id)` 直接拿这个字符串去 toast（"已导出到 X"）。
+#[tauri::command]
+async fn am_shelf_export(
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<Option<String>, String> {
+    let (json, stem) = {
+        let a = lock(&state);
+        let app: &App = &a;
+        let row = am_core::shelf::ShelfStore::get(app.shelf_db(), id)?
+            .ok_or_else(|| format!("没有这个分类（#{id}），可能已被删除"))?;
+        let json = am_core::shelf_io::export_json(app.shelf_db(), app, id)?;
+        (json, am_core::pack::safe_file_stem(&row.name))
+    };
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("导出分类清单（只含成员清单，不含原图）")
+        .set_file_name(format!("{stem}.S-AssetManager"))
+        .add_filter("AssetManager 分类清单", &["S-AssetManager", "json"])
+        .save_file()
+        .await;
+    let Some(h) = picked else { return Ok(None) };
+    let path = h.path().to_path_buf();
+    std::fs::write(&path, json).map_err(|e| format!("写不了 {}：{e}", path.display()))?;
+    log_runtime_opt(&format!("shelf export id={id} -> {}", path.display()));
+    Ok(Some(path.to_string_lossy().to_string()))
+}
+
+/// 导出"原图打包"：**0.8 不提供**，恒返回 `null`。
+///
+/// 保留命令而不是删掉：前端已经有一处调用点（`source.shelfExportZip`），
+/// 让它拿到 `null` 后把入口藏起来，比"命令不存在 → 运行时报错"干净。
+/// 为什么不做：素材基本是已压过的图片，deflate 几乎不省体积却要重读几百 MB，
+/// 而 zip32 的 4 GB / 6.5 万条上限会引出"分包"这套交互（理由详见 `shelf_io` 头注释）。
+#[tauri::command]
+fn am_shelf_export_zip(
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<Option<Vec<u8>>, String> {
+    let a = lock(&state);
+    Ok(am_core::shelf_io::export_zip(a.shelf_db(), id))
+}
+
+/// 导入一份分类清单（或先 dry-run 预览）。
+///
+/// `json = None` → 弹文件选择框读一份（界面上"导入分类"就是这个路径）；
+/// 给了 `json` → 直接用它（测试 / CLI / 预览后确认这两步复用同一个命令）。
+/// `dry_run = true` 只算不写：返回的 `ImportReport` 就是预览
+///（新增 N / 并入 M / 跳过 K / 会改名成什么）。
+#[tauri::command]
+async fn am_shelf_import(
+    state: State<'_, AppState>,
+    json: Option<String>,
+    dry_run: bool,
+) -> Result<Option<am_core::shelf_io::ImportReport>, String> {
+    let text = match json {
+        Some(t) => t,
+        None => {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title("导入分类清单")
+                /* 新后缀优先，老文件（.json）继续认：用户手里还留着一堆导出文件 */
+                .add_filter("AssetManager 分类清单", &["S-AssetManager", "json"])
+                .pick_file()
+                .await;
+            let Some(h) = picked else { return Ok(None) };
+            read_import_text(h.path())?
+        }
+    };
+    let a = lock(&state);
+    let app: &App = &a;
+    let r = am_core::shelf_io::import_json(app.shelf_db(), app, &text, dry_run)?;
+    log_runtime_opt(&format!(
+        "shelf import dry_run={dry_run} {}：新增 {} / 已有 {} / 跳过 {}",
+        r.name, r.inserted, r.existed, r.dropped
+    ));
+    Ok(Some(r))
+}
+
+/// 合并 / 交集 / 差集：任意 kind 的多个分类 → 一份**新的** `kind='snap'` 分类。
+///
+/// 返回新分类 id（前端拿它去刷新侧栏 / 直接打开）。
+#[tauri::command]
+fn am_shelf_combine(
+    ids: Vec<i64>,
+    name: String,
+    mode: String,
+    state: State<'_, AppState>,
+) -> Result<i64, String> {
+    let a = lock(&state);
+    let app: &App = &a;
+    am_core::shelf_io::combine(app.shelf_db(), app, &ids, &name, &mode)
+}
+
+/// 移库前先看条数（确认框里那几行）。
+#[tauri::command]
+fn am_lib_remove_plan(
+    lib_id: i64,
+    state: State<'_, AppState>,
+) -> Result<am_core::lib_remove::LibRemovePreview, String> {
+    let a = lock(&state);
+    let app: &App = &a;
+    am_core::lib_remove::lib_remove_dry_run(app.shelf_db(), app, lib_id)
+}
+
+/// 移库（真执行）。**先把库从内存里摘掉**再动手：`lib.db` 被自己的句柄占着时搬不动
+/// （Windows 的文件锁），这是 `lib_remove` 头注释里点明的调用前提。
+#[tauri::command]
+fn am_lib_remove(
+    lib_id: i64,
+    plan: am_core::lib_remove::LibRemovePlan,
+    state: State<'_, AppState>,
+) -> Result<am_core::lib_remove::LibRemoveReport, String> {
+    let (rep, root) = {
+        let mut a = lock(&state);
+        let root = a
+            .libs
+            .iter()
+            .find(|l| l.id == lib_id)
+            .map(|l| l.root.clone())
+            .unwrap_or_default();
+        a.unload_lib(lib_id);
+        let app: &App = &a;
+        let rep = am_core::lib_remove::lib_remove(app.shelf_db(), app, lib_id, &plan)?;
+        (rep, root)
+    };
+    {
+        let mut a = lock(&state);
+        a.reload_libs();
+        if a.current == Some(lib_id) {
+            a.current = a.libs.first().map(|l| l.id);
+        }
+    }
+    log_runtime_opt(&format!(
+        "lib_remove #{lib_id}（{root}）：摘分类 {} 条 / 素材进回收站 {} 个 / 索引删除={}",
+        rep.members_detached, rep.files_trashed, rep.index_deleted
+    ));
+    Ok(rep)
+}
+
+/// 启动时的旧数据归档报告（设置页"旧数据被我挪到哪了"）。
+#[tauri::command]
+fn am_data_report(state: State<'_, AppState>) -> Result<MigrateReportOut, String> {
+    let dir = {
+        let a = lock(&state);
+        a.data_dir.to_string_lossy().to_string()
+    };
+    let rep = MIGRATE_REPORT.get().cloned().unwrap_or_default();
+    Ok(MigrateReportOut {
+        archived: rep
+            .archived
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect(),
+        legacy: rep.legacy.clone(),
+        did_archive: rep.did_archive(),
+        data_dir: dir,
+    })
+}
+
+/* ---- 板 ---- */
+
+/// 开板时最多铺多少张（与 `am_coll_open` 的口径一致：先铺一屏的量，多的提示"还有更多"）。
+const SHELF_OPEN_LIMIT: usize = 400;
+
+/// 打开一个分类的灵感板（board key = `shelf:<id>`）。
+///
+/// 与 `am_coll_open` 的差别只有"成员从哪来"：这边走 0.8 的 `shelf_resolve`
+/// （规则型走 `shelf_rule`），板**本身**的摆位 / 标注 / 便签 / 连线全是既有那一套，
+/// 一行都没改。
+#[tauri::command]
+async fn am_shelf_open(
     app: AppHandle,
     state: State<'_, AppState>,
-    snapshot: i64,
+    id: i64,
 ) -> Result<usize, String> {
-    let (row, res) = {
-        let a = lock(&state);
-        (
-            a.snapshot_get(snapshot)?,
-            a.snapshot_resolve(snapshot)?,
-        )
-    };
-    let row = row.ok_or_else(|| "这个快照已经不在了".to_string())?;
-    let mut items: Vec<BoardItem> = Vec::with_capacity(res.items.len());
-    for it in &res.items {
-        let Some(g) = it.gid else { continue };
-        items.push(board_item(
-            g,
-            it.mtime,
-            it.w.unwrap_or(0).max(0) as u32,
-            it.h.unwrap_or(0).max(0) as u32,
-            it.name.clone(),
-            it.path.clone(),
-        ));
+    /// 上板前的原始条目（`px` 要等总张数确定后才能选档，所以先攒着）
+    struct Raw {
+        gid: i64,
+        mtime: i64,
+        w: u32,
+        h: u32,
+        name: String,
+        path: String,
     }
+    let (row, items, total) = {
+        let a = lock(&state);
+        let app_ref: &App = &a;
+        let row = ShelfStore::get(app_ref.shelf_db(), id)?
+            .ok_or_else(|| "这个分类已经不在了".to_string())?;
+        /* AM081-530②：打开这块板时清掉这个分类对应板上的孤儿摆位行
+           （成员已不在 `shelf_items` 里）。只动 `shelf:<id>` 与旧 `snap:/coll:/tag:`
+           形态的本分类 key；别的板一行不碰；规则型跳过。 */
+        let pruned = ShelfStore::prune_board_orphans(app_ref.shelf_db(), id)?;
+        if pruned > 0 {
+            log_runtime_opt(&format!("shelf_open #{id} prune board_items {pruned}"));
+        }
+        let mut raw: Vec<Raw> = Vec::new();
+        let total;
+        if row.kind.has_items() {
+            let page = am_core::shelf_resolve::resolve_page(
+                app_ref.shelf_db(),
+                app_ref,
+                id,
+                None,
+                SHELF_OPEN_LIMIT,
+            )?;
+            total = page.total;
+            for it in &page.items {
+                // 占位（灰卡）不上板：板上没有文件可画，塞进去只会是一堆空白框
+                let Some(g) = it.gid else { continue };
+                if it.state.is_placeholder() {
+                    continue;
+                }
+                raw.push(Raw {
+                    gid: g,
+                    mtime: it.mtime,
+                    w: it.w.unwrap_or(0).max(0) as u32,
+                    h: it.h.unwrap_or(0).max(0) as u32,
+                    name: it.name.clone(),
+                    path: join_dir_name(&it.dir_path, &it.name),
+                });
+            }
+        } else {
+            // 规则型：命中集不落库，逐库查一页拼起来（跨库天然支持）
+            let rule = row
+                .rule_json
+                .as_deref()
+                .and_then(am_core::reg::parse_rule)
+                .ok_or_else(|| format!("「{}」的规则读不出来", row.name))?;
+            for lib in &app_ref.libs {
+                if raw.len() >= SHELF_OPEN_LIMIT {
+                    break;
+                }
+                let left = SHELF_OPEN_LIMIT - raw.len();
+                for hit in am_core::shelf_rule::RuleQuery::page(&lib.conn, &rule, None, left)? {
+                    let path = join_dir_name(&hit.dir_path, &hit.name);
+                    raw.push(Raw {
+                        gid: am_core::gid(lib.id, hit.id),
+                        mtime: hit.mtime,
+                        w: hit.w.unwrap_or(0).max(0) as u32,
+                        h: hit.h.unwrap_or(0).max(0) as u32,
+                        name: hit.name,
+                        path,
+                    });
+                }
+            }
+            // 规则的总数由 `refresh_counts` 维护（D1）；没算过就按这次查到的算
+            total = row.rule_cnt.unwrap_or(raw.len() as i64);
+        }
+        let px = board_px_for(raw.len());
+        let items: Vec<BoardItem> = raw
+            .into_iter()
+            .map(|r| board_item(r.gid, r.mtime, r.w, r.h, r.name, r.path, px))
+            .collect();
+        (row, items, total)
+    };
     let shown = items.len();
-    let title = format!("灵感板 · 快照 {}", row.name);
+    let title = format!("灵感板 · {}", row.name);
+    let key = format!("shelf:{id}");
     let boot = serde_json::json!({
-        /* 摆位的键：与 spawn_board 的 key 同源，改一处必须改两处 */
-        "board": format!("snap:{snapshot}"),
-        "snapshot": { "id": snapshot, "name": row.name },
+        "board": key,
+        "shelf": { "id": id, "kind": row.kind.as_str(), "name": row.name },
         "title": title,
         "items": items,
-        "more": false,
-        "total": res.items.len(),
-        "missing": res.missing,
+        "more": total > shown as i64,
+        "total": total,
     });
-    spawn_board(&app, &format!("snap:{snapshot}"), &title, boot)?;
-    log_runtime_opt(&format!("snapshot board id={snapshot} items={shown} missing={}", res.missing));
+    spawn_board(&app, &key, &title, boot)?;
     Ok(shown)
 }
 
-/// 快照板里的 Ctrl+V：剪贴板图片存进截图目录、入库、**加进这个快照**，再贴到板上。
-#[tauri::command]
-async fn am_snapshot_paste(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    snapshot: i64,
-) -> Result<BoardItem, String> {
-    paste_into(&app, &state, PasteSink::Snapshot(snapshot)).await
+/// 目录 + 文件名的绝对路径（`dir` 可能带或不带尾分隔符；空目录就原样返回名字）。
+///
+/// 为什么不用 `am_core::join_path`：那是 core 内部的私有函数（`lib.rs:3154`），
+/// 壳层拿不到；这里只是拼一个给人看的路径，不值得把它 pub 出来。
+fn join_dir_name(dir: &str, name: &str) -> String {
+    let d = dir.trim_end_matches(['/', '\\']);
+    if d.is_empty() {
+        return name.to_string();
+    }
+    format!("{d}\\{name}")
 }
 
-/// 分组板里的 Ctrl+V：同样存盘入库，然后**加进这个分组**（只建关联，文件不动）。
+/// 分类板里的 Ctrl+V：存盘入库 → 加进这个分类（只建关联，原文件不动）。
+///
+/// 为什么不复用 `paste_into`：那个函数的目标类型是 `PasteSink`（tag / snap / coll），
+/// 给它加第四个分支就要改动三条既有入口的匹配与文案 —— 而这一批的纪律是"只加不删"。
+/// 这里走同一批**既有辅助**（`save_clip_png` / `refresh_dirs` / `remember_shot_dir` /
+/// `board_item`），只是最后一步换成 `ShelfStore::add_filtered`。
 #[tauri::command]
-async fn am_coll_paste(
+async fn am_shelf_paste(
     app: AppHandle,
     state: State<'_, AppState>,
-    coll: i64,
+    id: i64,
 ) -> Result<BoardItem, String> {
-    paste_into(&app, &state, PasteSink::Coll(coll)).await
+    // 落点 = 当前库根（与标签板同口径：粘进来的图必须落在能查到的库里）
+    let dir: PathBuf = {
+        let a = lock(&state);
+        a.current_lib_id()
+            .and_then(|i| a.lib_root(i).ok())
+            .map(PathBuf::from)
+    }
+    .unwrap_or_else(shot_dir);
+    let (target, cw, ch) = save_clip_png(&dir)?;
+    let saved = target.to_string_lossy().to_string();
+
+    {
+        let mut a = lock(&state);
+        if a.lib_for_path(&saved).is_some() {
+            let mut set: HashSet<PathBuf> = HashSet::new();
+            set.insert(dir.clone());
+            refresh_dirs(&mut a, &set);
+        } else {
+            drop(a);
+            remember_shot_dir(&app);
+        }
+    }
+
+    let (lib_id, local) = {
+        let a = lock(&state);
+        let lib_id = a.lib_for_path(&saved).ok_or_else(|| {
+            format!("图片已存到 {saved}，但它所在的目录没能加入素材库，所以这次没进分类")
+        })?;
+        let local = db::asset_id_by_path(a.conn_for_path(&saved)?, &saved)?.ok_or_else(|| {
+            format!("图片已存到 {saved}，但索引里还没找到它 —— 稍等一下再按一次 Ctrl+V")
+        })?;
+        (lib_id, local)
+    };
+    let g = am_core::gid(lib_id, local);
+
+    let added = {
+        let a = lock(&state);
+        let app_ref: &App = &a;
+        ShelfStore::add_filtered(app_ref.shelf_db(), app_ref, id, &[g])?
+    };
+    if added.inserted == 0 {
+        return Err(format!(
+            "图片已存到 {saved}，但这次没能加进「{}」",
+            added.shelf.name
+        ));
+    }
+    let asset = {
+        let a = lock(&state);
+        a.asset(g)?
+    }
+    .ok_or_else(|| "素材刚入库就又找不到了，请重试".to_string())?;
+    if let Some(parent) = target.parent() {
+        let _ = app.emit("fs://changed", vec![parent.to_string_lossy().to_string()]);
+    }
+    log_runtime_opt(&format!(
+        "shelf paste shelf={id} -> {saved}（新增关联 1 条）"
+    ));
+    Ok(board_item(
+        g,
+        asset.mtime,
+        asset.width.unwrap_or(cw as i64).max(0) as u32,
+        asset.height.unwrap_or(ch as i64).max(0) as u32,
+        asset.name.clone(),
+        asset.path.clone(),
+        1024,
+    ))
 }
 
 /// 记一行运行时日志（没有日志目录时什么都不做）
@@ -6235,6 +7605,45 @@ struct UiPrefs {
     /// 它们的 localStorage 不保证和主窗同分区（见 Peek.tsx 的 bootData 注释）。
     #[serde(default, rename = "shadowColor")]
     shadow_color: Option<String>,
+    /// 贴图默认尺寸（owner 2026-12-11）：
+    /// `"original"` = 按图像素 1:1（**默认**）；`"fixed"` = 固定长边（0.7.0 及以前的行为）。
+    ///
+    /// 为什么存后端而不是只存 localStorage：贴图窗是独立 webview，`spawn_peek` 建窗
+    /// 那一刻就要读它，而那一刻前端的 localStorage 不保证已经写好。
+    ///
+    /// `deserialize_with` 而不是裸 `String`：手改的 json 里写个 `null` 会让**整份偏好**
+    /// 解析失败（连"关闭到托盘"一起回默认），代价太大 —— 见 `de_peek_size`。
+    #[serde(
+        default = "default_peek_size",
+        rename = "peekSize",
+        deserialize_with = "de_peek_size"
+    )]
+    peek_size: String,
+}
+
+/// 贴图尺寸的**产品默认值**：原尺寸（owner 2026-12-11）。
+fn default_peek_size() -> String {
+    "original".to_string()
+}
+
+/// 只认 `"fixed"`，其余一律 `"original"`。
+///
+/// 为什么这么保守：`"fixed"` 是"小图"，判错的代价是贴图变巨窗 / 拖不动；
+/// 反过来判成 `"original"` 最坏只是"图比预期大"。所以白名单只放一个值。
+fn normalize_peek_size(v: &str) -> &'static str {
+    if v.trim().eq_ignore_ascii_case("fixed") {
+        "fixed"
+    } else {
+        "original"
+    }
+}
+
+/// 反序列化时就把脏值收敛掉：`null` / 数字 / 大小写混杂都能进，最终只会是
+/// `"original"` 或 `"fixed"`（理由见 `normalize_peek_size`）。
+fn de_peek_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    let s = v.as_ref().and_then(|x| x.as_str()).unwrap_or("");
+    Ok(normalize_peek_size(s).to_string())
 }
 
 /// 只接受 `#RRGGBB`（大小写都行）或空 = 跟随主题，避免把脏字符串写进 CSS 变量。
@@ -6265,6 +7674,7 @@ impl Default for UiPrefs {
             ui_scale: None,
             trash_retention_days: default_trash_days(),
             shadow_color: None,
+            peek_size: default_peek_size(),
         }
     }
 }
@@ -6296,6 +7706,8 @@ fn am_ui_prefs_set(app: AppHandle, mut prefs: UiPrefs) -> Result<(), String> {
     /* 前端只给白名单色（主题紫 / 黑 / 白 / 灰），这里再挡一道：
        脏值一律当「跟随主题」，绝不把任意字符串拼进 CSS。 */
     prefs.shadow_color = normalize_shadow_hex(prefs.shadow_color.as_deref());
+    /* 贴图尺寸同样只留白名单值：`"fixed"` 或者 `"original"`，别把脏字符串写进存档 */
+    prefs.peek_size = normalize_peek_size(&prefs.peek_size).to_string();
     let p = ui_prefs_path(&app);
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -8936,7 +10348,8 @@ async fn am_snip_finish(
             let sink = if key.is_empty() {
                 None
             } else {
-                board_sink_of_key(&key)
+                let a = lock(&st);
+                board_sink_of_key(&a, &key)
             };
             let Some(sink) = sink else {
                 let msg = if key.is_empty() {
@@ -9510,16 +10923,42 @@ impl Drop for SnipBusyGuard {
     }
 }
 
+/// 从注册表里挑出"这次按下的键"对应的动作。**纯函数，可单测。**
+///
+/// ★ 0.7.0 修的核心：**必须按 accelerator 语义比，不能按字符串比。**
+/// 表里存的是前端写的原样字符串（`Ctrl+K`），而运行时分发拿到的是插件规范化之后的
+/// `control+KeyK` —— `eq_ignore_ascii_case` 永远不相等，于是**所有带修饰键的热键
+/// 全部失效**（Ctrl+K / Alt+F3 / Shift+F3），只有 `F1/F2/F3` 这种裸键能匹配。
+/// 2026-12-12 真机日志：`hotkey control+KeyK -> 没有对应动作（表里没有）`。
+///
+/// 先走字符串快路径（裸键、用户写法恰好一致的常见情形），再退一步把两边都 parse
+/// 成 `Shortcut` 比 —— 这样 `Ctrl+K` / `ctrl+k` / `Control+K` 都能对上同一个动作。
+fn pick_hotkey_action(slot: &[(String, String)], accel: &str) -> Option<String> {
+    let want = accel
+        .parse::<tauri_plugin_global_shortcut::Shortcut>()
+        .ok();
+    slot.iter()
+        .find(|(a, _)| {
+            a.eq_ignore_ascii_case(accel)
+                || match &want {
+                    Some(w) => a
+                        .parse::<tauri_plugin_global_shortcut::Shortcut>()
+                        .map(|s| s == *w)
+                        .unwrap_or(false),
+                    None => false,
+                }
+        })
+        .map(|(_, b)| b.clone())
+}
+
 fn dispatch_hotkey(app: &AppHandle, accel: &str) {
     if let Some(d) = LOG_DIR.get() {
         log_runtime(d, &format!("hotkey fired {accel}"));
     }
-    let action = hotkey_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(a, _)| a.eq_ignore_ascii_case(accel))
-        .map(|(_, b)| b.clone());
+    let action = {
+        let slot = hotkey_slot().lock().unwrap_or_else(|e| e.into_inner());
+        pick_hotkey_action(&slot, accel)
+    };
     let Some(action) = action else {
         if let Some(d) = LOG_DIR.get() {
             log_runtime(d, &format!("hotkey {accel} -> 没有对应动作（表里没有）"));
@@ -9550,6 +10989,8 @@ fn dispatch_hotkey(app: &AppHandle, accel: &str) {
                 toggle_main_window(&app);
                 Ok(())
             }
+            /* Ctrl+K（默认）：全局命令面板。**不需要主窗在前台** —— 这正是它存在的理由。 */
+            "palette" => palette_show(&app, true),
             _ => Ok(()),
         };
         if let Err(e) = r {
@@ -9587,8 +11028,8 @@ fn register_hotkeys(app: &AppHandle, list: Vec<(String, String)>) -> Result<Vec<
         .map(|(a, b)| (a.trim().to_string(), b.clone()))
         .filter(|(a, _)| !a.is_empty())
         .collect();
-    /* F2 = 主界面开关，**固定键**：设置面板只改截图 / 贴图 / 组合 / 交替这五个，
-       所以在这里补进表。
+    /* F2 = 主界面开关，**固定键**：设置面板只改截图 / 贴图 / 组合 / 交替 / 命令面板
+       这几个（0.7.0 加了 palette），所以在这里补进表。
        它和 F1/F3 共用同一套注册 / 分发（`dispatch_hotkey`），注销也一起走。
        用户如果已经把某个动作手动指到 F2，则以用户的为准，不抢。 */
     if !want.iter().any(|(a, _)| a.eq_ignore_ascii_case("F2")) {
@@ -9665,23 +11106,34 @@ fn serve_media(req_path: &str) -> Response<Vec<u8>> {
    为什么不用 `tauri-plugin-single-instance`：它要多引一个 crate（本地 registry 没有缓存，
    得联网拉），而这里要的只是「别起第二个」+「递个路径」。十几个 syscall，零依赖。 */
 
-/// 把已经在跑的那个主窗拉到前台。返回 false 表示没找到窗（已弹提示）。
+/// 把已经在跑的那个主窗拉到前台。返回 false 表示没找到窗。
+///
+/// **0.7.0 起不再弹「已经在运行」的对话框**（owner 2026-12-11：再点一次 exe 就该
+/// 直接看到主界面）。原来的实现有两处硬伤，叠在一起就是那张弹窗：
+/// ① 只认 `IsWindowVisible` —— 用户把主窗收进托盘（`hide()`）后，窗口还在、标题还在，
+///    但不可见 → 枚举不到 → 走"找不到窗"分支；
+/// ② 只找一次。首实例刚启动、窗口还没建出来时，第二个进程正好在这一瞬间枚举，
+///    也是空手而归。
+/// 现在：**不看可见性**（隐藏/最小化都算找到），并且**重试 ~2.5 秒**（50ms × 50）。
+/// 首实例那边同时收到了 `SetEvent`（`claim` 里发的），会自己 `show + focus`；
+/// 这里只是"保险丝"，两条路谁先到都不冲突。真的等满 2.5 秒还没有窗，就静默退出并记日志 ——
+/// 弹一个只有"确定"的框对用户没有任何帮助。
 #[cfg(windows)]
 fn focus_running_window() -> bool {
     type Hwnd = isize;
     extern "system" {
         fn EnumWindows(cb: extern "system" fn(Hwnd, isize) -> i32, l: isize) -> i32;
-        fn IsWindowVisible(h: Hwnd) -> i32;
         fn GetWindowTextW(h: Hwnd, buf: *mut u16, max: i32) -> i32;
+        /* 和 `snip_native.rs` 那条保持同一签名（isize）—— 两处声明不一致会报
+           `redeclared with a different signature`。 */
+        fn GetWindowLongW(h: Hwnd, idx: i32) -> isize;
         fn ShowWindow(h: Hwnd, cmd: i32) -> i32;
         fn SetForegroundWindow(h: Hwnd) -> i32;
-        fn MessageBoxW(h: Hwnd, text: *const u16, cap: *const u16, ty: u32) -> i32;
     }
+    /// 一次枚举的落点：`(hwnd, 是否是工具窗)`。工具窗（启动页 / 板窗）排后面。
+    type Hit = (Hwnd, bool);
     extern "system" fn pick(hwnd: Hwnd, lparam: isize) -> i32 {
         unsafe {
-            if IsWindowVisible(hwnd) == 0 {
-                return 1;
-            }
             let mut buf = [0u16; 256];
             let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
             if n <= 0 {
@@ -9690,31 +11142,50 @@ fn focus_running_window() -> bool {
             // 主窗标题是「AssetManager — <当前目录>」；贴图窗没有标题，板窗是「灵感板…」，
             // 所以按前缀认主窗是安全的
             let title = String::from_utf16_lossy(&buf[..n as usize]);
-            if title.starts_with("AssetManager") {
-                *(lparam as *mut Hwnd) = hwnd;
-                return 0; // 找到即停止枚举
+            if !title.starts_with("AssetManager") {
+                return 1;
+            }
+            const GWL_EXSTYLE: i32 = -20;
+            const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+            let tool = GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW != 0;
+            let out = lparam as *mut Hit;
+            /* 非工具窗（真主窗）优先：先到的工具窗不覆盖它，真主窗到了才覆盖工具窗 */
+            if (*out).0 == 0 || ((*out).1 && !tool) {
+                *out = (hwnd, tool);
+            }
+            if !tool {
+                return 0; // 真主窗：找到即停止枚举
             }
             1
         }
     }
-    unsafe {
-        let mut found: Hwnd = 0;
-        EnumWindows(pick, &mut found as *mut Hwnd as isize);
-        if found == 0 {
-            let text: Vec<u16> =
-                "AssetManager 已经在运行。\r\n\r\n请从任务栏切换过去 —— 同一份索引不能两个进程同时写。\0"
-                    .encode_utf16()
-                    .collect();
-            let cap: Vec<u16> = "AssetManager\0".encode_utf16().collect();
-            const MB_ICONINFORMATION: u32 = 0x40;
-            MessageBoxW(0, text.as_ptr(), cap.as_ptr(), MB_ICONINFORMATION);
-            return false;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    for attempt in 0..50 {
+        let mut hit: Hit = (0, true);
+        unsafe {
+            EnumWindows(pick, &mut hit as *mut Hit as isize);
         }
-        const SW_RESTORE: i32 = 9;
-        ShowWindow(found, SW_RESTORE);
-        SetForegroundWindow(found);
-        true
+        if hit.0 != 0 {
+            unsafe {
+                /* 先 SW_SHOW：收进托盘的窗口是 `hide()` 掉的，`SW_RESTORE` 对"隐藏"的
+                   窗口虽然也会显示，但先显式 SHOW 一次在真机上更稳（有些 shell 扩展
+                   会把隐藏窗的 restore 吞掉）。再 SW_RESTORE 处理最小化。 */
+                ShowWindow(hit.0, SW_SHOW);
+                ShowWindow(hit.0, SW_RESTORE);
+                SetForegroundWindow(hit.0);
+            }
+            if let Some(d) = LOG_DIR.get() {
+                log_runtime(d, &format!("second instance -> focus hwnd={} attempt={attempt}", hit.0));
+            }
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    if let Some(d) = LOG_DIR.get() {
+        log_runtime(d, "second instance -> 2.5s 内没找到主窗（首实例可能还在启动），静默退出");
+    }
+    false
 }
 
 #[cfg(not(windows))]
@@ -9727,8 +11198,20 @@ fn focus_running_window() -> bool {
    → 启动页关闭 → 其余库继续在后台扫，进度走既有的 `scan://progress`。
    没有库 / 首次启动不扫，直接进主界面；「启动时最小化」下不建也不显示启动页。 */
 
-/// 启动页最短显示时长（从窗口真正 show 出来算，照 FontManager）
+/// 启动页最短显示时长（从窗口真正 show 出来算）。
+///
+/// **1500ms**：owner 2026-12-11 定案（「启动页 1.5 秒最短显示还是一样保持不变」）。
+/// 中途试过 600ms + "等到前端首帧或 1200ms 上限"那一套，被 owner 推翻 —— 现在就是
+/// 一条简单的下限，没有第二个条件。
+///
+/// **这 1.5 秒不是"等扫描"**：增量扫描只要 1–6ms（`splash done … 1ms`），
+/// 这段纯粹是给用户看的一段过场。
 const SPLASH_MIN_SHOW: Duration = Duration::from_millis(1500);
+/// 启动已经慢到把 `SPLASH_MIN_SHOW` 盖过去多少，才值得往日志里记一行。
+///
+/// 只在"启动本来就慢"（下限根本不是决定因素）时记：正常启动睡满就走，一行都不写 ——
+/// 否则每次开机都往 `runtime.log` 里加一条噪音。
+const SPLASH_SLOW_MARGIN: Duration = Duration::from_millis(300);
 /// 前端 `finished` 后淡出 120ms，这里留余量再关窗
 const SPLASH_CLOSE_DELAY: Duration = Duration::from_millis(400);
 /// 每个库每轮增量扫描的目录配额（与原启动增量扫描一致）
@@ -9767,7 +11250,9 @@ fn build_splash(app: &AppHandle, cdp: bool) -> Result<(), String> {
     if let Some(d) = webview_data_dir() {
         b = b.data_directory(d);
     }
+    log_runtime_opt("splash build begin");
     let w = b.build().map_err(|e| e.to_string())?;
+    log_runtime_opt("splash build ok");
     w.show().map_err(|e| e.to_string())?;
     let _ = w.set_focus();
     splash_update(|s| s.shown_at = Some(std::time::Instant::now()));
@@ -9791,13 +11276,20 @@ fn show_main_once(app: &AppHandle, log_dir: &Path, tag: &str) {
 }
 
 /// 补足启动页最短显示（从窗口 show 那一刻算；窗口没建出来就直接返回）。
+///
+/// 就是一条下限：不足 `SPLASH_MIN_SHOW` 就睡差额，够了立刻走。**没有第二个条件** ——
+/// owner 2026-12-11 明确要 1.5 秒保持不变，所以"等前端首帧 / 1200ms 上限"那套已撤掉。
 fn wait_splash_min() {
-    let shown = splash_lock().shown_at;
-    if let Some(t) = shown {
-        let elapsed = t.elapsed();
-        if elapsed < SPLASH_MIN_SHOW {
-            std::thread::sleep(SPLASH_MIN_SHOW - elapsed);
-        }
+    let Some(t) = splash_lock().shown_at else { return };
+    let elapsed = t.elapsed();
+    if elapsed < SPLASH_MIN_SHOW {
+        std::thread::sleep(SPLASH_MIN_SHOW - elapsed);
+    } else if elapsed >= SPLASH_MIN_SHOW + SPLASH_SLOW_MARGIN {
+        /* 走到这里说明"启动本来就慢"（扫描+建窗已经超过 1.5s），下限根本没起作用。
+           这一行是留给"启动慢在哪"的现场：正常启动不会打印，不会变成每次开机的噪音。 */
+        log_runtime_opt(&format!(
+            "splash slow: elapsed={elapsed:?}（已超过 {SPLASH_MIN_SHOW:?} 下限）"
+        ));
     }
 }
 
@@ -9887,7 +11379,7 @@ fn startup_scan_and_splash(app: AppHandle, data: PathBuf, start_hidden: bool, lo
         log_runtime(&log_dir, "splash done lib=(none)");
     }
 
-    /* 交接：当前库扫完 + 启动页显示满 1.5s → 主界面。
+    /* 交接：当前库扫完 + 启动页显示满 1500ms → 主界面。
        启动页先置 finished 让前端开始淡出，主窗随后 show（两者重叠 120ms，
        不会出现「中间一帧两个都黑」）。 */
     if !start_hidden {
@@ -9996,6 +11488,92 @@ fn spawn_splash_watchdog(app: AppHandle, log_dir: PathBuf, start_hidden: bool) {
     });
 }
 
+/* ---------------- 别让 Windows 把我们当后台任务降频 ----------------
+
+   用户原话（2026-12-08）：「有时候一段时间没有使用，他会启动速度变慢，贴图等都不是
+   实时的，会等一下子」。这条和下面这三件 Windows 行为叠在一起：
+
+   · **EcoQoS / 电源节流**（`PROCESS_POWER_THROTTLING`，Win10 1809+）：进程被判定为
+     "后台"时，CPU 只跑在能效核 / 被降频调度。我们是常驻托盘的程序 —— 用户不碰它的
+     那两个小时里，它 100% 是"后台"，于是等他回来点第一下时，扫描、读图、解码全在
+     降频状态下跑，肉眼就是"迟钝一下"。
+   · **计时器分辨率被忽略**（同一 API 的 `IGNORE_TIMER_RESOLUTION`）：被节流的进程
+     `sleep`/`WaitForSingleObject` 会被时间片对齐到 ~15.6ms。启动编排里那些
+     `sleep(600/900/1600ms)`、贴图复用的 `80ms` 兜底，都会平白多出十几毫秒。
+   · **Task Manager 的「效率模式」**也是走这个接口，同一刀下去一并挡住。
+
+   做法：显式声明「这两项我自己管，状态 = 关」。**这是官方支持且推荐的写法**
+   （Chrome / OBS 这类常驻程序都这么干），不是 hack。两个注意点：
+   1. 调用**可能失败**（老系统没有这个 API / 被策略禁止）—— 失败必须静默，
+      绝不能因为"想快点"而让软件起不来；
+   2. 只关"节流"，不碰 `SetPriorityClass`、不调 `timeBeginPeriod`：
+      抢 CPU 优先级和抬高全系统计时器频率是**害别人**的做法，收益也远不如这条。 */
+#[cfg(windows)]
+fn disable_power_throttling() {
+    #[repr(C)]
+    struct PowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    /// 降频调度
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    /// 忽略计时器分辨率
+    const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+    const PROCESS_INFORMATION_CLASS_POWER_THROTTLING: i32 = 4;
+
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetProcessInformation(
+            process: *mut std::ffi::c_void,
+            class: i32,
+            info: *mut std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    let mut st = PowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        // 这两项由我们接管 …
+        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        // … 状态都是「关」（= 不要降频、不要忽略计时器分辨率）
+        state_mask: 0,
+    };
+    let ok = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
+            &mut st as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of::<PowerThrottlingState>() as u32,
+        )
+    } != 0;
+    if ok {
+        return;
+    }
+    /* **回退：只关降频**。`IGNORE_TIMER_RESOLUTION`(0x4) 是 Win11 才有的位；Win10
+       1809–21H2 把它放进 `ControlMask` 会让整条调用返回 `ERROR_INVALID_PARAMETER`(87) ——
+       如果就此 `let _ =` 吞掉，连"关降频"那半个收益也一起没了，而且现场看不出任何异常
+       （用户只会继续觉得"闲置回来第一下很迟钝"）。所以失败后去掉这一位再试一次：
+       能关多少关多少，比全废强。 */
+    let mut only_speed = PowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        state_mask: 0,
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
+            &mut only_speed as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of::<PowerThrottlingState>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn disable_power_throttling() {}
+
 fn main() {
     /* 路线 C（安装器 / 卸载器界面，0.5.4）：**必须在单实例 claim 之前**。
        setup 模式是 NSIS 拉起的**另一个进程**，它不该抢主程序的互斥体，也不该被
@@ -10018,6 +11596,10 @@ fn main() {
         }
         return;
     }
+    /* 越早越好：必须在下面所有建窗 / 扫描 / 线程起来之前就摘掉节流，
+       否则第一次冷启动照样吃亏。放在单实例 claim 之后是为了不干扰
+       "第二个实例直接退出"那条路径（它什么都不干）。 */
+    disable_power_throttling();
     tauri::Builder::default()
         .manage(WatchState(Mutex::new(None)))
         .plugin(
@@ -10145,6 +11727,7 @@ fn main() {
                 b.build()
             };
             let mut webview_dir_used: Option<String> = None;
+            log_runtime(&default_dir, "main build begin");
             let main_win = match webview_data_dir() {
                 Some(d) => {
                     webview_dir_used = Some(d.display().to_string());
@@ -10185,6 +11768,38 @@ fn main() {
                 });
                 log_runtime(&dir, &format!("PANIC at {loc}: {}", msg.unwrap_or_default()));
             }));
+            /* ---- 旧数据归档（0.8）：**必须在打开 index.db 之前** ----
+               owner 已定论这版是"全新软件、没有历史用户"，所以不做 0.7.x 的分类迁移：
+               手上有旧表（`collections` / `snapshots` / `tags` …）就把整份旧数据
+               **改名**成 `*.bak-<ts>`（一个字节都不删），然后建一份空的新库。
+               幂等：跑过一次之后库里再没有旧表，第二次什么也不做。
+               报告存进 `MIGRATE_REPORT`，设置页通过 `am_data_report` 读 ——
+               用户最该看到的两件事是"旧数据被我挪到哪了"和"没删"。 */
+            match am_core::migrate_guard::guard_data_dir(&data) {
+                Ok(rep) if rep.did_archive() => {
+                    log_runtime(
+                        &default_dir,
+                        &format!(
+                            "旧数据已改名归档（未删除）：旧表={:?} 归档文件={:?}",
+                            rep.legacy,
+                            rep.archived
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                        ),
+                    );
+                    let _ = MIGRATE_REPORT.set(rep);
+                }
+                Ok(_) => {
+                    let _ = MIGRATE_REPORT.set(am_core::migrate_guard::MigrateReport::default());
+                }
+                Err(e) => {
+                    /* 归档失败**不挡启动**：用户宁可看到"库是空的"，也不想软件打不开。
+                       但必须留痕 —— 下次启动会再试一遍（幂等）。 */
+                    log_runtime(&default_dir, &format!("旧数据归档 FAIL（不影响启动）：{e}"));
+                    let _ = MIGRATE_REPORT.set(am_core::migrate_guard::MigrateReport::default());
+                }
+            }
             let st = open_app(&data).map_err(|e| format!("打开索引失败：{}", e))?;
             // 旧版 JPEG 缩略图清一遍（后台跑，别卡首屏；删不掉的留到下次）
             let store = thumb::ThumbStore::new(st.thumbs.root.clone());
@@ -10373,7 +11988,24 @@ fn main() {
         //  wry 也是在该回调里同步调 handler）。同步注册 = 在 UI 线程上解码几十到几百毫秒，
         // 「不持锁」只解决了锁竞争，没解决线程。这里只把请求丢给 blocking 线程池，
         // 算完 `responder` 回包；锁仍是 0.3.2 的三段式（短锁取路径 → 不持锁解码 → 短锁回写）。
-        .register_uri_scheme_protocol("peekfile", |_ctx, req| serve_media(req.uri().path()))
+        // 贴图的原图（`peekfile://`，见 `media_url`）**同样必须异步**（2026-12-08）。
+        //
+        // 以前这里是同步注册：`serve_media` 里那句 `std::fs::read` 跑在 WebView2 的宿主
+        // UI 线程上，而它读的是**整张原图**（贴图故意不走缩略图：要 1:1 的清晰度，
+        // 长截图能到几十 MB）。三条可感知的后果叠在一起：
+        //  ① 贴图窗要等图片 `onLoad` 才 `am_peek_ready` → **一次贴图 = 一次同步全量读盘**；
+        //     闲置一段时间后文件缓存被系统回收，这一下就是冷盘读，几百毫秒起步，
+        //     用户看到的就是「按了粘一下，图等一下子才出来」。
+        //  ② 读盘期间整个事件循环被占着 —— 与此同时热键派发、窗口重绘、其他贴图的
+        //     IPC 全排在后面，所以"等一下"往往不止影响这一张图。
+        //  ③ 多张贴图同时还原（`restore_peeks`）时它们**串行**读，第 N 张要等前 N-1 张。
+        // 异步化之后读取落在 blocking 线程池里，UI 线程只负责回包（和缩略图那条完全同构）。
+        .register_asynchronous_uri_scheme_protocol("peekfile", |_ctx, req, responder| {
+            let path = req.uri().path().to_string();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(serve_media(&path));
+            });
+        })
         .register_asynchronous_uri_scheme_protocol("thumb", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -10397,22 +12029,6 @@ fn main() {
             am_children,
             am_list,
             am_total,
-            am_tags,
-            am_auto_tags,
-            am_auto_tags_for,
-            am_asset_tags,
-            am_tag_create,
-            am_tag_assets,
-            am_untag_assets,
-            am_delete_tag,
-            am_tag_groups,
-            am_tag_set_color,
-            am_tag_set_group,
-            am_tag_rename,
-            am_group_new,
-            am_group_rename,
-            am_group_set_color,
-            am_group_delete,
             am_scan,
             am_scan_start,
             am_scan_cancel,
@@ -10497,6 +12113,11 @@ fn main() {
             am_board_hide,
             am_board_top,
             am_board_is_top,
+            /* 全局命令面板（Ctrl+K）：数据 / 显隐 / 回主窗 */
+            am_palette_data,
+            am_palette_open,
+            am_palette_close,
+            am_palette_main,
             am_board_layout,
             am_board_place,
             am_board_notes,
@@ -10518,43 +12139,62 @@ fn main() {
             /* AM-0003：截图「加到灵感板」的两条命令（只有贴图窗走 IPC，原生覆盖层在 Rust 里直接取） */
             am_deliver_targets,
             am_board_mount,
-            am_coll_list,
-            am_coll_create,
-            am_coll_rename,
-            am_coll_delete,
-            am_coll_add,
-            am_coll_add_tag,
-            am_coll_remove,
-            am_coll_of,
-            am_coll_open,
-            am_coll_paste,
-            am_snapshot_list,
-            am_snapshot_stats,
-            am_snapshot_create,
-            am_snapshot_rename,
-            am_snapshot_delete,
-            am_snapshot_add,
-            am_snapshot_add_tag,
-            am_snapshot_combine,
-            am_snapshot_resolve,
-            am_snapshot_remove,
-            am_snapshot_remove_assets,
-            am_snapshot_export,
-            am_snapshot_import,
-            am_snapshot_export_zip,
             /* 双击导入（0.4.2）：前端只认识第一个，其余几个是它的分派目标 */
             am_open_import_file,
             am_import_userdata,
             am_import_package,
-            am_snapshot_import_path,
             /* 界面导入任意格式 + 导出资产包（0.4.2） */
             am_import_files,
             am_pick_and_import,
             am_export_package,
             am_export_library_zip,
-            am_snapshot_open,
-            am_snapshot_paste,
             am_save_as,
+            /* ---- 0.8 分类（shelves）：**唯一**的一套分类命令 ----
+               旧的那 46 条（am_coll_* / am_snapshot_* / am_tag_* / am_group_*）
+               已在 W6 整批删除（前端 W5 已切到下面这批，`app/src` 里 0 个旧调用点）。
+               导出 / 导入 / 合并四条是本批新增的（`core/src/shelf_io.rs`）。 */
+            am_shelf_list,
+            am_shelf_create,
+            am_shelf_rename,
+            am_shelf_delete,
+            am_shelf_set_color,
+            am_shelf_set_group,
+            am_shelf_get_rule,
+            am_shelf_set_rule,
+            am_shelf_copy,
+            am_shelf_stats,
+            am_shelf_tag_tree,
+            am_shelf_items_page,
+            am_shelf_rule_page,
+            am_shelf_items_add,
+            am_shelf_items_add_from_shelf,
+            am_shelf_items_add_from_rule,
+            am_shelf_items_remove,
+            am_shelves_of_asset,
+            am_shelves_of_assets,
+            am_shelf_rules_for,
+            am_shelf_group_list,
+            am_shelf_group_new,
+            am_shelf_group_rename,
+            am_shelf_group_set_color,
+            am_shelf_group_delete,
+            am_shelf_recount,
+            am_shelf_repair,
+            am_shelf_prune_empty,
+            am_shelf_prune_placeholders,
+            am_shelf_maintenance_reset,
+            am_shelf_restore_backup,
+            am_shelf_list_backups,
+            am_shelf_export,
+            am_shelf_export_zip,
+            am_shelf_import,
+            am_shelf_combine,
+            am_shelf_import_path,
+            am_lib_remove_plan,
+            am_lib_remove,
+            am_data_report,
+            am_shelf_open,
+            am_shelf_paste,
             am_hotkeys_set,
             am_meta_missing,
             am_fill_palette,
@@ -10568,8 +12208,6 @@ fn main() {
             am_refs_using,
             am_rename_plan,
             am_rename_apply,
-            am_tag_set_rule,
-            am_tag_get_rule,
             am_lib_files,
             am_data_dir,
             am_data_root,
@@ -10625,6 +12263,37 @@ fn main() {
         });
 }
 
+/// `runtime.log` 的上限：超过就滚动成 `runtime.log.1`（**只留一份**，更老的直接丢）。
+///
+/// 为什么必须封顶（2026-12-08）：这个文件**只追加、从来不轮转**，而写它的地方不只是
+/// 启动那几行 —— 每次热键（`keywatch install ok` 一行）、每次截图、每次贴图存档都写。
+/// 按一台真实机器上的日志（15 天 / 6513 行 / 384 KB）推：正常用一年约 9 MB；
+/// 而「F1 按着不放」「截图覆盖层卡住」这类故障态是**每次按键一行**，一晚上就能刷出
+/// 几十万行（现成例子：日志里 `snip native total=164315ms` 那段就是故障态）。
+/// 只追加不封顶的后果不是"读得慢"（没人读它），而是：① 无界占盘；
+/// ② 每次启动都要在被杀软实时扫描的大文件上追加 —— 文件越大，追加前的扫描越贵。
+/// 所以滚到 2 MB 就换一份，够定位最近一次故障了。
+const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 超过上限就把 `runtime.log` 滚成 `runtime.log.1`。
+///
+/// 代价控制：`metadata()` 一次也是 syscall，**不必每条都做** —— 2 MB ≈ 2 万行，
+/// 每 64 行看一次，最坏情况下多写 64 行才轮转，无所谓。
+fn rotate_runtime_log(path: &Path) {
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) % 64 != 0 {
+        return;
+    }
+    let Ok(m) = std::fs::metadata(path) else { return };
+    if m.len() <= LOG_MAX_BYTES {
+        return;
+    }
+    let bak = path.with_file_name("runtime.log.1");
+    // Windows 的 rename **不覆盖**已存在的目标，所以先删掉上一份
+    let _ = std::fs::remove_file(&bak);
+    let _ = std::fs::rename(path, &bak);
+}
+
 /// 把「出了什么事」写到数据目录下的 `runtime.log`。
 ///
 /// 为什么需要：这个软件是 `windows_subsystem = "windows"`，**没有 stdout**；
@@ -10634,6 +12303,7 @@ fn main() {
 pub fn log_runtime(data_dir: &Path, line: &str) {
     let _ = std::fs::create_dir_all(data_dir);
     let path = data_dir.join("runtime.log");
+    rotate_runtime_log(&path);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -10658,6 +12328,413 @@ mod tests {
         let body = std::fs::read_to_string(d.join("runtime.log")).unwrap();
         assert!(body.contains("hello"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 日志封顶（2026-12-08）：`runtime.log` 超过 2 MB 必须滚成 `.1`，否则故障态下
+    /// （每次按键写一行）几天就能刷成几十 MB，而它只追加不轮转。
+    #[test]
+    fn log_runtime_rotates_when_oversized() {
+        let d = std::env::temp_dir().join(format!("am-logrot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("runtime.log");
+        std::fs::write(&p, vec![b'x'; (super::LOG_MAX_BYTES + 1) as usize]).unwrap();
+        /* 轮转只在每 64 次调用时 stat 一次，所以写满一轮计数器，确保一定被检查到 */
+        for i in 0..64 {
+            super::log_runtime(&d, &format!("line {i}"));
+        }
+        assert!(d.join("runtime.log.1").exists(), "超过 2MB 没有滚成 .1");
+        let body = std::fs::read_to_string(&p).unwrap();
+        assert!(body.contains("line 63"), "轮转后新日志要能继续写：{body:?}");
+        assert!(
+            std::fs::metadata(&p).unwrap().len() < super::LOG_MAX_BYTES,
+            "轮转后当前文件必须变小"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /* ---------------- 板窗 LRU 上限（`BOARD_MAX_WINDOWS = 6`） ----------------
+       纯函数 `board_pick_evict` 的三条判据。上限定几、什么时候算，都在调用侧；
+       这里只钉"怎么挑"。 */
+
+    /// 造一组 `(label, 最后使用时间)`：`base + secs` 秒，秒数大的更新。
+    fn lru_fixture(n: usize) -> Vec<(String, std::time::Instant)> {
+        let base = std::time::Instant::now();
+        (0..n)
+            .map(|i| {
+                (
+                    format!("board-{i}"),
+                    base + std::time::Duration::from_secs(i as u64),
+                )
+            })
+            .collect()
+    }
+
+    /// 7 块 → 正好淘汰最旧的那块（`board-0`，最早用过的那块）。
+    #[test]
+    fn board_lru_evicts_exactly_the_oldest_at_seven() {
+        let entries = lru_fixture(7);
+        let got = super::board_pick_evict(&entries, super::BOARD_MAX_WINDOWS, &[]);
+        assert_eq!(got.as_deref(), Some("board-0"), "7 块必须淘汰最久没用的那块");
+
+        /* 6 块 → 一块都不淘汰（上限之内） */
+        let entries = lru_fixture(6);
+        assert_eq!(
+            super::board_pick_evict(&entries, super::BOARD_MAX_WINDOWS, &[]),
+            None,
+            "6 块及以下不许淘汰"
+        );
+        /* 空表 / 一块都没有同样不淘汰（首块板不能自己被自己淘汰） */
+        assert_eq!(super::board_pick_evict(&[], super::BOARD_MAX_WINDOWS, &[]), None);
+    }
+
+    /// 最旧的那块正是"当前聚焦"的 → 淘汰第二旧的。
+    /// owner 要的是"关掉最久没用的"，但**用户正看着的那块不许关** —— 关了比超限更糟。
+    #[test]
+    fn board_lru_never_evicts_the_focused_window() {
+        let entries = lru_fixture(7);
+        let got = super::board_pick_evict(&entries, super::BOARD_MAX_WINDOWS, &["board-0"]);
+        assert_eq!(
+            got.as_deref(),
+            Some("board-1"),
+            "最旧的那块是当前聚焦 → 必须退而淘汰第二旧的"
+        );
+    }
+
+    /// 候选被排除空了 → 不淘汰（宁可暂时多留一块，也不能关掉最后一块活板）。
+    #[test]
+    fn board_lru_keeps_a_board_when_every_candidate_is_protected() {
+        let entries = lru_fixture(3);
+        let got = super::board_pick_evict(
+            &entries,
+            2,
+            &["board-0", "board-1", "board-2"],
+        );
+        assert_eq!(got, None, "全都受保护时不许淘汰任何一块");
+    }
+
+    /* ---------------- 贴图默认原尺寸（T3，owner 2026-12-11） ---------------- */
+
+    /// 哨兵 `0.0` = 原尺寸：与"显式给出同一个长边"必须**逐值相等**。
+    #[test]
+    fn peek_sentinel_zero_means_original_size() {
+        let a = super::peek_size_for(4000, 3000, 0.0);
+        let b = super::peek_size_for(4000, 3000, 4000.0);
+        assert_eq!(a, b, "哨兵 0 必须等价于「长边 = 图自己那条边」");
+        assert_eq!(a, (4000.0, 3000.0), "scale=1 时逻辑尺寸就是图像素（1:1）");
+
+        /* 超过 PEEK_MAX_EDGE 的原图**不许**被裁：4096 那道钳制只管用户滚轮缩放 */
+        let big = super::peek_size_for(8000, 6000, 0.0);
+        assert_eq!(big, (8000.0, 6000.0), "原尺寸那条不许被 PEEK_MAX_EDGE 裁掉");
+        let user = super::peek_size_for(8000, 6000, 8000.0);
+        assert_eq!(user.0, super::PEEK_MAX_EDGE, "用户给的超大值仍要按上限钳制");
+    }
+
+    /// **1:1 的单位换算**：窗口的**物理像素 = 图的像素**（各种 scale 都要成立）。
+    ///
+    /// 这是 T3 最容易错的一条：`inner_size` 收逻辑像素，`item.w/h` 是物理像素。
+    /// 少除一次 scale → 200% 缩放下贴图正好 2 倍大；多除一次 → 一半大。
+    #[test]
+    fn peek_original_size_is_one_to_one_in_physical_pixels() {
+        for scale in [1.0f64, 1.25, 1.5, 2.0] {
+            let (lw, lh) = super::peek_target_size(4000, 3000, 0.0, scale);
+            /* build_peek_window 的 `inner_size(lw, lh)` 是逻辑像素，物理 = 逻辑 × scale */
+            let (pw, ph) = (lw * scale, lh * scale);
+            assert!(
+                (pw - 4000.0).abs() < 0.51 && (ph - 3000.0).abs() < 0.51,
+                "scale={scale} 时窗口物理 {pw}×{ph} 必须等于图 4000×3000（1:1）"
+            );
+        }
+        /* 用户缩放过的值是**逻辑**长边，原样交给 peek_size_for，不再乘 / 除 scale */
+        assert_eq!(
+            super::peek_target_size(4000, 3000, 500.0, 2.0),
+            (500.0, 375.0),
+            "用户值本来就是逻辑长边，不许再折一次"
+        );
+    }
+
+    /// 旧存档迁移（R2）：342 → 0（原尺寸），用户自己调过的值、截图贴图都不许动。
+    #[test]
+    fn peek_legacy_long_edge_migrates_to_original() {
+        let mut list = vec![
+            /* 旧默认值：升级上来、从没被用户调过的那一类 */
+            super::PeekRecall {
+                label: "peek-1".into(),
+                long_edge: super::PEEK_LEGACY_LONG_EDGE,
+                ..Default::default()
+            },
+            /* 用户自己滚轮缩放过：必须保留 */
+            super::PeekRecall {
+                label: "peek-2".into(),
+                long_edge: 500.0,
+                ..Default::default()
+            },
+            /* 截图贴图（有 place）：走物理像素 1:1，不吃 long_edge，改它没意义 */
+            super::PeekRecall {
+                label: "peek-3".into(),
+                long_edge: super::PEEK_LEGACY_LONG_EDGE,
+                place: Some([1.0, 2.0, 3.0, 4.0]),
+                ..Default::default()
+            },
+        ];
+
+        /* 偏好 = 原尺寸（默认）时才迁移 */
+        let n = super::peek_migrate_legacy_long_edge(&mut list, false);
+        assert_eq!(n, 1, "只该迁移那一条'从没被调过'的记录（实际迁了 {n} 条）");
+        assert_eq!(
+            list[0].long_edge, 0.0,
+            "342（旧默认）必须迁成哨兵 0 = 按原尺寸显示"
+        );
+        assert_eq!(list[1].long_edge, 500.0, "用户调过的值不许动");
+        assert_eq!(
+            list[2].long_edge, super::PEEK_LEGACY_LONG_EDGE,
+            "有 place 的（截图贴图）不吃 long_edge，不该被改"
+        );
+
+        /* 幂等：迁完再跑一次必须是 0 —— 否则每次启动都会写一行日志 + 落一次盘 */
+        assert_eq!(
+            super::peek_migrate_legacy_long_edge(&mut list, false),
+            0,
+            "迁移必须幂等，否则每次开机都要多写一次存档"
+        );
+    }
+
+    /// **S2 的耦合**：偏好在「固定尺寸」时，342 正是用户要的尺寸，**一条都不许迁**。
+    #[test]
+    fn peek_migration_is_skipped_when_pref_is_fixed() {
+        let mut list = vec![super::PeekRecall {
+            label: "peek-1".into(),
+            long_edge: super::PEEK_LEGACY_LONG_EDGE,
+            ..Default::default()
+        }];
+        assert_eq!(
+            super::peek_migrate_legacy_long_edge(&mut list, true),
+            0,
+            "偏好是固定尺寸时不许迁移"
+        );
+        assert_eq!(
+            list[0].long_edge, super::PEEK_LEGACY_LONG_EDGE,
+            "342 就是「固定尺寸」要的值，迁走等于推翻用户的设置"
+        );
+    }
+
+    /* ---------------- S2：贴图尺寸设置项（默认原尺寸） ---------------- */
+
+    /// 偏好解析**只认 `"fixed"`**，其它一切落到 `"original"`（判错的代价不对称）。
+    #[test]
+    /// 「出不了缩略图的格式不许上灵感板」的门禁（owner 2026-12-11）。
+    ///
+    /// 用户原话：「当软件没法生成缩略图的文件后缀……这些文件都不能加入到灵感板中
+    /// （无法加入是要告知用户，并且右键菜单中也不能有对应的按钮）」。
+    /// `boardable_ext` 就是唯一判据，前端 `lib/thumbs.ts` 照抄同一张表（只决定菜单长什么样），
+    /// 真正拦截在 `am_board_add_paths` / `am_board_mount` 两处。
+    #[test]
+    fn boardable_rejects_formats_without_preview() {
+        /* 能出图（内置管线或系统缩略图提供者）→ 能上板 */
+        for e in ["png", "jpg", "webp", "gif", "bmp", "psd", "psb", "pdf", "mp4", "mp3", "ai", "heic"] {
+            assert!(super::boardable_ext(e), "{e} 能出图，应该允许上板");
+        }
+        /* 出不了图 → 不许上板（老版本会放上去，然后板上一块灰） */
+        for e in ["txt", "json", "csv", "zip", "docx", "xlsx", "pptx", "xcf", "cdr", "ktx2", "zzz"] {
+            assert!(!super::boardable_ext(e), "{e} 出不了图，不该允许上板");
+        }
+    }
+
+    /// 热键分发的**语义匹配**（0.7.0 真机缺陷回归门）。
+    ///
+    /// 2026-12-12 实机日志：`hotkey control+KeyK -> 没有对应动作（表里没有）`。
+    /// 原因：注册表存的是前端写的原样字符串（`Ctrl+K`），而插件分发时给的是
+    /// 规范化字符串（`control+KeyK`），`eq_ignore_ascii_case` 永不相等 ——
+    /// **所有带修饰键的热键全失效**（Ctrl+K / Alt+F3 / Shift+F3），
+    /// 只有 `F1/F2/F3` 这种裸键能匹配，所以这个 bug 藏了很久没被报。
+    ///
+    /// 这条测试钉住"三种写法必须解析成同一个 Shortcut"，`dispatch_hotkey`
+    /// 就是靠这个等价关系把两边对上的。
+    #[test]
+    fn hotkey_dispatch_picks_action_across_spellings() {
+        /* 注册表是前端写的那一套（`Ctrl+K` / `Alt+F3` / `Shift+F3` 原样存的） */
+        let slot: Vec<(String, String)> = [
+            ("F1", "snip"),
+            ("F2", "window_toggle"),
+            ("F3", "clip_peek"),
+            ("Alt+F3", "peek_board_together"),
+            ("Shift+F3", "peek_board_swap"),
+            ("Ctrl+K", "palette"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+
+        /* 运行时传入的是插件规范化之后的字符串 —— 2026-12-12 真机就是这一串 */
+        assert_eq!(
+            super::pick_hotkey_action(&slot, "control+KeyK").as_deref(),
+            Some("palette"),
+            "Ctrl+K 必须能命中（修复前这里返回 None，全局面板永远打不开）"
+        );
+        /* 三个带修饰键的默认热键全部走同一条路，一个都不能漏 */
+        assert_eq!(
+            super::pick_hotkey_action(&slot, "alt+F3").as_deref(),
+            Some("peek_board_together")
+        );
+        assert_eq!(
+            super::pick_hotkey_action(&slot, "shift+F3").as_deref(),
+            Some("peek_board_swap")
+        );
+        /* 裸键的快路径照旧成立 */
+        assert_eq!(
+            super::pick_hotkey_action(&slot, "F1").as_deref(),
+            Some("snip")
+        );
+        assert_eq!(
+            super::pick_hotkey_action(&slot, "f2").as_deref(),
+            Some("window_toggle")
+        );
+        /* 表里没有的键 -> None（不是 panic，也不该误配到别的动作） */
+        assert_eq!(super::pick_hotkey_action(&slot, "control+KeyJ"), None);
+        /* 用户把同一个键写法和默认值不同（手改过设置）也要认 */
+        let alt: Vec<(String, String)> = vec![("Control+K".into(), "palette".into())];
+        assert_eq!(
+            super::pick_hotkey_action(&alt, "control+KeyK").as_deref(),
+            Some("palette")
+        );
+    }
+
+    fn peek_size_pref_parses_conservatively() {
+        let parse = |j: &str| {
+            serde_json::from_str::<super::UiPrefs>(j)
+                .expect("偏好 json 必须能解析")
+                .peek_size
+        };
+        assert_eq!(parse(r#"{"peekSize":"fixed"}"#), "fixed");
+        assert_eq!(parse(r#"{"peekSize":"FIXED"}"#), "fixed", "大小写不敏感");
+        assert_eq!(parse(r#"{"peekSize":"original"}"#), "original");
+        /* 脏值一律 original：不能因为一个手改的 json 把贴图变成巨窗 */
+        for j in [
+            r#"{"peekSize":""}"#,
+            r#"{"peekSize":"junk"}"#,
+            r#"{"peekSize":null}"#,
+            r#"{"peekSize":123}"#,
+            r#"{}"#,
+        ] {
+            assert_eq!(parse(j), "original", "输入 {j} 必须落到 original");
+        }
+        /* 别的偏好不许因为 peekSize 是脏值而整份失效（`deserialize_with` 的意义） */
+        let p: super::UiPrefs =
+            serde_json::from_str(r#"{"closeToTray":true,"peekSize":null}"#).expect("必须能解析");
+        assert!(p.close_to_tray, "一个脏 peekSize 不该把 closeToTray 也拖回默认");
+        assert_eq!(p.peek_size, "original");
+    }
+
+    /// S2：设置决定"新贴的默认尺寸"，但**不覆盖用户在这张图上调过的大小**。
+    #[test]
+    fn peek_size_pref_selects_original_or_fixed() {
+        /* 没被调过（哨兵 0）：看设置 */
+        assert_eq!(
+            super::peek_effective_long_edge(0.0, false),
+            0.0,
+            "original → 哨兵 0（原尺寸 1:1）"
+        );
+        assert_eq!(
+            super::peek_effective_long_edge(0.0, true),
+            super::PEEK_LEGACY_LONG_EDGE,
+            "fixed → 旧默认长边（和 0.7.0 之前一样）"
+        );
+        /* 用户滚轮缩过：两种偏好下都**以记录为准** */
+        assert_eq!(super::peek_effective_long_edge(500.0, true), 500.0);
+        assert_eq!(super::peek_effective_long_edge(500.0, false), 500.0);
+
+        /* 落到最终尺寸上再验一遍（这才是用户看到的那扇窗） */
+        let orig = super::peek_effective_long_edge(0.0, false);
+        assert_eq!(
+            super::peek_target_size(4000, 3000, orig, 1.0),
+            (4000.0, 3000.0),
+            "原尺寸偏好下 4000×3000 的图就是 4000×3000"
+        );
+        let fixed = super::peek_effective_long_edge(0.0, true);
+        assert_eq!(
+            super::peek_target_size(4000, 3000, fixed, 1.0),
+            (342.0, 256.5),
+            "固定尺寸偏好下长边是 342（比例保持）"
+        );
+    }
+
+    /* ---------------- S1：绝不缩 ---------------- */
+
+    /// 原尺寸路径**不许缩**：任何 scale 下，窗口「图」那块的物理像素都等于图像素。
+    #[test]
+    fn peek_original_size_never_shrinks() {
+        for scale in [1.0f64, 1.25, 1.5, 2.0] {
+            for (w, h) in [(4000u32, 3000u32), (8000, 6000), (1080, 11942)] {
+                let (lw, lh) = super::peek_target_size(w, h, 0.0, scale);
+                let (pw, ph) = (lw * scale, lh * scale);
+                assert!(
+                    (pw - w as f64).abs() < 0.51 && (ph - h as f64).abs() < 0.51,
+                    "scale={scale} 时 {w}×{h} 的图被缩成了 {pw}×{ph}（S1：绝不缩）"
+                );
+                /* 也别被 `PEEK_MAX_EDGE` 裁掉 */
+                assert!(pw <= w as f64 + 0.51, "{w}×{h} 的图比 PEEK_MAX_EDGE 大，也不许裁");
+            }
+        }
+    }
+
+    /// S1 的**接线锁**：`spawn_peek` / `place_peek_window` 里不许再出现夹屏调用。
+    ///
+    /// 为什么读源码：`peek_fit_box` / `peek_fit_in` 两个纯函数**故意留着**（有单测），
+    /// 所以"没人调用"这件事没法靠类型系统保证 —— 有人顺手 `use` 回来加一句，
+    /// 编译能过、单测全绿，而 owner 明令禁止的行为就回来了。这条测试就是那道门。
+    #[test]
+    fn peek_size_is_never_fitted_in_production() {
+        let src = include_str!("main.rs");
+        /* 按"签名起、到本行顶格的 `}` 止"切出函数体（rustfmt 风格下嵌套块都是缩进的） */
+        let body = |sig: &str| -> &str {
+            let i = src.find(sig).expect("找不到这个函数（改签名了？）");
+            let tail = &src[i..];
+            /* 行尾不敏感：这个仓库的工作区可能是 CRLF、也可能被某次编辑写成 LF，
+               而 `include_str!` 读的是**工作区**那份。只认一种行尾会让这条门
+               在"文件被谁改过行尾"时误报（0.7.0 就这么红了一次）。 */
+            let j = tail
+                .find("\n}\n")
+                .or_else(|| tail.find("\n}\r\n"))
+                .expect("函数体没闭合？");
+            &src[i..i + j]
+        };
+        for sig in ["async fn spawn_peek(", "fn place_peek_window("] {
+            let b = body(sig);
+            for call in ["peek_fit_box(", "peek_fit_in(", "peek_fit_to_cursor("] {
+                assert!(
+                    !b.contains(call),
+                    "{sig} 里又出现了 {call} —— owner 2026-12-11 明确「宁可超出屏幕也绝不缩」"
+                );
+            }
+        }
+    }
+
+    /// 能直接画的格式一律给**原图**（`px=0`）；画不出来的才降 1600 档。
+    #[test]
+    fn peek_source_is_original_for_drawable_formats() {
+        for ext in ["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"] {
+            assert_eq!(super::peek_src_px(ext), 0, "{ext} 必须给原图");
+        }
+        for ext in ["psd", "ai", "raw", "heic", "tif"] {
+            assert_eq!(
+                super::peek_src_px(ext),
+                1600,
+                "{ext} 浏览器画不出来，只能给缩略图"
+            );
+        }
+    }
+
+    /// 板窗缩略图档位（2026-12-08）：一屏几十上百张时**必须降档**，否则每张解码
+    /// 3.7 MB 位图去显示 100px，200 张的板就 740 MB、2000 张直接 OOM。
+    /// 这条钉住分档边界，别有人图省事把 1024 写回去。
+    #[test]
+    fn board_thumb_tier_scales_with_count() {
+        assert_eq!(super::board_px_for(0), 1024, "空板/单张仍是最高档");
+        assert_eq!(super::board_px_for(24), 1024);
+        assert_eq!(super::board_px_for(25), 512);
+        assert_eq!(super::board_px_for(80), 512);
+        assert_eq!(super::board_px_for(81), 384);
+        assert_eq!(super::board_px_for(2000), 384);
     }
 
     /// `px=0` 是「要原图」的哨兵值，**不许**被档位钳位吃掉。

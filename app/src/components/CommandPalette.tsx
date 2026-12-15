@@ -137,7 +137,8 @@ export function CommandPalette({
                 onKeyDown={onKey}
                 spellCheck={false}
               />
-              <span className="cmdk-kbd" title="按 Ctrl+K 呼出 / 关闭">Ctrl K</span>
+              {/* 0.7.0：Ctrl+K 让给全局搜索面板（Rust 系统级热键），这扇窗的动作面板是 Ctrl+Shift+K */}
+              <span className="cmdk-kbd" title="按 Ctrl+Shift+K 呼出 / 关闭">Ctrl ⇧ K</span>
               <span className="cmdk-count mono">{shown.length}</span>
             </div>
 

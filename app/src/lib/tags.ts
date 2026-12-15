@@ -150,8 +150,9 @@ export function hasCustomColor(color?: string | null): boolean {
   return !!color && color !== "gray";
 }
 
-/** 自动标签的分组标题（抽屉里按维度折叠） */
-export function groupAutoTags<T extends { name: string; count: number }>(list: T[]) {
+/** 自动标签的分组标题（抽屉里按维度折叠）。
+ *  `count` 允许 `null`（未知）：这里只分组、不读计数，别把类型卡死。 */
+export function groupAutoTags<T extends { name: string; count: number | null }>(list: T[]) {
   const order = AUTO_NAMESPACES as readonly string[];
   const buckets = new Map<string, T[]>();
   for (const t of list) {

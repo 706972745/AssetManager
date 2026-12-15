@@ -157,8 +157,14 @@ fn split_one(lib: &mut Connection, index_path: &Path, root: &str) -> Res<()> {
     );
     lib.execute(&sql, args).map_err(|e| format!("搬素材失败：{e}"))?;
 
-    // 3) 标签关联（tag_id 是注册库的 id，拆库不动它）
-    if has_table_in(lib, "old", "asset_tags")? {
+    /* 3) 标签关联：**0.8 不再搬**。
+       老库里那一份 `asset_tags` 记的是"库内素材 ↔ 注册库 tag_id"；0.8 把标签
+       变成全局 `shelves(kind='tag')`，成员在 `index.db` 的 `shelf_items`（按 gid），
+       库文件里没有这张表了。硬搬会撞 `no such table: asset_tags`（打开库就失败），
+       而"把老 tag_id 映射成新 shelf"需要旧数据在场 —— 产品口径是**按全新软件处理、
+       不做数据迁移**（change.md 的 product_scope_decision），所以这里明确跳过。
+       目标库若真是老结构（还带着这张表），仍旧照搬，不多嘴。 */
+    if has_table_in(lib, "old", "asset_tags")? && has_table(lib, "asset_tags")? {
         lib.execute(
             "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id)
              SELECT t.asset_id, t.tag_id FROM old.asset_tags t
@@ -270,13 +276,10 @@ mod tests {
         std::fs::write(roots[2].join("y.png"), b"b").unwrap();
         std::fs::write(roots[1].join("z.png"), b"c").unwrap();
 
-        // 造一个 0.7.x 结构的老 index.db：libs + dirs + assets + asset_tags
+        // 造一个 0.7.x 结构的老 index.db：libs + dirs + assets
+        // （0.8 起不再搬 `asset_tags`，见 `split_one` 第 3 步的说明）
         {
             let old = db::open(&d.join("index.db")).unwrap();
-            old.execute_batch(
-                "CREATE TABLE IF NOT EXISTS asset_tags (asset_id INTEGER, tag_id INTEGER);",
-            )
-            .unwrap();
             let a = db::add_lib(&old, &roots[0].to_string_lossy()).unwrap();
             let b = db::add_lib(&old, &roots[1].to_string_lossy()).unwrap();
             assert_ne!(a, b);
@@ -286,10 +289,7 @@ mod tests {
             let dir_sub = db::upsert_dir(&old, &roots[2].to_string_lossy(), Some(dir_a), ts).unwrap();
             db::upsert_asset(&old, dir_a, "x.png", "png", 0, 1, ts, Some(10), Some(10)).unwrap();
             db::upsert_asset(&old, dir_b, "z.png", "png", 0, 1, ts, Some(10), Some(10)).unwrap();
-            let aid = db::upsert_asset(&old, dir_sub, "y.png", "png", 0, 1, ts, Some(8), Some(8))
-                .unwrap();
-            old.execute("INSERT INTO asset_tags (asset_id, tag_id) VALUES (?1, 7)", params![aid])
-                .unwrap();
+            db::upsert_asset(&old, dir_sub, "y.png", "png", 0, 1, ts, Some(8), Some(8)).unwrap();
         }
 
         let mut reg = crate::reg::open(&d.join("index.db")).unwrap();
@@ -319,14 +319,20 @@ mod tests {
         counts.sort();
         assert_eq!(counts, vec![(1, 1), (2, 2)], "两个库的素材/目录数都要对得上");
 
-        // 标签关联跟着所属库走（只有 lib-a 那条）
+        // 每个库自己一份文件，且库内不再有标签表（0.8 的分类在 index.db 的 shelves 里）
         let lib_a = libs
             .iter()
             .find(|l| l.root.ends_with("lib-a"))
             .expect("lib-a 应该在注册库里");
         let ca = db::open(&d.join(&lib_a.file)).unwrap();
-        let tags: i64 = ca.query_row("SELECT COUNT(*) FROM asset_tags", [], |r| r.get(0)).unwrap();
-        assert_eq!(tags, 1);
+        let has_tags: i64 = ca
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tag_groups'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_tags, 0, "库文件里不该再有旧分类表");
         // FTS 是 contentless 表：拆完必须自己灌一遍，否则搜索全空。
         // 注意 trigram 分词器**最短要 3 个字符**才建索引（拿 'y' 去 MATCH 永远是 0）。
         let fts_rows: i64 =

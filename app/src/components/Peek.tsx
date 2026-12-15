@@ -3,6 +3,7 @@ import { onAppEvent, source } from "../data/source";
 import { loadPrefs, type SnipTarget } from "../types";
 import { ContextMenu, type CtxItem } from "./ContextMenu";
 import { useT } from "../lib/i18n";
+import { canThumb } from "../lib/thumbs";
 
 /**
  * 贴图窗口（UI 里叫「贴图」，也就是 owner 说的「贴图」——同一件事）。
@@ -720,21 +721,29 @@ export function Peek() {
     /* 加到灵感板 ▸（AM-0003）：二级复用 `ContextMenu` 已有的 `sub` 支持（悬停展开）。
        ⚠️ 候选为空时**故意不设 `disabled`**：`ContextMenu.pick()` 对 disabled 的行是
        直接 return 的 —— 那样点下去**什么都不会发生**，正是 AC-15 ② 禁止的"静默"。
-       所以这里不置灰，而是让它走 `action` 给一句能照做的话（比灰掉但不解释有用）。 */
-    {
-      label: t("peek.toBoard"),
-      icon: "grid",
-      sub: boards.length
-        ? boards.map((b) => ({
-            label: b.label,
+       所以这里不置灰，而是让它走 `action` 给一句能照做的话（比灰掉但不解释有用）。
+
+       **0.7.0：出不了缩略图的格式整条不出现**（owner 2026-12-11）。
+       判据和 `am_board_add_paths` 同源（`lib/thumbs.ts` 照抄 formats.rs 的两张表）——
+       菜单里给一条"点了必然被拒"的项，比没有这一项更糟。 */
+    ...(cur && !canThumb(cur.path)
+      ? []
+      : [
+          {
+            label: t("peek.toBoard"),
             icon: "grid",
-            action: () => mountToBoard(b.key, b.label),
-          }))
-        : undefined,
-      action: () => {
-        if (!boardsRef.current.length) flash(t("peek.noBoard"));
-      },
-    },
+            sub: boards.length
+              ? boards.map((b) => ({
+                  label: b.label,
+                  icon: "grid",
+                  action: () => mountToBoard(b.key, b.label),
+                }))
+              : undefined,
+            action: () => {
+              if (!boardsRef.current.length) flash(t("peek.noBoard"));
+            },
+          },
+        ]),
     { kind: "separator" },
     {
       label: t("peek.snip"),

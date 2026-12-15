@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { badge, type Source, type TagCount } from "../types";
+import { badge, fmtCount, type Source, type TagCount } from "../types";
 import { Icon } from "./ui";
 
 /**
@@ -52,11 +52,8 @@ const DEBOUNCE_MS = 130;
 export type SuggestScope = {
   dirId: number | null;
   kinds: number[] | null;
-  tag: string | null;
   color: string | null;
   minRating: number | null;
-  collection: number | null;
-  snapshot: number | null;
 };
 
 /** 取建议。`enabled = false`（下拉没打开）时一次 IPC 都不发。 */
@@ -92,7 +89,7 @@ export function useSuggest(
             kind: "tag",
             key: `tag:${tg.name}`,
             label: tg.name,
-            meta: String(tg.count),
+            meta: fmtCount(tg.count),
             value: tg.name,
           });
           n++;
@@ -109,11 +106,8 @@ export function useSuggest(
             sort: "name_asc",
             cursor: null,
             limit: LIMIT_ASSET,
-            tag: scope?.tag ?? null,
             color: scope?.color ?? null,
             minRating: scope?.minRating ?? null,
-            collection: scope?.collection ?? null,
-            snapshot: scope?.snapshot ?? null,
           });
           if (seq.current !== my) return;
           for (const a of list) {
@@ -142,11 +136,8 @@ export function useSuggest(
     tags,
     scope?.dirId,
     scope?.kinds,
-    scope?.tag,
     scope?.color,
     scope?.minRating,
-    scope?.collection,
-    scope?.snapshot,
   ]);
 
   return items;

@@ -68,16 +68,10 @@ export interface Query {
   sort: SortKey;
   cursor: [number, number] | null;
   limit: number;
-  /** 标签筛选：`客户稿` 这类走 asset_tags；`fmt:jpg` / `place:4k` 这类是自动标签，后端翻译成列条件 */
-  tag?: string | null;
   /** 颜色筛选（T24）：色桶名（red / orange / …），空 = 不筛 */
   color?: string | null;
   /** 评分下限（1–5）：只列 n 星及以上；空 = 不筛 */
   minRating?: number | null;
-  /** 分组筛选（分组 id）：只看这一组里的素材；空 = 不筛 */
-  collection?: number | null;
-  /** 快照筛选（快照 id）：只看这份快照里认得出的素材；空 = 不筛。跨库生效 */
-  snapshot?: number | null;
 }
 
 
@@ -148,22 +142,35 @@ export interface AutoRule {
   needDims: boolean;
 }
 
-/** 快照（侧栏一条）。`count` 是**记下来的条数**，不是"现在找得到的张数" */
+/** 快照（侧栏一条）。
+ *
+ *  `count` 是**显示口径的张数**，`null` = 未知（没算出来 / 是脏的）。
+ *  **null 不许当 0**：契约见 `ShelfRow.liveCnt`，显示一律走 `fmtCount()`。
+ */
 export interface SnapshotRow {
   id: number;
   name: string;
-  count: number;
+  count: number | null;
   createdAt: number;
   updatedAt: number;
 }
 
-/** 分组（用户自己攒的「一撮素材」）。`count` 是后端按"素材现在还在不在"算出来的真实数。 */
+/** 分组（用户自己攒的「一撮素材」）。`count` 是后端按"素材现在还在不在"算出来的真实数；
+ *  `null` = 未知（没算出来 / 是脏的），不许当 0 —— 显示走 `fmtCount()`。 */
 export interface CollRow {
   id: number;
   name: string;
-  count: number;
+  count: number | null;
   createdAt: number;
 }
+
+/** Ctrl+K 命令面板的候选：分组 + 快照（都只带名字和计数，点开才去查内容）。
+ *  `count` 为 `null` = 未知（显示 `…`，别写 0）。 */
+export interface PaletteData {
+  groups: { id: number; name: string; count: number | null }[];
+  snaps: { id: number; name: string; count: number | null }[];
+}
+
 
 /** 加入快照的结果：新加 / 本来就有 / 失败清单 */
 export interface SnapshotAdd {
@@ -204,6 +211,22 @@ export interface SnapshotZip {
   ok: number;
   bad: string[];
   missing: number;
+}
+
+/** 导入分类清单（schema 2）的结果。与后端 `shelf_io::ImportReport` 对齐（camelCase）。 */
+export interface ImportReport {
+  /** 真正新写进成员表的条数 */
+  inserted: number;
+  /** 本来就在这个分类里的条数（重复导入幂等，不算错） */
+  existed: number;
+  /** 写不进去的条数（脏 gid） */
+  dropped: number;
+  /** 与清单里的名字不同 = 发生了冲突改名（自动加 ` 2` / ` 3`…） */
+  renamedTo?: string;
+  /** 最终分类名 */
+  name: string;
+  /** 落到的分类 id（dry-run 预览时是"将会落到"，新建时是 0） */
+  shelfId: number;
 }
 
 /**
@@ -422,10 +445,11 @@ export interface BoardAdded {
   path: string;
 }
 
-/** 标签 + 使用数（侧栏用） */
+/** 标签 + 使用数（侧栏用）。
+ *  `count` 为 `null` = 未知（规则没算出来 / 计数是脏的），不许当 0 —— 显示走 `fmtCount()`。 */
 export interface TagCount {
   name: string;
-  count: number;
+  count: number | null;
   /** 颜色键（见 lib/tags.ts 的 TAG_COLORS）；缺省 = 灰 */
   color?: string | null;
   /** 所属分组名；缺省 = 未分组 */
@@ -446,6 +470,268 @@ export interface TagGroup {
 export interface AutoTag {
   tag: string;
   reason: string;
+}
+
+/* ============================================================================
+   0.8 分类（shelves）数据层类型 —— 与后端 `am_core::shelf*` 的 serde(camelCase)
+   一一对应。**这一层是数据层**；下面的 `CollRow` / `SnapshotRow` / `TagCount`
+   / `TagGroup` 是历史遗留的**视图 DTO**（三块侧栏面板组件的入参），由 `App.tsx`
+   从 `ShelfRow` / `ShelfTagTree` 映射得到 —— 数据层只有 `shelves`/`shelf_items`
+   两套，视图层保留旧形状是为了不把三块 dock 一起推倒重写（等价信息，零风险）。
+   ============================================================================ */
+
+/** 分类类型（四种）：分组 / 快照 / 手动标签 / 自动规则 */
+export type ShelfKind = "group" | "snap" | "tag" | "rule";
+
+/** 一条成员在界面上的状态（与后端 `ItemState::as_str` 一一对应） */
+export type ItemState = "live" | "libGone" | "rowGone" | "fileGone";
+
+/** `shelves` 的一行（后端 `ShelfRow`） */
+export interface ShelfRow {
+  id: number;
+  kind: ShelfKind;
+  name: string;
+  color: string | null;
+  grp: number | null;
+  ruleJson: string | null;
+  sort: number;
+  createdAt: number;
+  updatedAt: number;
+  /** 成员行数（含占位）；rule 恒 0 */
+  itemCnt: number;
+  /** 上次对账时还活着的张数；null = 脏（界面显示 `…`） */
+  liveCnt: number | null;
+  /** 规则命中数；只有 rule 有值 */
+  ruleCnt: number | null;
+  cntAt: number;
+}
+
+/** 一页里的一条（后端 `ShelfItemOut`） */
+export interface ShelfItem {
+  gid: number | null;
+  seq: number;
+  addedAt: number;
+  state: ItemState;
+  name: string;
+  ext: string;
+  size: number;
+  dirPath: string;
+  relDir: string;
+  w: number | null;
+  h: number | null;
+  mtime: number;
+  hash: string | null;
+}
+
+/** 一页成员（后端 `ShelfPageOut`） */
+export interface ShelfPage {
+  items: ShelfItem[];
+  /** 下一页游标（= 本页最后一条的 seq；null = 没有下一页） */
+  nextCursor: number | null;
+  /** 规则型（`kind='rule'`）的下一页游标（不透明字符串）；成员型不返回该字段 */
+  nextRuleCursor?: string | null;
+  /** `item_cnt`（含占位） */
+  total: number;
+  /** `live_cnt`（null = 脏） */
+  live: number | null;
+}
+
+/** 分类计数明细（后端 `ShelfStats`） */
+export interface ShelfStats {
+  itemCnt: number;
+  liveCnt: number | null;
+  libGone: number;
+  rowGone: number;
+  fileGone: number;
+  lastRecountAt: number;
+}
+
+/** 加成员报告（后端 `AddReport`） */
+export interface ShelfAddReport {
+  inserted: number;
+  existed: number;
+  dropped: number;
+  shelf: ShelfRow;
+}
+
+/** 标签分组的一行（`shelf_groups`，后端 `ShelfGroupOut`） */
+export interface ShelfGroupRow {
+  id: number;
+  name: string;
+  color: string | null;
+  sort: number;
+  createdAt: number;
+}
+
+/** 标签树的一个叶子（标签或规则） */
+export interface ShelfTagLeaf {
+  id: number;
+  kind: ShelfKind;
+  name: string;
+  color: string | null;
+  sort: number;
+  itemCnt: number;
+  /** 侧栏该显示的张数（后端 `TagLeaf.shown_cnt`：rule 读 rule_cnt，其余 live_cnt；null=未知） */
+  shownCnt: number | null;
+  /** 其中缺失项数（rule 恒 null）；界面目前未用，留给后续「缺 K」口径 */
+  missingCnt: number | null;
+  /** 计数采样时间 */
+  cntAt: number;
+}
+
+/** 标签树的一个分组节点 */
+export interface ShelfTagGroup {
+  id: number;
+  name: string;
+  color: string | null;
+  sort: number;
+  shelves: ShelfTagLeaf[];
+}
+
+/** 一棵完整的标签树（后端 `ShelfTagTree`）：分组 + 未分组，一次取完 */
+export interface ShelfTagTree {
+  groups: ShelfTagGroup[];
+  ungrouped: ShelfTagLeaf[];
+  total: number;
+}
+
+/** 一张素材分别在哪些分类里（后端 `AssetShelves`） */
+export interface AssetShelves {
+  gid: number;
+  tags: string[];
+  groups: string[];
+}
+
+/** 摘分类的计划（默认全 false = 全保留；true 才摘） */
+export interface DetachPlan {
+  groups: boolean;
+  snaps: boolean;
+  tags: boolean;
+  pruneEmpty: boolean;
+}
+
+/** 移库计划（默认最保守） */
+export interface LibRemovePlan {
+  detach: DetachPlan;
+  deleteFiles: boolean;
+  keepMarker: boolean;
+  pruneEmpty: boolean;
+}
+
+/** 移库预览（确认框里的几行数字） */
+export interface LibRemovePreview {
+  libId: number;
+  root: string;
+  gidsAffected: number;
+  members: number;
+  byKind: Record<string, number>;
+  shelvesBecomeEmpty: number;
+  indexFile: string;
+  marker: string;
+}
+
+/** 清空时对灵感板 key 的分流：none = 不动板 / idKeys = 只删 id 型 key / all = 全删 */
+export type BoardScope = "none" | "idKeys" | "all";
+
+/** 清空范围（默认值由后端给，前端照抄一份默认用于首屏勾选态） */
+export interface ResetScope {
+  shelves: boolean;
+  shelfGroups: boolean;
+  boardLayout: BoardScope;
+  libs: boolean;
+  markers: boolean;
+  tombstones: boolean;
+  thumbCache: boolean;
+}
+
+/** 清空的预览/结果（后端 `ResetPlan`，dry_run 与执行共用结构） */
+export interface ResetPlan {
+  dryRun: boolean;
+  shelves: number;
+  shelfItems: number;
+  shelfGroups: number;
+  boardItems: number;
+  boardNotes: number;
+  boardAnn: number;
+  boardLinks: number;
+  libs: number;
+  tombstones: number;
+  markers: number;
+  thumbCache: number;
+  backupPath: string;
+  libFiles: { paths: string[] };
+  markerFiles: { paths: string[] };
+  thumbDirs: { paths: string[] };
+}
+
+/** 从备份恢复的报告（后端 `RestoreReport`） */
+export interface RestoreReport {
+  shelfGroups: number;
+  shelves: number;
+  shelfItems: number;
+  boardRows: number;
+  libs: number;
+  skipped: number;
+  renumbered: number;
+}
+
+/** `<数据目录>/backup` 里的一份备份（后端 `BackupEntry`） */
+export interface BackupEntry {
+  path: string;
+  name: string;
+  kind: string;
+  ts: number | null;
+  size: number;
+}
+
+/** 清无主占位的选项（默认最保守：只预览、不碰最近、不碰 RowGone） */
+export interface PruneOpts {
+  includeRecent: boolean;
+  includeRowGone: boolean;
+  dropTombstones: boolean;
+  recentDays: number;
+  dryRun: boolean;
+}
+
+/** 清无主占位的预览/结果（后端 `PrunePreview`） */
+export interface PrunePreview {
+  dryRun: boolean;
+  total: number;
+  byState: Record<string, number>;
+  noHash: number;
+  recoverable: number;
+  shelves: number;
+  deleted: number;
+  tombstones: number;
+  stale: number;
+  backupPath: string;
+  note: string;
+}
+
+/** 清空壳的结果（后端 `PruneStat`） */
+export interface PruneStat {
+  shelves: number;
+  deleted: number;
+  dryRun: boolean;
+}
+
+/** 对账进度（**一次一批**，前端循环调直到 done） */
+export interface RecountProgress {
+  shelf: number;
+  processed: number;
+  live: number;
+  total: number;
+  done: boolean;
+}
+
+/** 修复报告（后端 `RepairOut`） */
+export interface RepairReport {
+  hashed: number;
+  rebound: number;
+  reboundByTriple: number;
+  skippedNoHash: number;
+  skippedAmbiguous: number;
+  batches: number;
 }
 
 /** 落盘前体检：给「>100 个 / >2GB」与「同名三选」用 */
@@ -601,35 +887,96 @@ export interface Source {
   setSource(id: number, url: string): Promise<void>;
   /** 用系统浏览器打开链接（只放行 http/https） */
   openUrl(url: string): Promise<void>;
-  /** 手工标签 + 使用数 */
-  tags(): Promise<TagCount[]>;
-  /** 自动标签 + 使用数（后端按列聚合，不读前端当前页） */
-  autoTags(): Promise<TagCount[]>;
-  /** 单个素材的自动标签（已套用「手工优先」），带推导理由 */
-  autoTagsFor(a: Asset, manual: string[]): Promise<AutoTag[]>;
-  /** 一批素材各自的手工标签 */
-  assetTags(ids: number[]): Promise<[number, string[]][]>;
-  /** 批量打标签，返回真正新增条数 */
-  /** 建一个空标签（还没有素材也会出现在侧栏） */
-  tagCreate(name: string): Promise<void>;
-  tagAssets(ids: number[], tag: string): Promise<number>;
-  /** 批量去标签 */
-  untagAssets(ids: number[], tag: string): Promise<number>;
-  /** 从所有素材移除某标签 */
-  deleteTag(tag: string): Promise<number>;
-  /** 标签组 + 每组素材数/标签数 */
-  tagGroups(): Promise<TagGroup[]>;
-  /** 改标签颜色（null = 恢复默认） */
-  setTagColor(tag: string, color: string | null): Promise<void>;
-  /** 把标签放进分组（null = 未分组）；分组不存在会自动建 */
-  setTagGroup(tag: string, group: string | null): Promise<void>;
-  /** 标签改名；新名已存在时合并，返回合并过去的素材数 */
-  renameTag(oldName: string, newName: string): Promise<number>;
-  newGroup(name: string): Promise<void>;
-  renameGroup(oldName: string, newName: string): Promise<void>;
-  setGroupColor(name: string, color: string | null): Promise<void>;
-  /** 解散分组（标签回到未分组，不删标签） */
-  deleteGroup(name: string): Promise<number>;
+  /* ---------------- 分类（0.8：shelves 一套，取代 coll/snapshot/tag 三套） ----------------
+     数据层只有这两张表：`shelves`（本体）+ `shelf_items`（成员）。四种 kind：
+     group / snap / tag / rule。**成员只按页取**（INV-06 P5），不取全量数组。 */
+
+  /** 列分类（kind 省略 = 四种全要）。计数读物化列 `itemCnt/liveCnt/ruleCnt`，不扫表 */
+  shelfList(kind?: ShelfKind | null): Promise<ShelfRow[]>;
+  /** 新建分类。返回 id。`rule` 只有 kind='rule' 需要（且必须非空） */
+  shelfCreate(
+    kind: ShelfKind,
+    name: string,
+    color?: string | null,
+    grp?: number | null,
+    rule?: AutoRule | null,
+  ): Promise<number>;
+  shelfRename(id: number, name: string): Promise<void>;
+  /** 删分类。`backup` 默认 true：先写 `<data>/backup/shelf-del-*.json` 再删 */
+  shelfDelete(id: number, backup?: boolean): Promise<void>;
+  shelfSetColor(id: number, color: string | null): Promise<void>;
+  /** 把标签放进标签分组（null = 未分组） */
+  shelfSetGroup(id: number, grp: number | null): Promise<void>;
+  /** 读自动规则（kind='rule' 才有；其余 null） */
+  shelfGetRule(id: number): Promise<AutoRule | null>;
+  /** 写自动规则（写非空规则 = 这条分类变成 rule） */
+  shelfSetRule(id: number, rule: AutoRule): Promise<void>;
+  /** 从一个分类复制出另一个（规则可显式物化）。返回新行 */
+  shelfCopy(src: number, dstKind: ShelfKind, name: string): Promise<ShelfRow>;
+  /** 计数明细（含三类占位分别多少） */
+  shelfStats(id: number): Promise<ShelfStats>;
+  /** 一棵完整的标签树（分组 + 未分组，一次取完） */
+  shelfTagTree(): Promise<ShelfTagTree>;
+  /** 标签分组清单（只装标签的容器） */
+  shelfGroupList(): Promise<ShelfGroupRow[]>;
+  shelfGroupNew(name: string): Promise<number>;
+  shelfGroupRename(id: number, name: string): Promise<void>;
+  shelfGroupSetColor(id: number, color: string | null): Promise<void>;
+  shelfGroupDelete(id: number): Promise<void>;
+
+  /** 一页成员（含占位状态）。`limit` 后端会夹到 [1,2000]；不许传超大值取全量 */
+  shelfItemsPage(id: number, cursor?: number | null, limit?: number | null): Promise<ShelfPage>;
+  /** 规则型（`kind='rule'`）一页命中（跨库合并；游标是不透明字符串，只回传上次的 nextRuleCursor） */
+  shelfRulePage(id: number, cursor?: string | null, limit?: number | null): Promise<ShelfPage>;
+  /** 加成员（带存在性过滤，跨库不再静默丢弃） */
+  shelfItemsAdd(id: number, gids: number[]): Promise<ShelfAddReport>;
+  /** 把另一个分类的成员整批加进来（对应旧「按标签批量加」） */
+  shelfItemsAddFromShelf(dst: number, src: number, cap?: number | null): Promise<ShelfAddReport>;
+  /** 把一条规则的命中集物化加进来（唯一允许物化规则的路径） */
+  shelfItemsAddFromRule(dst: number, ruleShelf: number, cap?: number | null): Promise<ShelfAddReport>;
+  /** 去成员，返回真正移除的条数 */
+  shelfItemsRemove(id: number, gids: number[]): Promise<number>;
+
+  /** 这张素材在哪些分类里（侧栏那一行） */
+  shelvesOfAsset(gid: number): Promise<ShelfRow[]>;
+  /** 一批素材各自的归类（右键菜单一次查完） */
+  shelvesOfAssets(gids: number[]): Promise<AssetShelves[]>;
+  /** 这张素材命中了哪些自动标签（按规则现算） */
+  shelfRulesFor(gid: number): Promise<string[]>;
+
+  /** 开分类灵感板（board key = `shelf:<id>`），返回上板张数 */
+  shelfOpen(id: number): Promise<number>;
+  /** 分类板里 Ctrl+V：存盘入库后加进这个分类，返回刚入库的那张 */
+  shelfPaste(id: number): Promise<BoardPastedItem>;
+
+  /* ---- 维护 / 破坏性（只准主窗调） ---- */
+  /** 对账：**一次跑一批**（前端循环调到 done） */
+  shelfRecount(id: number, batch?: number | null): Promise<RecountProgress>;
+  /** 修复：补 hash + 认回失效 gid */
+  shelfRepair(limit?: number | null): Promise<RepairReport>;
+  /** 清空壳（kind<>'rule' 且无成员）。`dryRun` 默认 true */
+  shelfPruneEmpty(dryRun?: boolean): Promise<PruneStat>;
+  /** 清无主占位。**默认只预览**（PruneOpts.dryRun = true） */
+  shelfPrunePlaceholders(opts: PruneOpts): Promise<PrunePreview>;
+  /** 一键清空分类数据。`dryRun` 默认 true 只算条数 */
+  shelfReset(scope: ResetScope, dryRun?: boolean): Promise<ResetPlan>;
+  /** 从备份恢复（省略 path = 用最新一份） */
+  shelfRestoreBackup(path?: string | null): Promise<RestoreReport>;
+  /** 列 `<data>/backup` 下的备份 */
+  shelfListBackups(): Promise<BackupEntry[]>;
+
+  /** 移库前 dry-run */
+  libRemovePlan(libId: number): Promise<LibRemovePreview>;
+  /** 移库（真执行，只准主窗） */
+  libRemove(libId: number, plan: LibRemovePlan): Promise<{ libId: number; membersDetached: number; filesTrashed: number; retryNeeded: boolean; backupPath: string }>;
+
+  /* ---- 分类文件导出导入：schema 2 清单，走 `am_shelf_*`。
+     原图打包（zip）0.8 不提供：后端恒返回 null，调用方据此提示"暂不提供"。 ---- */
+  shelfExportManifest(id: number): Promise<string | null>;
+  shelfExportZip(id: number): Promise<number[] | null>;
+  shelfImportManifest(): Promise<ImportReport | null>;
+  /** 合并 / 差集 → 新分类 id（union/diff） */
+  shelfCombine(ids: number[], name: string, mode: "union" | "diff"): Promise<number>;
   /** 后台移动（跨盘「复制→删源」不再卡住界面）：立刻返回，
    *  进度走 `move://progress`，结束走 `move://done` */
   moveStart(paths: string[], target: string, policy?: MovePolicy): Promise<void>;
@@ -766,54 +1113,16 @@ export interface Source {
    */
   boardMount(board: string, path: string): Promise<BoardMounted>;
 
-  /* ---------------- 分组（0.2.x） ----------------
-     分组 = 用户点名要看的那一批素材（跨库）。存的是素材 id，**不搬文件**；
-     删分组只删"这一撮"的名单，素材一个都不动。 */
-  collList(): Promise<CollRow[]>;
-  collCreate(name: string): Promise<number>;
-  collRename(id: number, name: string): Promise<void>;
-  collDelete(id: number): Promise<void>;
-  /** 把一批素材加进分组，返回真正新增的条数 */
-  collAdd(id: number, ids: number[]): Promise<number>;
-  /** 把**整个标签**下的素材加进分组（只建关联，原文件不动）。返回真正新增的条数 */
-  collAddTag(id: number, tag: string): Promise<number>;
-  collRemove(id: number, ids: number[]): Promise<number>;
-  /** 这张素材在哪些分组里 */
-  collOf(gid: number): Promise<number[]>;
-  /** 为这个分组开一块灵感板（与快照板同一套画布）。返回上板张数 */
-  collOpen(id: number): Promise<number>;
-  /** 分组板里 Ctrl+V：剪贴板图片存盘入库后加进这个分组，返回刚入库的那张 */
-  collPaste(id: number): Promise<BoardPastedItem>;
+  /* ---------------- 全局命令面板（Ctrl+K，0.7.0） ----------------
+     面板是一扇独立小窗：它自己不能读库，候选（分组 / 快照）由后端现算现给。
+     四条命令都在 `ipc_guard.rs` 的 PALETTE 白名单里。 */
+  /** 面板要搜的两类东西。**每次唤起都重拉**（面板窗口常驻，缓存会列出已删的分组） */
+  paletteData(): Promise<PaletteData>;
+  /** 收起面板（Esc / 选中一条之后）。窗口留着复用 */
+  paletteClose(): Promise<void>;
+  /** 收起面板并把主窗拉到前台（"打开主页面"那一行） */
+  paletteMain(): Promise<void>;
 
-  /* ---------------- 快照（0.12.0） ----------------
-     快照记的是**图片的内容指纹**（不是 id、不是路径），所以图片改名、换目录、
-     换到另一个素材库之后，导回来照样能对上同一张图。导出的是清单，不含图片字节。 */
-  snapshotList(): Promise<SnapshotRow[]>;
-  /** 记了多少条 / 现在找得回几张（侧栏计数与网格列表口径不一致时提示用） */
-  snapshotStats(id: number): Promise<SnapshotStats>;
-  /** 新建（同名直接返回已有的那个）。返回 id */
-  snapshotCreate(name: string): Promise<number>;
-  snapshotRename(id: number, name: string): Promise<void>;
-  snapshotDelete(id: number): Promise<void>;
-  /** 把一批素材加进快照 */
-  snapshotAdd(id: number, ids: number[]): Promise<SnapshotAdd>;
-  /** 把某个标签下的全部图片加进快照（文件不动） */
-  snapshotAddTag(id: number, tag: string): Promise<SnapshotAdd>;
-  /** 对账：按内容哈希在当前所有库里重新找一遍 */
-  snapshotResolve(id: number): Promise<SnapshotResolve>;
-  snapshotRemove(id: number, hashes: string[]): Promise<number>;
-  /**
-   * 按**素材 id** 从快照里移除（灵感板 Delete 用）。
-   * 快照条目的身份是内容哈希，而板上只有 gid —— 换算放后端，
-   * 否则板窗为了删一张图要先 resolve 整份快照。返回真正移除的条数。
-   */
-  snapshotRemoveAssets(id: number, ids: number[]): Promise<number>;
-  /** 导出清单（.S-AssetManager）。返回最终路径，取消 = null */
-  snapshotExport(id: number): Promise<string | null>;
-  /** 导入清单（选文件对话框那版）。返回 `[id, 最终名字, 新增条数, 跳过条数]`，取消 = null */
-  snapshotImport(): Promise<[number, string, number, number] | null>;
-  /** 导出原始图片（.F-AssetManager，0.4.24 起；旧后缀 .P）。取消 = null */
-  snapshotExportZip(id: number): Promise<SnapshotZip | null>;
   /**
    * 双击 / 命令行传进来的导出文件：后端按**内容**判类型再导入。
    * `.P` 包会先让用户选解压目录 —— 那一步取消返回 null（不算错误）。
@@ -833,19 +1142,6 @@ export interface Source {
    * 文件名带年月日；超过单包上限自动分片。`path` 用来定位库，取消 = null。
    */
   exportLibraryZip(path?: string | null): Promise<LibraryZipOut | null>;
-  /** 开一块快照灵感板 */
-  snapshotOpen(id: number): Promise<number>;
-  /** 快照板里 Ctrl+V：存截图目录 + 入库 + 加进这个快照 */
-  snapshotPaste(id: number): Promise<BoardPastedItem>;
-  /**
-   * 合并 / 差集（P2.9）：把几份快照合成**一份新快照**，原件不动。
-   * 返回 `[新快照 id, 条数, 其中新写入的行数]`；重名自动加 ` (2)`。
-   */
-  snapshotCombine(
-    ids: number[],
-    name: string,
-    mode: "union" | "diff",
-  ): Promise<[number, number, number]>;
   /** 灵感板摆位：读上次摆的位置/尺寸/组（`[gid,x,y,w,h,grp]`）。读不到就空 */
   boardLayout(board: string): Promise<[number, number, number, number, number, number][]>;
   /**
@@ -931,8 +1227,6 @@ export interface Source {
   refsUsing(id: number): Promise<RefItem[]>;
   renamePlan(ids: number[], rule: RenameRule): Promise<RenameItem[]>;
   renameApply(items: [number, string][]): Promise<RenameResult>;
-  tagGetRule(tag: string): Promise<AutoRule | null>;
-  tagSetRule(tag: string, rule: AutoRule | null): Promise<void>;
   /** 每个库的独立 DB 文件：`[库根, 文件路径, 字节]` */
   libFiles(): Promise<[string, string, number][]>;
   /** 缩放另存（T38）。maxEdge=0 表示只转格式。取消返回 null */
@@ -968,6 +1262,8 @@ export interface Source {
     trashRetentionDays: number;
     /** 窗口外阴影色，`""` = 跟随主题 */
     shadowColor?: string;
+    /** 贴图默认尺寸：`original` = 按图像素 1:1（默认）；`fixed` = 旧默认长边 */
+    peekSize: "original" | "fixed";
   }): Promise<void>;
   /** 独立 webview 读阴影色 + 订阅主窗改色；返回取消监听 */
   initShadowColor(): () => void;
@@ -1004,8 +1300,6 @@ export interface Prefs {
   showTileName: boolean;
   /** 是否在详情里显示自动标签（按原始文件的格式/类型/像素/比例/体积推导） */
   autoTags: boolean;
-  /** 缓存上限（MB） */
-  cacheLimitMB: number;
   /** 主题：默认深色（与 FontManager 出厂一致），浅色可选 */
   /** "system" = 跟随系统（默认）；其余为强制深浅 */
   theme: "system" | "dark" | "light";
@@ -1063,6 +1357,15 @@ export interface Prefs {
    * 只作用于主窗 `.app-frame`，贴图窗 / 灵感板不读它。
    */
   mainBorder: string;
+  /**
+   * 贴图默认尺寸（owner 2026-12-11）：`"original"` = 按图像素 1:1（默认）；
+   * `"fixed"` = 固定长边（0.7.0 及以前的 342）。
+   *
+   * 同时存一份到后端 `ui-prefs.json`：贴图窗是独立 webview，`spawn_peek` 建窗那一刻
+   * 就要读它，前端 localStorage 那时不保证写好（见 main.rs 的 `UiPrefs::peek_size`）。
+   * 只决定**新贴的**默认尺寸 —— 用户在某张图上滚轮缩过的大小以那张图自己的记录为准。
+   */
+  peekSize: "original" | "fixed";
 }
 
 export const DEFAULT_PREFS: Prefs = {
@@ -1070,7 +1373,6 @@ export const DEFAULT_PREFS: Prefs = {
   view: "grid",
   showTileName: true,
   autoTags: true,
-  cacheLimitMB: 2048,
   theme: "system",
   motion: "system",
   warmThumbs: true,
@@ -1087,6 +1389,9 @@ export const DEFAULT_PREFS: Prefs = {
   locale: "system",
   shadowColor: "",
   mainBorder: "accent",
+  /* 贴图默认**原尺寸**（owner 2026-12-11）：一贴上去就是图自己的像素，
+     比屏幕大就超出屏幕，缩不缩由用户自己滚轮决定 */
+  peekSize: "original",
 };
 
 /** 合法的阴影颜色：空串（跟随主题）或 `#RRGGBB`。别的值一律退回跟随主题。 */
@@ -1179,10 +1484,6 @@ export function loadPrefs(): Prefs {
       view: p.view === "waterfall" ? "waterfall" : "grid",
       showTileName: p.showTileName !== false,
       autoTags: p.autoTags !== false,
-      cacheLimitMB:
-        typeof p.cacheLimitMB === "number" && p.cacheLimitMB > 0
-          ? p.cacheLimitMB
-          : DEFAULT_PREFS.cacheLimitMB,
       theme: p.theme === "light" || p.theme === "dark" ? p.theme : "system",
       motion: p.motion === "reduced" ? "reduced" : "system",
       warmThumbs: p.warmThumbs !== false,
@@ -1213,6 +1514,9 @@ export function loadPrefs(): Prefs {
       locale: typeof p.locale === "string" && p.locale ? p.locale : "system",
       shadowColor: normalizeShadowColor(p.shadowColor),
       mainBorder: normalizeMainBorder(p.mainBorder),
+      /* 白名单只有 `fixed`：判错成 fixed 的代价是"贴图永远小图"（用户以为坏了），
+         判错成 original 最多只是"图比预期大"。与后端 `normalize_peek_size` 同一口径。 */
+      peekSize: p.peekSize === "fixed" ? "fixed" : "original",
     };
   } catch {
     return { ...DEFAULT_PREFS };
@@ -1271,6 +1575,20 @@ export function fmtNum(n: number): string {
   if (n < 10000) return String(n);
   if (n < 100000000) return t("types.num_wan", { n: (n / 10000).toFixed(1) });
   return t("types.num_yi", { n: (n / 100000000).toFixed(2) });
+}
+
+/** 计数（张 / 项 / 条）的**唯一显示口径**：千分位；`null`/`undefined` = 未知 → `…`。
+ *
+ *  口径来源是契约（见 `ShelfRow.liveCnt: number | null  // null = 脏`）：语义上"未知"的
+ *  计数**绝不能显示成 0** —— 那是把"没算出来"说成"是空的"，用户会以为东西丢了（AM081-501）。
+ *
+ *  两条口径分工（别扩散）：
+ *  - 侧栏行 / 列表 / 分类视图头部 / 对话框计数 → **本函数**（千分位，如实显示）；
+ *  - `fmtNum`（万 / 亿）只给"进度 / 流水"这类需要压短的场景（移动进度、清点流水），
+ *    以及移动 / 删除确认里的文件数 —— 那些数字几千几万，压短才好读。
+ */
+export function fmtCount(n: number | null | undefined): string {
+  return n == null ? "…" : n.toLocaleString();
 }
 
 export function fmtTime(ts: number): string {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bold as BoldIcon,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   ClipboardPaste,
   LayoutGrid,
@@ -113,6 +114,8 @@ interface BoardBoot {
   snapshot?: { id: number; name: string };
   /** 分组板：这块板对应哪个分组（Ctrl+V 加进这个分组；只建关联，文件不动） */
   coll?: { id: number; name: string };
+  /** 0.8 分类板（新写入的唯一形态）：board key = `shelf:<id>`，kind 决定 UI 文案 */
+  shelf?: { id: number; kind: string; name: string };
   title: string;
   items: BoardItem[];
   more?: boolean;
@@ -127,7 +130,7 @@ function bootData(): BoardBoot | null {
   const b = (window as unknown as { __AM_BOARD__?: BoardBoot }).__AM_BOARD__;
   if (!b) return null;
   // 快照板可能**一张都没对上**（硬盘没插）：那也要开板并说明，不能当成"数据丢失"
-  if (!b.tag && !b.snapshot && !b.coll) return null;
+  if (!b.tag && !b.snapshot && !b.coll && !b.shelf) return null;
   return b;
 }
 
@@ -190,6 +193,35 @@ function fontCss(font: string): string {
     ? `"${font}", "Microsoft YaHei", "PingFang SC", sans-serif`
     : `"Microsoft YaHei", "PingFang SC", system-ui, sans-serif`;
 }
+
+/* ---------------- 缩略图档位（0.7.0 高清层） ----------------
+   板上的 `<img>` 是 `http://thumb.localhost/<id>?px=<档>&r=<mtime>`（见 main.rs `board_item`）。
+   放大到"屏幕像素 > 缩略图像素"时，把同一张图按更大的 px 再要一份挂上去 —— 这就是
+   "滚轮放大不再糊"的全部机制，不需要后端加任何命令。 */
+
+/** URL 里的 px 档位；读不到按 1024 算（老 URL / 手写的都不至于炸） */
+function pxOf(src: string): number {
+  const m = /[?&]px=(\d+)/.exec(src);
+  const n = m ? Number(m[1]) : 1024;
+  return Number.isFinite(n) && n > 0 ? n : 1024;
+}
+
+/** 换掉 px 档位（保留 `r=` 等其它参数）。`px=0` = 原文件。 */
+function srcWithPx(src: string, px: number): string {
+  return /[?&]px=\d+/.test(src)
+    ? src.replace(/([?&])px=\d+/, `$1px=${px}`)
+    : `${src}${src.includes("?") ? "&" : "?"}px=${px}`;
+}
+
+/** 这一张在当前缩放下该要多大档：取"够用"的最小档，都还不够就要原图（0）。
+ *  `2048` 是最后一档缩略图 —— 再大就直读原文件（48MB 以上后端会自己退回 1600）。 */
+function hiPxFor(need: number, base: number): number {
+  for (const p of [1024, 1600, 2048]) {
+    if (p >= need && p > base) return p;
+  }
+  return 0;
+}
+
 /** 左侧图层面板宽度（画布单位 = CSS px）。**改这里要同步 `.board-layers` 的 width**：
  *  fit / 居中要靠它把"看得见的那块"往右偏，否则内容会被面板压住一截。 */
 const LAYERS_W = 208;
@@ -319,6 +351,12 @@ export function Board() {
   const vp = useRef({ x: 0, y: 0, k: 1 });
   const [zoom, setZoom] = useState(1);
   const [vis, setVis] = useState<Set<number>>(new Set());
+  /** 当前挂了"高清层"的那些图（放大到超过缩略图像素时才挂，见 `hiPxFor`）。
+   *  用 Set 而不是逐张判断：换档要带**迟滞**，否则缩放到临界点时每帧都在挂/拆 <img>。 */
+  const [hi, setHi] = useState<Set<number>>(new Set());
+  /** 拖角改过尺寸之后 +1：`pos` 是 ref、改它不触发渲染，高清层就不知道盒子变大了。
+   *  这个计数器只用来把"尺寸变了"这件事推给那个 effect（每块板一次手势一次）。 */
+  const [hiTick, setHiTick] = useState(0);
   const [broken, setBroken] = useState<Set<number>>(new Set());
   /** 缩略图已经重试过几次（`id → 次数`）：次数进 `src` 的查询串，让 WebView 重新发请求 */
   const [thumbTry, setThumbTry] = useState<Map<number, number>>(new Map());
@@ -812,9 +850,26 @@ export function Board() {
     setVis((old) => (old.size === out.size && [...out].every((v) => old.has(v)) ? old : out));
   }, [items, boxById]);
 
+  /* 高清层：算出"这一帧该给哪几张挂大图"。
+     两个阈值（进入 1.02× / 退出 0.75×）是**迟滞**：只有一个阈值时，缩放停在临界点附近
+     会每帧挂上又拆掉 <img>，比糊更糟（一直闪）。 */
+  useEffect(() => {
+    const dpr = window.devicePixelRatio || 1;
+    const next = new Set<number>();
+    for (const it of items) {
+      if (!vis.has(it.id)) continue;
+      const b = pos.current.get(it.id) ?? boxById.get(it.id);
+      if (!b) continue;
+      const base = pxOf(it.src);
+      const need = b.w * zoom * dpr;
+      const on = hi.has(it.id) ? need > base * 0.75 : need > base * 1.02;
+      if (on) next.add(it.id);
+    }
+    if (next.size !== hi.size || [...next].some((id) => !hi.has(id))) setHi(next);
+  }, [zoom, vis, items, boxById, hi, hiTick]);
+
   /** 按给定包围盒 fit 进窗口并居中（`fit` 和「一键整理」共用：整理时新包围盒还没进 state） */
-  const fitTo = useCallback(
-    (w: number, h: number) => {
+  const fitTo = useCallback(    (w: number, h: number) => {
       const root = rootRef.current;
       if (!root) return;
       /* 图层面板占了左边一条：可见区从 `pad` 开始，否则 fit 之后内容被面板压住一截 */
@@ -858,6 +913,44 @@ export function Board() {
 
   /** 按内容包围盒 fit 进窗口并居中 */
   const fit = useCallback(() => fitTo(fitSize.w, fitSize.h), [fitTo, fitSize]);
+
+  /** 保持当前缩放，只把内容包围盒挪到可见区正中。
+   *  最大化 / 还原时用它 —— 窗口尺寸变了而画布 transform 没变，元素会留在原来的
+   *  左上角坐标上（看起来"跑"到右上角去了，owner 2026-12-11 报的就是这个）。 */
+  const centerView = useCallback(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const pad = layersOpen ? LAYERS_W : 0;
+    const W = (root.clientWidth || 1200) - pad;
+    const H = root.clientHeight || 800;
+    const v = vp.current;
+    v.x = pad + (W - fitSize.w * v.k) / 2;
+    v.y = (H - fitSize.h * v.k) / 2;
+    applyVp();
+    recompute();
+  }, [applyVp, recompute, layersOpen, fitSize]);
+
+  /* 最大化 ⇄ 还原：**窗口属性 + 内容位置**一起处理（owner 2026-12-11）。
+     · 最大化 → 不置顶（铺满整屏还置顶，别的窗口就永远点不到了）；
+     · 还原   → 回到置顶（板子本来就是"拖到一边对着主窗看参考"的工具窗）；
+     · 两种切换都把内容重新居中：窗口变大/变小，画布 transform 不会自己跟着改。
+     用户手动点过置顶开关的话，下一次最大化/还原会把它掰回这条规则 —— 这是有意的：
+     这条规则说的是"最大化时**默认**不置顶"，而不是"记住用户上次的临时选择"。 */
+  const wasMaxed = useRef(maxed);
+  useEffect(() => {
+    if (wasMaxed.current === maxed) return;
+    wasMaxed.current = maxed;
+    const want = !maxed;
+    setBoardTop(want);
+    void source
+      .boardTop(want)
+      .then((real) => setBoardTop(real))
+      .catch(() => setBoardTop(!want));
+    /* 等一帧：resize 事件先到、root 的新尺寸才生效。不延后的话居中按旧尺寸算，
+       最大化之后内容还是偏的。 */
+    const raf = requestAnimationFrame(() => centerView());
+    return () => cancelAnimationFrame(raf);
+  }, [maxed, centerView]);
 
   /** 把某个成员（图片 id 正 / 便签 `-nid` 负）挪到视口正中（装不下才缩）。
    *  图层面板点一行走这里 —— 图片和文字走同一条路。 */
@@ -1568,6 +1661,10 @@ export function Board() {
       const tag = boot?.tag;
       const coll = boot?.coll;
       const snap = boot?.snapshot;
+      const shelf = boot?.shelf;
+      /* 0.8：三种板的成员关系现在都落在 `shelf_items`，统一走 `shelfItemsRemove`。
+         新写入的板带 `shelf`（`shelf:<id>`）；旧的 `tag:/coll:/snap:` 板按已知 id 兜底。 */
+      const shelfId = shelf?.id ?? coll?.id ?? snap?.id;
       const want = new Set(ids);
       const tiles = items.filter((it) => want.has(it.id));
       /* 一张都对不上就直接走：这是"连按两下 Delete"的第二下，不该再提示。
@@ -1575,7 +1672,7 @@ export function Board() {
       if (!tiles.length) return;
       /* 板型不明（既没有标签也没有快照 / 分组）——正常构造不出来，但真发生了要说话，
          静默 return 是最难查的失效：用户只知道"按了没反应"。 */
-      if (!board || (!tag && !coll && !snap)) {
+      if (!board || (!tag && !coll && !snap && !shelf)) {
         setHint({ text: t("board.del_need_tag"), bad: true });
         return;
       }
@@ -1603,14 +1700,10 @@ export function Board() {
         setSel(next);
       }
       for (const L of dead) delLink(L.lid, false);
-      if (tag) {
-        void source.untagAssets(ids, tag).catch((e) => setHint({ text: String(e), bad: true }));
-      } else if (coll) {
-        void source.collRemove(coll.id, ids).catch((e) => setHint({ text: String(e), bad: true }));
-      } else if (snap) {
+      if (shelfId != null) {
         void source
-          .snapshotRemoveAssets(snap.id, ids)
-          .catch((e) => setHint({ text: String(e), bad: true }));
+          .shelfItemsRemove(shelfId, ids)
+          .catch((e: unknown) => setHint({ text: String(e), bad: true }));
       }
     },
     [items, boxById, boot?.board, boot?.tag, boot?.coll, boot?.snapshot, pushUndo, delLink]
@@ -1654,18 +1747,18 @@ export function Board() {
       return;
     }
     if (e.kind === "img") {
-      const tag = boot?.tag;
       const coll = boot?.coll;
       const snap = boot?.snapshot;
-      /* 恢复走和删除**相反的那一条**成员关系：摘标签的补回标签、删关联的补回关联、
-         删快照条目的补回快照。少了这一步就是"删除有撤销、但只在标签板上能撤"。 */
-      if (!tag && !coll && !snap) return;
+      const shelf = boot?.shelf;
+      /* 0.8：撤销 = 把成员重新加回同一个分类（`shelfItemsAdd`）。
+         新写入的板带 `shelf`；旧 `coll:/snap:` 板按 id 兜底；纯 `tag:` 板拿不到 id，
+         只能在重启后靠重开板恢复（W6 重指后补回，见批次说明）。 */
+      const shelfId = shelf?.id ?? coll?.id ?? snap?.id;
+      if (shelfId == null) return;
       void (async () => {
         try {
           const ids = e.tiles.map((it) => it.id);
-          if (tag) await source.tagAssets(ids, tag);
-          else if (coll) await source.collAdd(coll.id, ids);
-          else if (snap) await source.snapshotAdd(snap.id, ids);
+          await source.shelfItemsAdd(shelfId, ids);
           await source.boardPlace(
             board,
             e.boxes.map(({ id, box }) => [
@@ -2166,6 +2259,8 @@ export function Board() {
       }
       rememberMany(d.members.map((m) => m.key));
       if (d.members.some((m) => m.key < 0)) setNotes(notesRef.current);
+      /* 拖角改过尺寸：`pos` 是 ref，重渲染不会自己发生，高清层要重算一次该要多大档 */
+      setHiTick((n) => n + 1);
       drag.current = null;
       rootRef.current?.classList.remove("dragging-img");
       syncSelBox();
@@ -2611,14 +2706,41 @@ export function Board() {
        同一份位移会被用两次（图跟着窗口跑）。加选因此让给 Ctrl/⌘。 */
     if (e.button === 0 && e.shiftKey) {
       e.preventDefault();
-      void (async () => {
-        try {
-          const { getCurrentWindow } = await import("@tauri-apps/api/window");
-          await getCurrentWindow().startDragging();
-        } catch {
-          /* 浏览器预览里没有 Tauri 运行时：这条手势当没有 */
-        }
-      })();
+      /* ★ 0.7.0：**先等指针真的动了再拖窗**。
+         为什么要等：owner 同时要了「Shift + 左键双击 = 用默认程序打开」（和主界面一致）。
+         而 `startDragging()` 一调用，系统就进模态拖窗循环 —— 双击的第一下会被它吃掉，
+         第二下落在"拖过窗"的位置上，dblclick 很可能根本不合成。
+         加一道 4px 阈值：手不动就只是一次普通点击（双击照常），
+         真拖起来才进系统循环。4px 是"手抖"和"想拖"的分界，肉眼完全感觉不到延迟。 */
+      const sx = e.clientX;
+      const sy = e.clientY;
+      let fired = false;
+      const detach = () => {
+        window.removeEventListener("pointermove", onArm, true);
+        window.removeEventListener("pointerup", onUp, true);
+        window.removeEventListener("pointercancel", onUp, true);
+      };
+      const onArm = (ev: PointerEvent) => {
+        if (fired) return;
+        if (Math.hypot(ev.clientX - sx, ev.clientY - sy) < 4) return;
+        fired = true;
+        detach();
+        void (async () => {
+          try {
+            const { getCurrentWindow } = await import("@tauri-apps/api/window");
+            await getCurrentWindow().startDragging();
+          } catch {
+            /* 浏览器预览里没有 Tauri 运行时：这条手势当没有 */
+          }
+        })();
+      };
+      const onUp = () => {
+        fired = true;
+        detach();
+      };
+      window.addEventListener("pointermove", onArm, true);
+      window.addEventListener("pointerup", onUp, true);
+      window.addEventListener("pointercancel", onUp, true);
       return;
     }
     const noteEl = t.closest<HTMLElement>("[data-note]");
@@ -2868,16 +2990,16 @@ export function Board() {
     const snap = boot.snapshot;
     const coll = boot.coll;
     const tag = boot.tag;
+    const shelf = boot.shelf;
     /* 按住 Ctrl+V 会连发 keydown：粘贴要读剪贴板 + 可能扫一遍截图目录，
        不加这道闸，一次长按就能给你粘出二十张一模一样的图。 */
     if (pasting.current) return;
     pasting.current = true;
     try {
-      const it = snap
-        ? await source.snapshotPaste(snap.id)
-        : coll
-          ? await source.collPaste(coll.id)
-          : await source.boardPaste(tag!);
+      /* 0.8：分类板的热键粘贴**直接调 `am_shelf_paste(id)`**（`board_sink_of_key`
+         不认识 `shelf:<id>`，不能走 `am_board_paste(tag)`）。旧 coll:/snap: 板按 id 兜底。 */
+      const shelfId = shelf?.id ?? coll?.id ?? snap?.id;
+      const it = shelfId != null ? await source.shelfPaste(shelfId) : await source.boardPaste(tag!);
       const root = rootRef.current;
       const W = root?.clientWidth ?? 1200;
       const H = root?.clientHeight ?? 800;
@@ -3414,6 +3536,40 @@ export function Board() {
     return rows;
     /* `layersOpen` 进依赖：重新打开面板时按当前位置重排一次 */
   }, [items, notes, boxById, layersOpen]);
+
+  /* ---------------- 图层组（0.7.0） ----------------
+
+     owner 原话：「打组会在图层中加入一个组，并且将选中的东西放进这个组文件夹里，
+     类似 PS 的图层组」。数据模型**没有改**：组号仍然是 `board_items.grp` / `board_notes.grp`
+     上的一个整数（同值即同组），这里只是在**渲染层**把它折成"一个文件夹 + 缩进的成员"。
+
+     为什么不做嵌套：组号是单层整数，嵌套要再加一张父子表 + 迁移 + 拖拽重排，
+     而用户要的"像 PS 那样有个组文件夹"用单层就完全成立（PS 里绝大多数组也是单层的）。
+     折起来的时候**整组消失**（成员不单独出现），展开才逐行列出 —— 和 PS 一致。 */
+  type LayerRow = (typeof layerRows)[number];
+  const layerNodes = useMemo(() => {
+    type Node = { g: number; members: LayerRow[] } | { row: LayerRow };
+    const out: Node[] = [];
+    const done = new Set<number>();
+    for (const r of layerRows) {
+      const g = grpMap.get(r.key) ?? 0;
+      if (!g) {
+        out.push({ row: r });
+        continue;
+      }
+      if (done.has(g)) continue;
+      done.add(g);
+      out.push({ g, members: layerRows.filter((x) => grpMap.get(x.key) === g) });
+    }
+    return out;
+  }, [layerRows, grpMap]);
+  /** 组号 → 显示序号（「图层组 1」「图层组 2」）。按组号升序编号，重开板不变 */
+  const grpNo = useMemo(() => {
+    const ids = [...new Set(grpMap.values())].filter((g) => g > 0).sort((a, b) => a - b);
+    return new Map(ids.map((g, i) => [g, i + 1]));
+  }, [grpMap]);
+  /** 收起的组（默认全展开）。收起只是不画成员行，画布上的图一张不少 */
+  const [grpFold, setGrpFold] = useState<Set<number>>(new Set());
   /* 标注行：最上层排最前（PS 惯例），和画布的绘制顺序正好相反 */
   const annRows = useMemo(
     () => [...annLayers].sort((a, b) => b.z - a.z || b.aid - a.aid),
@@ -3535,7 +3691,16 @@ export function Board() {
         if (t.closest("[data-tauri-drag-region]") || t.closest(".board-anntools")) return;
         const cell = t.closest<HTMLElement>("[data-img]");
         if (cell) {
-          void source.peekOpen([Number(cell.dataset.img)], 0).catch(() => {});
+          const id = Number(cell.dataset.img);
+          /* Shift + 双击 = 用**默认程序**打开原文件（owner 2026-12-11）。
+             和主界面同一条手势（Views.tsx 的瓦片）。普通双击仍是"用贴图打开" ——
+             板上的双击是"我要看图"，交给贴图窗才不会打断手上的摆位。 */
+          if (e.shiftKey) {
+            const it = items.find((x) => x.id === id);
+            if (it) void source.openDefault(it.path).catch(() => {});
+            return;
+          }
+          void source.peekOpen([id], 0).catch(() => {});
         } else {
           fit();
         }
@@ -3618,6 +3783,28 @@ export function Board() {
                     loading="lazy"
                     onError={() => retryThumb(it.id)}
                   />
+                  {/* 高清层（0.7.0）：放大到超过缩略图像素时补一张更大的。
+                      和动图那层同一个套路（透明 → onLoad 淡入），失败就藏掉这一层、
+                      缩略图仍在底下，不会变成空白。**排在动图层之前**：动图悬停时要压住它，
+                      否则一张会动的 GIF 会被上面这层静态大图盖掉。 */}
+                  {hi.has(it.id) && (
+                    <img
+                      /* key 带上档位：同一张图换档时要**新建节点**。
+                         以前固定 key="hi"，`onError` 里那句 `display:none` 会跟着节点复用 ——
+                         一次失败（px=0 读到 48MB+ 的 PSD、原文件被移走）之后这个位置
+                         就永久空着，只能等缩放到阈值以下再放大才"复活"。 */
+                      key={`hi-${hiPxFor(b.w * zoom * (window.devicePixelRatio || 1), pxOf(it.src))}`}
+                      className="board-hi"
+                      src={srcWithPx(it.src, hiPxFor(b.w * zoom * (window.devicePixelRatio || 1), pxOf(it.src)))}
+                      alt=""
+                      draggable={false}
+                      decoding="async"
+                      onLoad={(e) => e.currentTarget.classList.add("ready")}
+                      onError={(e) => {
+                        e.currentTarget.style.display = "none";
+                      }}
+                    />
+                  )}
                   {/* 动图：**只有指针停在这张上**才挂原文件那一层，离开立刻拆掉（卸载即停止解码）。
                       原图解码比缩略图慢，所以先透明、加载完再淡入，避免切换瞬间闪一下白。 */}
                   {it.anim && it.raw && active === it.id && (
@@ -3992,7 +4179,130 @@ export function Board() {
             {!layerRows.length && !annRows.length && (
               <div className="board-layers-empty">{t("board.layers_empty")}</div>
             )}
-            {layerRows.map((r) => {
+            {layerNodes.map((node) => {
+              /* 组文件夹：一行"文件夹 + 图层组 N + 成员数"，点一下 = 整组选中并居中，
+                 双击 / 点箭头 = 收起展开。**成员行缩进 12px**，一眼看出从属关系。 */
+              if ("g" in node) {
+                const g = node.g;
+                const fold = grpFold.has(g);
+                const on = node.members.every((m) => sel.has(m.key));
+                return (
+                  <div key={`g${g}`}>
+                    <div
+                      className={`board-layer board-layer-grp ${on ? "on" : ""}`}
+                      data-layer-grp={g}
+                      title={t("board.grp_tip")}
+                      onClick={() => {
+                        const keys = node.members.map((m) => m.key);
+                        const s = new Set(keys);
+                        selRef.current = s;
+                        setSel(s);
+                        selectLink(null);
+                        const b = bboxOf(s);
+                        if (b) {
+                          const root = rootRef.current;
+                          const pad = layersOpen ? LAYERS_W : 0;
+                          const W = (root?.clientWidth || 1200) - pad;
+                          const H = root?.clientHeight || 800;
+                          const need = Math.min(1, (W * 0.86) / Math.max(1, b.w), (H * 0.86) / Math.max(1, b.h));
+                          const k = need < vp.current.k ? Math.max(0.04, need) : vp.current.k;
+                          vp.current.k = k;
+                          vp.current.x = pad + W / 2 - (b.x + b.w / 2) * k;
+                          vp.current.y = H / 2 - (b.y + b.h / 2) * k;
+                          applyVp();
+                          setZoom(k);
+                          recompute();
+                        }
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        setGrpFold((old) => {
+                          const n = new Set(old);
+                          if (n.has(g)) n.delete(g);
+                          else n.add(g);
+                          return n;
+                        });
+                      }}
+                    >
+                      <button
+                        className="board-layer-fold"
+                        title={fold ? t("board.grp_expand") : t("board.grp_fold")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setGrpFold((old) => {
+                            const n = new Set(old);
+                            if (n.has(g)) n.delete(g);
+                            else n.add(g);
+                            return n;
+                          });
+                        }}
+                      >
+                        {fold ? (
+                          <ChevronRight size={11} strokeWidth={2} />
+                        ) : (
+                          <ChevronDown size={11} strokeWidth={2} />
+                        )}
+                      </button>
+                      <span className="board-layer-ph board-layer-grpico">
+                        <Layers size={12} strokeWidth={1.8} />
+                      </span>
+                      <span className="board-layer-name">
+                        {t("board.grp_name", { n: grpNo.get(g) ?? 1 })}
+                      </span>
+                      <span className="board-layer-meta mono">{node.members.length}</span>
+                    </div>
+                    {!fold &&
+                      node.members.map((m) => {
+                        const r = m;
+                        return r.img ? (
+                          <div
+                            key={r.img.id}
+                            data-layer={r.img.id}
+                            className={`board-layer board-layer-in-grp ${sel.has(r.img.id) ? "on" : ""}`}
+                            title={`${r.img.name}\n${t("board.layer_focus_tip")}`}
+                            onClick={() => {
+                              setTopId(r.img!.id);
+                              const n = new Set([r.img!.id]);
+                              selRef.current = n;
+                              setSel(n);
+                              selectLink(null);
+                              focusAt(r.img!.id);
+                            }}
+                          >
+                            {broken.has(r.img.id) ? (
+                              <span className="board-layer-ph mono">
+                                {(r.img.name.split(".").pop() || "?").toUpperCase().slice(0, 4)}
+                              </span>
+                            ) : (
+                              <img src={r.img.src} alt="" draggable={false} loading="lazy" decoding="async" />
+                            )}
+                            <span className="board-layer-name">{r.img.name}</span>
+                          </div>
+                        ) : (
+                          <div
+                            key={`n${r.note!.nid}`}
+                            data-layer-note={r.note!.nid}
+                            className={`board-layer board-layer-note board-layer-in-grp ${sel.has(-r.note!.nid) ? "on" : ""}`}
+                            title={r.note!.text.replace(/\s+/g, " ").trim() || t("board.note_text_empty")}
+                            onClick={() => {
+                              const s = new Set([-r.note!.nid]);
+                              selRef.current = s;
+                              setSel(s);
+                              selectLink(null);
+                              focusAt(-r.note!.nid);
+                            }}
+                          >
+                            <span className="board-layer-ph board-layer-t">T</span>
+                            <span className="board-layer-name">
+                              {r.note!.text.replace(/\s+/g, " ").trim() || t("board.note_text_empty")}
+                            </span>
+                          </div>
+                        );
+                      })}
+                  </div>
+                );
+              }
+              const r = node.row;
               if (r.img) {
                 const it = r.img;
                 return (
@@ -4432,12 +4742,17 @@ export function Board() {
               放进去会让三连变成四颗，和图 2 对不上；放到动作组末尾则正好。
               另一个原因是宽度：板窗默认只有 450px，多一条 `board-sep` 会把板名挤没。 */}
           <button
+            /* 最大化时**强制不置顶**（owner 2026-12-11：铺满整块屏的板子再置顶，
+               就再也点不到别的窗口了）。这时按钮置灰、说清楚为什么。 */
             title={
-              boardTop
-                ? t("board.top_on_tip")
-                : t("board.top_off_tip")
+              maxed
+                ? t("board.top_maxed_tip")
+                : boardTop
+                  ? t("board.top_on_tip")
+                  : t("board.top_off_tip")
             }
-            className={boardTop ? "on" : ""}
+            className={boardTop && !maxed ? "on" : ""}
+            disabled={maxed}
             onClick={toggleTop}
           >
             {boardTop ? (
@@ -4461,7 +4776,17 @@ export function Board() {
           </button>
           <button
             title={maxed ? t("board.restore_tip") : t("board.max_tip")}
-            onClick={() => void source.winToggleMax().catch(() => {})}
+            onClick={() => {
+              void source
+                .winToggleMax()
+                .catch(() => {})
+                .finally(() => {
+                  /* AM081-518：状态变了就通知 `useWindowMaxed` 立刻重读。
+                     `resize` 可能比 Windows 真正翻转状态更早到，只靠它会让「置顶」
+                     一直灰到重开板（`disabled={maxed}`）。 */
+                  window.dispatchEvent(new Event("am-win-state"));
+                });
+            }}
           >
             {maxed ? (
               /* 还原：后面一个方框的右上两笔画出来，前面压一个完整的 —— 就是 Windows 还原键 */

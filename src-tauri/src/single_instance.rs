@@ -61,7 +61,7 @@ pub fn argv_file() -> Option<String> {
 
 #[cfg(windows)]
 mod platform {
-    use super::{request_path, REQUEST_NAME};
+    use super::request_path;
     use std::ffi::c_void;
 
     /* 自己声明 kernel32 入口（理由见文件头：不引 windows-sys）。句柄一律 isize。 */
@@ -169,10 +169,6 @@ mod platform {
         });
     }
 
-    /// 请求文件名（单测断言用）
-    pub fn request_file_name() -> &'static str {
-        REQUEST_NAME
-    }
 }
 
 /// 抢守卫：`true` = 首实例可以继续启动；`false` = 已有实例在跑（已通知它），调用方退出。

@@ -153,6 +153,77 @@ pub struct CopyOutcome {
     /// 这次**写过文件**的所有目标目录（含本来就有、这次只做了合并的）：
     /// 调用方要逐个扫一遍，否则"往已有子目录里加文件"这条路上，新文件要等下次扫描才出现
     pub touched: Vec<PathBuf>,
+    /// 逐项的 `(源绝对路径, 目标绝对路径)`，**只给后端用**。
+    ///
+    /// 用途：复制完成后要把分类归属继承到副本上（施工图 §4.6.5），那一步需要
+    /// "这个源对应哪个新路径"。`#[serde(skip)]` 是刻意的 —— 这个列表可能上万条，
+    /// 前端的 IPC 载荷已经够大了，它一条都用不上。
+    #[serde(skip)]
+    pub pairs: Vec<(String, String)>,
+}
+
+/* ---------------------------------------------------------------- 复制策略 */
+
+/// 设置项里"复制是否继承分类"的键（`index.db` 的 `meta` 表）。
+pub const COPY_INHERITS_KEY: &str = "ui.copy_inherits_classification";
+
+/// 复制路径的行为开关。
+///
+/// 只有一项，但**必须显式传**：施工图 §4.6.5 的裁决是"复制默认继承分类"，
+/// 而"不继承"只在"我想复制一个不带整理的干净版"时才成立 —— 把这件事做成
+/// 一个隐式默认值，出错时无从解释。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyPolicy {
+    /// 副本是否继承源的分类归属（分组 / 快照 / 标签）
+    pub inherits_classification: bool,
+}
+
+impl Default for CopyPolicy {
+    fn default() -> Self {
+        // 施工图 §4.6.5：**默认开**。理由：复制的心智是"再来一份同样的"，
+        // 不继承的话用户得重新标一遍，会认为是 bug。
+        Self {
+            inherits_classification: true,
+        }
+    }
+}
+
+/// 从 `index.db` 的 `meta` 表读这条设置；**读不到就用默认值 `true`**。
+///
+/// 为什么读不到就默认开：0.8 之前没有这个设置项，老用户的库里一行都没有。
+/// "没有设置"的含义是"没表达过意见"，那就按裁决的默认值走 —— 也正好等于
+/// 0.4.5 以来"复制会带标签"的既有行为，不制造行为突变。
+pub fn copy_policy_from_meta(c: &Connection) -> CopyPolicy {
+    let v: Option<String> = c
+        .query_row(
+            "SELECT v FROM meta WHERE k = ?1",
+            rusqlite::params![COPY_INHERITS_KEY],
+            |r| r.get(0),
+        )
+        .ok();
+    let inherits = match v.as_deref() {
+        Some("0") | Some("false") | Some("off") => false,
+        Some("1") | Some("true") | Some("on") => true,
+        _ => CopyPolicy::default().inherits_classification,
+    };
+    CopyPolicy {
+        inherits_classification: inherits,
+    }
+}
+
+/// 复制 + 策略的完整结果（`pairs` 供分类继承用）。
+#[derive(Debug, Clone, Default)]
+pub struct CopyExt {
+    pub outcome: CopyOutcome,
+    pub policy: CopyPolicy,
+}
+
+impl CopyExt {
+    /// 副本是否该继承分类（命令层据此决定要不要调 `carry::rebind_copy`）。
+    pub fn should_inherit(&self) -> bool {
+        self.policy.inherits_classification
+    }
 }
 
 /// 在 `dir` 里给 `name` 找一个不冲突的文件名：`名字 (2).ext`。
@@ -195,7 +266,14 @@ fn copy_one_file(src: &Path, dest_dir: &Path, out: &mut CopyOutcome) {
     };
     let target = unique_file_path(dest_dir, &name);
     match std::fs::copy(src, &target) {
-        Ok(_) => out.copied += 1,
+        Ok(_) => {
+            out.copied += 1;
+            // 记下"这一份源落在了哪个新路径"：分类继承（§4.6.5）靠它找新 gid
+            out.pairs.push((
+                src.to_string_lossy().to_string(),
+                target.to_string_lossy().to_string(),
+            ));
+        }
         Err(e) => {
             /* 半截文件不能留着：否则下次扫描会把它当一张坏图入索引 */
             let _ = std::fs::remove_file(&target);
@@ -243,7 +321,26 @@ fn copy_dir_tree(src: &Path, dest_parent: &Path, depth: usize, out: &mut CopyOut
 /// 把一批外部文件/文件夹**复制进** `dest_dir`（目标里同名不覆盖，目录合并）。
 ///
 /// 只做磁盘动作，**不碰索引**：入库由 `App::import_files` 负责（那里知道库在哪）。
+///
+/// 等价于 `copy_into_with_policy(sources, dest_dir, CopyPolicy::default()).outcome`
+/// —— 旧签名一个字节都没改（调用方不用动）。
 pub fn copy_into(sources: &[PathBuf], dest_dir: &Path) -> CopyOutcome {
+    copy_into_with_policy(sources, dest_dir, CopyPolicy::default()).outcome
+}
+
+/// 同 [`copy_into`]，但把**复制策略**一起带回来。
+///
+/// 施工图 §4.6.5：复制完成后要给副本继承分类归属。那件事需要 `index.db` 连接 +
+/// 重扫之后的新 gid，`fsops` 这一层只有磁盘操作，做不到 —— 所以这里只负责
+/// "把策略和逐项 from→to 交出去"，真正的 `carry::rebind_copy` 由命令层在
+/// 重扫之后调用（顺序：复制 → 重扫 → 继承，和"移动 → 重扫 → 迁移"同构）。
+///
+/// `policy.inherits_classification == false` 时命令层跳过继承，副本就是"白纸一张"。
+pub fn copy_into_with_policy(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    policy: CopyPolicy,
+) -> CopyExt {
     let mut out = CopyOutcome::default();
     for src in sources {
         if !src.exists() {
@@ -266,7 +363,7 @@ pub fn copy_into(sources: &[PathBuf], dest_dir: &Path) -> CopyOutcome {
             copy_one_file(src, dest_dir, &mut out);
         }
     }
-    out
+    CopyExt { outcome: out, policy }
 }
 
 /// 落盘前的体检结果：前端据此弹「>100 个 / >2GB」的二次确认、
@@ -1106,6 +1203,57 @@ mod tests {
             assert!(dst.join(format!("f{}.txt", i)).exists());
             assert!(!src.join(format!("f{}.txt", i)).exists());
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 复制策略（0.8 §4.6.5）：默认**继承**分类；设置里显式关掉才不继承。
+    /// 同时钉住 `pairs` —— 分类继承要靠它把"源路径"映射到"副本路径"。
+    #[test]
+    fn copy_policy_defaults_to_inherit_and_records_pairs() {
+        let base = std::env::temp_dir().join(format!("am-copy-policy-{}", std::process::id()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.png"), b"AAA").unwrap();
+
+        // ① 没设置过 → 默认 true（老库一行 meta 都没有，不许因此变成"不继承"）
+        let conn = crate::db::open(&base.join("t.db")).unwrap();
+        assert!(copy_policy_from_meta(&conn).inherits_classification);
+
+        // ② 显式关掉
+        conn.execute(
+            "INSERT INTO meta (k, v) VALUES (?1, '0') \
+             ON CONFLICT(k) DO UPDATE SET v = '0'",
+            rusqlite::params![COPY_INHERITS_KEY],
+        )
+        .unwrap();
+        assert!(!copy_policy_from_meta(&conn).inherits_classification);
+
+        // ③ 策略跟着结果一起回来，且 `pairs` 记了真实落点（同名自动 (2)）
+        std::fs::write(dst.join("a.png"), b"OLD").unwrap();
+        let ext = copy_into_with_policy(&[src.join("a.png")], &dst, CopyPolicy::default());
+        assert!(ext.should_inherit(), "默认策略必须继承");
+        assert_eq!(ext.outcome.copied, 1);
+        assert_eq!(ext.outcome.pairs.len(), 1);
+        let (from, to) = &ext.outcome.pairs[0];
+        assert_eq!(from, &src.join("a.png").to_string_lossy().to_string());
+        assert!(
+            to.ends_with("a (2).png"),
+            "同名要另起名字（不许覆盖），实际：{to}"
+        );
+
+        // ④ 关掉开关 → `should_inherit()` 为 false，命令层据此跳过继承
+        let ext = copy_into_with_policy(
+            &[src.join("a.png")],
+            &dst,
+            CopyPolicy {
+                inherits_classification: false,
+            },
+        );
+        assert!(!ext.should_inherit());
 
         let _ = std::fs::remove_dir_all(&base);
     }

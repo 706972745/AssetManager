@@ -20,6 +20,8 @@ export interface HotkeySet {
   together: string;
   /** 贴图与灵感板**交替**显示（互斥切换） */
   swap: string;
+  /** 全局命令面板（0.7.0）：不打开主界面也能弹出来搜分组 / 快照 */
+  palette: string;
 }
 
 /* `Alt+F1`（截完直接进剪贴板）在 0.1.20 删掉了：
@@ -33,6 +35,9 @@ export const DEFAULT_HOTKEYS: HotkeySet = {
   toggle: "",
   together: "Alt+F3",
   swap: "Shift+F3",
+  /* 0.7.0：默认 Ctrl+K（owner 指定）。它是**系统级**的 —— 注册成功后，
+     别的软件里按 Ctrl+K 也会把面板叫出来，这正是需求要的"不打开主页面也能用"。 */
+  palette: "Ctrl+K",
 };
 
 const KEY = "am.hotkeys.v1";
@@ -55,6 +60,9 @@ export function loadHotkeys(): HotkeySet {
         toggle,
         together: hadTogether ? v.together! : DEFAULT_HOTKEYS.together,
         swap: typeof v.swap === "string" ? v.swap : DEFAULT_HOTKEYS.swap,
+        /* 老配置里没有这个字段：**给默认值**（不是空）。0.7.0 之前没有面板，
+           所以"没写过"只可能是升级上来的用户，默认值正是他们要的。 */
+        palette: typeof v.palette === "string" ? v.palette : DEFAULT_HOTKEYS.palette,
       };
     }
   } catch {
@@ -86,6 +94,7 @@ export function hotkeyBindings(h: HotkeySet): [string, string][] {
     [h.toggle, "peek_toggle"],
     [h.together, "peek_board_together"],
     [h.swap, "peek_board_swap"],
+    [h.palette, "palette"],
   ];
 }
 

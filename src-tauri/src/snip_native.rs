@@ -50,6 +50,7 @@ const INPUT_MOUSE: u32 = 0;
 /// `MOUSEINPUT.dwFlags`：`mouseData` 那一格会被解释成滚轮增量。
 /// 一格 = `WHEEL_DELTA` = 120；**负数是向下**（与 `WM_MOUSEWHEEL` 同口径）。
 const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+
 /// 选区框与把手**专用的紫**（0.6.15，owner 指定）。
 ///
 /// 为什么不用 `pal.accent`：浅色主题的 accent 是实拍取色的 `#2080F0`（Windows 蓝），
@@ -116,6 +117,10 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONDOWN: u32 = 0x0204;
+/// 右键**抬起**。0.6.18 之前我们只接"按下"：取消在按下那一瞬就把窗口销毁了，
+/// 于是这一记抬起没人接、被系统投给光标底下的真实窗口 —— 那正是
+/// 「截图取消成功、底下却弹出系统右键菜单」的成因（详见 `mouse_hook` 那一节）。
+const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MBUTTONDOWN: u32 = 0x0207;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_TIMER: u32 = 0x0113;
@@ -194,6 +199,14 @@ const IDC_SIZENS: usize = 32645;
 const IDC_SIZEALL: usize = 32646;
 /// `GetSystemMetrics` 的两条索引（光标尺寸，系统可能不是 32）
 const SM_CXCURSOR: i32 = 13;
+/// 光标高度。**必须两条都问**：用户的指针大小是系统设置，不是 32×32 常量。
+const SM_CYCURSOR: i32 = 14;
+/// `CURSORINFO.flags` 的这一位 = 光标此刻**正在显示**。
+/// 没有它就不该抓：有些程序（全屏游戏、远程桌面、某些播放器）会临时把光标藏起来，
+/// 那时候抓到的是一张空图，贴进截图里就是一个"凭空多出来的方块"。
+const CURSOR_SHOWING: u32 = 0x0000_0001;
+/// `DrawIconEx` 的绘制方式：颜色 + 掩码都画（另外两档只画掩码 / 只画图标本体）。
+const DI_NORMAL: u32 = 0x0003;
 /// 一次提示的默认存活时间（插入失败那类"必须读完"的话）
 const NOTICE_MS: u64 = 2600;
 /// 滚轮调线宽那一句的生命周期：**短**。它是在确认"这一下滚到了什么"，
@@ -385,9 +398,32 @@ extern "system" {
     fn GetKeyState(vk: i32) -> i16;
     fn LoadCursorW(inst: isize, name: *const u16) -> isize;
     fn GetAsyncKeyState(vk: i32) -> i16;
+    /* ---- 鼠标指针（T2 · 截图里显示/隐藏指针） ---- */
+    /// 当前**屏幕上那个指针**是谁、在哪儿、此刻显示不显示。
+    fn GetCursorInfo(pci: *mut CursorInfo) -> i32;
+    /// 光标的**热点**（箭头的尖、手型的指尖…）+ 它那两张位图。
+    /// ⚠ 它返回的 `hbmMask` / `hbmColor` 是**副本**，调用方必须 `DeleteObject`，
+    /// 不删就是一次会话漏两个 GDI 句柄（这个文件为 GDI 泄漏专门修过一轮）。
+    fn GetIconInfo(hicon: isize, pii: *mut IconInfo) -> i32;
+    fn DrawIconEx(
+        hdc: Hdc,
+        x: i32,
+        y: i32,
+        hicon: isize,
+        cx: i32,
+        cy: i32,
+        istep: u32,
+        hbr_flicker: isize,
+        flags: u32,
+    ) -> i32;
     fn SendMessageW(h: Hwnd, m: u32, w: usize, l: isize) -> isize;
     fn SetTimer(h: Hwnd, id: usize, ms: u32, f: usize) -> usize;
     fn KillTimer(h: Hwnd, id: usize) -> i32;
+    /* ---- 剪贴板：**只**用来做 Ctrl+C 的预检（见 `clip_free`），不负责写入 ----
+       写入仍然走 `am_core::clipimg`（arboard），那里面 CF_DIB / PNG 的坑太多。
+       这里只需要"现在有没有人占着剪贴板"这一个事实，两个裸 API 就够。 */
+    fn OpenClipboard(h: Hwnd) -> i32;
+    fn CloseClipboard() -> i32;
     fn ScreenToClient(h: Hwnd, p: *mut PointI) -> i32;
     /* ---- 窗口识别（0.5.x 取色器 + 窗口截图） ----
        覆盖层是整屏 topmost 的，`WindowFromPoint` 只会命中它自己；
@@ -492,6 +528,13 @@ extern "system" {
     /// 只在 `long_scroll_target` 那一支（`cfg(not(test))`）用得到。
     #[allow(dead_code)]
     fn GetCurrentThreadId() -> u32;
+    /// **进程级 GDI / USER 句柄计数**（`GR_GDIOBJECTS = 0`）。
+    ///
+    /// 这是唯一能测出"句柄到底漏没漏"的真值：静态量归零只能证明"我记了账"，
+    /// 而这里读的是系统记的数。只在 `#[ignore]` 的那条 GDI 回归门里用
+    /// （见 `edit_font_tests::gdi_font_cycle_leaks_nothing`）。
+    #[allow(dead_code)]
+    fn GetGuiResources(h: isize, flags: u32) -> u32;
 }
 
 /* `CreateCursor` 造**单色**光标：两张 1bpp 掩码（AND / XOR），热点自己给。
@@ -544,6 +587,12 @@ extern "system" {
     ) -> isize;
     fn SelectObject(dc: Hdc, o: Hgdiobj) -> Hgdiobj;
     fn DeleteObject(o: Hgdiobj) -> i32;
+    /// 查一个 GDI 句柄的现在时（`c = 0` 且 `pv` 为空时只返回结构大小）。
+    /// 单测用它确认"`CreateFontW` 真给了个句柄"。
+    /// **别拿它证明"已经删掉了"**：GDI 句柄槽会被并行测试立刻复用，
+    /// 已删的槽位照样返回 92（= `sizeof(LOGFONTW)`），那条断言是看运气的。
+    #[allow(dead_code)]
+    fn GetObjectW(o: Hgdiobj, c: i32, pv: *mut c_void) -> i32;
     fn SetBkMode(dc: Hdc, mode: i32) -> i32;
     fn SetTextColor(dc: Hdc, c: u32) -> u32;
     /* AM-0007 修 2：EDIT 的底与字**只能**在 `WM_CTLCOLOREDIT` 里设，
@@ -2832,6 +2881,40 @@ struct RotDrag {
     undo: bool,
 }
 
+/// 一次 `GetCursorInfo` 的结果（Win32 `CURSORINFO`，x64 下 24 字节）
+#[repr(C)]
+#[derive(Default)]
+struct CursorInfo {
+    cb_size: u32,
+    flags: u32,
+    hcursor: isize,
+    pt: PointI,
+}
+
+/// 一次 `GetIconInfo` 的结果（Win32 `ICONINFO`）。热点是光标**左上角到"尖"的距离**。
+#[repr(C)]
+#[derive(Default)]
+struct IconInfo {
+    f_icon: i32,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    hbm_mask: isize,
+    hbm_color: isize,
+}
+
+/// 会话开始时抓下来的鼠标指针：一块**不透明**的小图 + 它左上角的位置。
+///
+/// 为什么叫 `bits` 而不是 `png`：它就是交付帧里那 4 字节/像素的 BGRA 直拷贝源，
+/// 中间不编码、不解码 —— 交付路径上多一次编解码就是几十毫秒。
+struct CursorImg {
+    w: i32,
+    h: i32,
+    /// BGRA，行优先，长度 = `w*h*4`，**每个像素的 alpha 都是 255**（见 `grab_cursor_tile`）
+    bits: Vec<u8>,
+    /// 左上角的**客户区坐标**（= 屏幕坐标 − 虚拟桌面原点），与 `sel` / `base` 同一套
+    at: [i32; 2],
+}
+
 struct Ctx {
     w: i32,
     h: i32,
@@ -2860,6 +2943,21 @@ struct Ctx {
     /// 右键 = 移除当前块；交付取所有块的**并集**（块内不透明、块间透明）。
     /// 单块时行为与老版本完全一致。
     areas: Vec<[i32; 4]>,
+    /// **框选遮罩的历史**（0.7.0，owner：`, / .` 回溯截图历史）。
+    ///
+    /// 存的是"每次提交改选区手势之后的 `(areas, sel)`"，`mask_at` 是当前所在的那一帧。
+    /// 为什么只记遮罩、不记 `ops`：这两个键的语义是"让用户重新框选范围"——
+    /// 标注是**画在遮罩之上**的，回退遮罩时留着更符合直觉（重新框好范围，
+    /// 之前画的箭头还在，不用重画）。
+    mask_hist: Vec<(Vec<[i32; 4]>, Option<[i32; 4]>)>,
+    /// 当前停在 `mask_hist` 的哪一帧（`.len()-1` = 最新）
+    mask_at: usize,
+    /// `Tab` 检测模式的第二档：true = 检测**界面元素**（子控件），false = 检测**窗口**。
+    /// 判据落在 `pick_window_hwnd_ex`：窗口档取 `GA_ROOT`，元素档从根窗口逐层往下钻。
+    detect_elem: bool,
+    /// 快捷键面板这一帧是不是被"鼠标压在上面"收起来了（`over_ui` 要跟着一起失效，
+    /// 否则面板看不见却还在吃点击 —— 那比挡内容更糟）。
+    keys_hidden: bool,
     ops: Vec<Op>,
     redo: Vec<Op>,
     tool: Tool,
@@ -3289,11 +3387,130 @@ struct Ctx {
     /// 洞里显示的是**实时页面**（不是我们画的），所以除了提示条上那个「已拼 Npx」
     /// 之外没有任何东西需要跟着每帧更新。
     long_render_at: Option<std::time::Instant>,
+    /* ★ T2：会话开始时抓下来的鼠标指针（`None` = 那一刻屏幕上没有指针）。
+       **默认不显示**（`show_cursor == false`），按 `O` 才合成进交付图。
+       不做持久化：owner 要的是"默认隐藏"，不是"记住上次"。 */
+    cursor_img: Option<CursorImg>,
+    show_cursor: bool,
     // 交付结果
     done: Option<Done>,
 }
 
 unsafe impl Send for Ctx {}
+
+/// 会话开始时抓一次**鼠标指针**（T2）。
+///
+/// 为什么必须"开始时抓一次"，不能交付时再问：
+/// · 交付那一刻光标底下是我们自己的覆盖层，`GetCursorInfo` 只会返回**十字准星**；
+/// · 它在这几百毫秒里可能已经挪开、或者变成别的手型（悬停在按钮 / 输入框上）。
+/// 用户按下 F1 那一瞬间屏幕上的那个指针，只有当场才能固化下来。
+///
+/// ## 为什么把指针画进"一块屏幕像素"里，而不是存一张带 alpha 的位图
+/// `DrawIconEx` 往 32bpp DIB 上画时**会不会写 alpha 没有任何保证**（掩码类光标和
+/// alpha 类光标走的是内部两条不同的路径；结果多半是 alpha 全 0 = 透明）。
+/// 与其赌它，不如利用一个确定的事实：底图不透明。所以先把指针所在那一小块
+/// **从冻结帧里裁出来**当底，再把指针压上去 —— 得到的是一块完全不透明的图，
+/// 交付时 1:1 直拷，不参与任何 alpha 混合，也就不可能串色/发灰。
+/// 代价（说清）：那块底是"按下 F1 那一刻"的像素，之后底下页面变了也照样贴它 ——
+/// 这与 `base` 冻结帧本来同一条语义（截图里的所有像素都是那一刻的）。
+///
+/// 长度上限：光标再大也就 128px（系统最大指针 256 在 250% 缩放下才出现），
+/// 这里按 `SM_*` 夹到 [16, 128]，多出来的算"系统给了个我们没见过的光标"，
+/// 宁可裁掉边角也不让会话多分配几 MB。
+unsafe fn grab_cursor_tile(shot: &screen::Shot) -> Option<CursorImg> {
+    let mut ci = CursorInfo {
+        cb_size: std::mem::size_of::<CursorInfo>() as u32,
+        ..Default::default()
+    };
+    if GetCursorInfo(&mut ci) == 0 || ci.flags & CURSOR_SHOWING == 0 || ci.hcursor == 0 {
+        return None;
+    }
+    /* 热点：决定"指针画在哪个像素上"。拿不到就按左上角对齐 —— 位置上差几像素，
+       总比整块丢掉强。 */
+    let mut ii = IconInfo::default();
+    let (hx, hy) = if GetIconInfo(ci.hcursor, &mut ii) != 0 {
+        let (hx, hy) = (ii.x_hotspot as i32, ii.y_hotspot as i32);
+        /* 两张位图是副本，必须自己删（失败也删：删不掉的句柄同样是泄漏）。
+           删完之后 `ii` 里那两个值是野句柄，所以下面一律不再用 `ii`。 */
+        if ii.hbm_color != 0 {
+            DeleteObject(ii.hbm_color);
+        }
+        if ii.hbm_mask != 0 {
+            DeleteObject(ii.hbm_mask);
+        }
+        (hx, hy)
+    } else {
+        (0, 0)
+    };
+    let w = GetSystemMetrics(SM_CXCURSOR).clamp(16, 128);
+    let h = GetSystemMetrics(SM_CYCURSOR).clamp(16, 128);
+    /* 指针块左上角的**屏幕坐标**：热点就是那个"尖"，所以左上角 = 热点位置 − 热点偏移 */
+    let (x0, y0) = (ci.pt.x - hx, ci.pt.y - hy);
+
+    /* ① 先把冻结帧里那一块抄出来当底（RGBA → BGRA，alpha 强制 255） */
+    let mut tile = vec![0u8; (w * h * 4) as usize];
+    for yy in 0..h {
+        for xx in 0..w {
+            let sx = x0 + xx - shot.x;
+            let sy = y0 + yy - shot.y;
+            let o = ((yy * w + xx) * 4) as usize;
+            let (r, g, b) = if sx >= 0
+                && sy >= 0
+                && (sx as u32) < shot.w
+                && (sy as u32) < shot.h
+            {
+                let k = ((sy as u32 * shot.w + sx as u32) * 4) as usize;
+                (shot.rgba[k], shot.rgba[k + 1], shot.rgba[k + 2])
+            } else {
+                /* 屏幕边上抓到半只手：缺的部分填黑，不整块放弃 */
+                (0, 0, 0)
+            };
+            tile[o] = b;
+            tile[o + 1] = g;
+            tile[o + 2] = r;
+            tile[o + 3] = 255;
+        }
+    }
+
+    /* ② 把指针压到这块底上（`DrawIconEx` 直接画在内存 DC 里，不需要屏幕 DC） */
+    let mem = CreateCompatibleDC(0);
+    if mem == 0 {
+        return None;
+    }
+    let mut bi = BitmapInfo::default();
+    bi.header.bi_size = std::mem::size_of::<BitmapInfoHeader>() as u32;
+    bi.header.bi_width = w;
+    /* 负高度 = **自上而下**存储，与 `tile` / `shot.rgba` 的行序一致 */
+    bi.header.bi_height = -h;
+    bi.header.bi_planes = 1;
+    bi.header.bi_bit_count = 32;
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let bmp = CreateDIBSection(mem, &bi, 0, &mut bits, 0, 0);
+    if bmp == 0 || bits.is_null() {
+        DeleteDC(mem);
+        return None;
+    }
+    let old = SelectObject(mem, bmp);
+    std::ptr::copy_nonoverlapping(tile.as_ptr(), bits as *mut u8, tile.len());
+    DrawIconEx(mem, 0, 0, ci.hcursor, w, h, 0, 0, DI_NORMAL);
+    /* 读回：**alpha 一律按 255 收口**。`DrawIconEx` 写不写 alpha 没保证，
+       而这块图后面是按"不透明直拷"用的 —— 留着它写出来的 0 会让指针变成一块空洞。 */
+    let mut out = std::slice::from_raw_parts(bits as *const u8, tile.len()).to_vec();
+    for px in out.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    /* ③ 收干净 GDI：先换回旧对象再删（选着删 = 句柄泄漏 + 那块 DC 之后画什么都不对） */
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+
+    Some(CursorImg {
+        w,
+        h,
+        bits: out,
+        at: [x0 - shot.x, y0 - shot.y],
+    })
+}
 
 static CTX: Mutex<Option<Box<Ctx>>> = Mutex::new(None);
 
@@ -3458,6 +3675,29 @@ unsafe fn free_edit_caret() {
     }
 }
 
+/// 文字输入框的字体句柄（`start_text` 建、销毁点回收）。
+///
+/// **所有权在我们手上**：`WM_SETFONT`（0x0030）只是把字体"借"给控件用，
+/// EDIT 销毁时系统**不会**删它 —— 全文件二十几个 `CreateFontW` 里只有这一处
+/// 没有配对 `DeleteObject`（审计用真 EDIT 窗口跑 200 次：GDI 净增 200、
+/// 且窗口销毁后句柄仍有效，已确证）。攒满进程的 1 万 GDI 上限后 `CreateFontW`
+/// 会在各处静默失败，症状是"截图里的文字和提示条整体不显示"—— 比崩溃难查得多，
+/// 所以这把字体必须像插入符位图一样记账 + 成对回收。
+static EDIT_FONT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// 输入框销毁之后回收字体（**必须在 `DestroyWindow(ed)` 之后调**，理由同插入符位图：
+/// 还选在活控件里的字体被删掉，控件下一次重绘就会用野句柄）。
+///
+/// `swap(0)` 取走即清空 —— "还过就不许再还"：三个销毁点都可能走到（提交、Esc 收尾、
+/// 会话收尾的遗留框），重复调只会有一次真删。
+unsafe fn free_edit_font() {
+    use std::sync::atomic::Ordering;
+    let old = EDIT_FONT.swap(0, Ordering::SeqCst);
+    if old != 0 {
+        DeleteObject(old);
+    }
+}
+
 /// 本程序当前是不是前台（`WM_ACTIVATEAPP` 写、消息循环读）。
 ///
 /// **为什么是"写标记 + 事后读"而不是在消息处理里直接干**：
@@ -3475,41 +3715,86 @@ fn esc_key_down() -> bool {
     unsafe { GetAsyncKeyState(0x1B) < 0 }
 }
 
-/* ==================== 长截图期间的鼠标独占（0.6.17 三轮） ====================
+/* ==================== 截图期间的鼠标独占（0.6.18 扩到整场） ====================
 
-   owner 的原话：「应该只能滚动才对，其他都不能操作」。`WS_EX_TRANSPARENT` 是
-   **整窗**让出鼠标的：滚轮确实穿到了底下那个页面（这是我们要的），但**点击也一起
-   穿过去了** —— 于是用户点一下就把前台交给了底下那个窗口：焦点一走，Esc / Ctrl+S
-   全部投给别人，用户看到的就是"卡死 + 快捷键失效"（真机两轮复现）。
+   **本节修的是什么**：普通截图里按右键"取消"，截图确实关了，可光标底下那个
+   真实窗口照样弹出它自己的系统右键菜单（owner 复现）。逐条排除：
 
-   窗口级样式没有"只让滚轮穿透"这种档位，所以这里改用**低级鼠标钩子**
-   （`WH_MOUSE_LL`）把它精确切开：
-   · 按下 / 抬起（左中右）→ **一律吞掉**（`return 1`），底下窗口收不到，前台不会跑；
-   · 滚轮 / 移动 → 放行（`CallNextHookEx`），页面照常滚、光标照常动。
+   · 覆盖层窗口的 ex-style 是 `WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`
+     （见 `run()` 里的 `CreateWindowExW`），**没有** `WS_EX_TRANSPARENT`；
+     `LWA_COLORKEY` 只挂在文字输入框那个 EDIT 子窗口上，覆盖层自己不用色键 ——
+     所以"按下"那一记**不会**穿到下层，`wnd_proc` 的 `WM_RBUTTONDOWN` 收得到（这是
+     这一整节的关键前提：症状不是"按下漏了"，而是"只漏了抬起"）。
+   · 取消路径里也没有 `SetForegroundWindow` / `ShowWindow` / `SetCapture` 这类
+     会把消息交出去的调用 —— 会话收尾就是 `DestroyWindow`。
 
-   成对纪律（这条比一般样式更狠：**钩子不摘 = 整个系统的鼠标按键全废**）：
-   · 装：`long_live_start`；摘：`long_live_stop`（`exit_long` / `drop_long` 都会走到）；
-   · `HOOK_ACTIVE` 是给钩子回调看的开关，**先清它再摘钩子**；
-   · 进程退出时系统会自动摘（这是最后一道保险，不能当设计依赖）。
+   漏掉的是**抬起**：取消发生在 `WM_RBUTTONDOWN` 里，`right_click_rollback` 直接写
+   `done = cancel`，消息循环 break、`DestroyWindow` —— 所有这些都发生在用户**手指
+   还按着右键**的时候。等手指松开，那一记 `WM_RBUTTONUP` 已经没有窗口可投，系统按
+   "鼠标在哪投给谁"给了光标底下的真实窗口。Explorer / Chromium / 记事本 的右键菜单
+   都是在 `WM_RBUTTONUP`（或它触发的 `WM_CONTEXTMENU`）上弹的 —— 于是用户看到的
+   就是"截图关了 + 底下菜单冒出来"。
 
-   ⚠️ 钩子回调里**绝不碰 `CTX` 锁**：钩子是在我们自己的 UI 线程泵消息时被调的，
-   而那时线程可能正持有锁（`long_live_tick` 全在锁内）。所以回调只做两件事 ——
-   把按钮/坐标写进静态量、`PostMessage` 叫醒主循环；真正的分派在
-   `wnd_proc` 的 `WM_APP_LONGCLICK` 里、锁是干净的。
+   **为什么不能靠"多写一条 `WM_RBUTTONUP` 分支"**：窗口在按下那一瞬就销毁了，
+   抬起时没有窗口能接它。要么把整个取消推迟到抬起（改交互语义），要么在**系统层面**
+   把这一记拦下来 —— 这里选后者：低级鼠标钩子（`WH_MOUSE_LL`）在这条消息到达任何
+   窗口之前就把它吃掉。
+
+   **为什么是"整场截图"装钩子、而不只在长截图里装**：长截图那套（`HOOK_ALL`）是为了
+   把"点击"与"滚轮"分开（那时覆盖层挂着 `WS_EX_TRANSPARENT`，连点击也一起让给底下了）。
+   普通截图同样需要它 —— 但只需要它对**右键**生效（`HOOK_RMB`），左键 / 中键 / 滚轮 /
+   移动一律放行，否则整个截图界面就点不动、画不了。
+
+   **失焦 / 弹对话框时自动让路**：模式 2 只在覆盖层持前台时才吞右键。截图里会弹
+   **阻塞式**系统对话框（插入图片、另存为），那时右键属于对话框，吞掉就等于把它弄哑、
+   而取消还会在对话框底下偷偷生效；万一哪天 `SetForegroundWindow` 没生效，钩子干脆
+   全放行，交给上面那条兜底路径（`WM_RBUTTONDOWN` 吞 + `WM_RBUTTONUP` 取消）——
+   两条路落地的是同一个 `right_click_cancel`，不会出现"右键彻底没反应"。
+
+   **普通截图模式下的时序（这是修 bug 的核心，改动任何一处都要重新想一遍）**：
+   ① 按下 → **只记账**（`RMB_HELD = true`），不叫醒主循环 —— 此时绝不能取消，
+      会话一销毁，下面那一记抬起就漏出去了；
+   ② 抬起 → **先吞、再** `PostMessage(WM_APP_RCLICK)` —— 顺序反过来就有"窗口已经
+      没了、这一记还在路上"的窗口期，等于没修。
+
+   取舍判据抽成纯函数 `hook_swallow`（单测锁得住），回调只做副作用。
+
+   **成对纪律**（钩子不摘 = 全系统的鼠标按键都可能被我们吞掉，比任何截图 bug 都严重）：
+   · 装：`run()` 在 `ShowWindow` 之前一次（`hook_arm(HOOK_RMB)`）—— 放在那里是因为
+     它上面所有"建不出来就 return"的分支都还没装钩子，不需要配对摘；
+   · 切：长截图开始 `hook_arm(HOOK_ALL)`，结束 `hook_relax()`（退回 HOOK_RMB）；
+   · 摘：`run()` 的唯一收尾处 `hook_off()`，幂等；
+   · **看门狗**：回调第一件事判 `CUR`。没有会话还挂着钩子 = 某条收尾路径漏了，
+     回调立刻把模式归零并放行 —— 顶多白装一个钩子，绝不丢整台机器的右键。
+
+   ⚠️ 回调里**绝不碰 `CTX` 锁**：钩子是在我们自己的 UI 线程泵消息时被调的，那时
+   线程可能正持有锁（`long_live_tick` 全在锁内），在回调里再 `lock()` 就是自死锁。
+   所以回调只写静态量 + `PostMessage` 叫醒主循环，真正的分派在 `wnd_proc` 里。
 
    ⚠️ 回调必须**尽快返回**：系统对低级钩子有 `LowLevelHooksTimeout`（默认 300ms），
-   超时就跳过我们 —— 那一下点击就会漏到底下窗口。这里只有几次原子写，不会超。
+   超时就跳过我们 —— 那一下点击就会漏到底下窗口。这里只有几次原子读写，
+   连日志都不打（`log_runtime` 要碰文件系统，钩子里做 I/O 是自找超时）。
 */
 
-/// 低级鼠标钩子的句柄（0 = 没装）。
+/// 钩子模式：0 = 没装 / 放行，1 = 全吞（长截图），2 = 只吞右键（普通截图）。
+///
+/// **为什么是"模式"而不是"装/不装"**：进/退长截图一场里要来回切好几次，
+/// 每次重装钩子都要走一遍系统级安装；切模式只是写一个原子量。
+static HOOK_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 钩子句柄（0 = 没装）。
 static MOUSE_HOOK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-/// 钩子开关：**只有长截图期间为 true**，其余时间回调立刻放行。
-static HOOK_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// 钩子抓到的那一下：0 = 没有，1/2/3 = 左/右/中键按下。
+/// 长截图模式抓到的那一下：0 = 没有，1/2/3 = 左/右/中键按下。
 static HOOK_BTN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// 钩子抓到的那一下的屏幕坐标。
+/// 长截图模式抓到的那一下的屏幕坐标。
 static HOOK_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static HOOK_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// 普通截图模式：**已经吞下一记右键按下、还没吞到它的抬起**。
+static RMB_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 钩子模式取值（见 `HOOK_MODE`）。
+const HOOK_OFF: u32 = 0;
+const HOOK_ALL: u32 = 1;
+const HOOK_RMB: u32 = 2;
 
 /// 钩子回调叫醒主循环用的私有消息（`WM_APP` 之上）。
 const WM_APP_LONGCLICK: u32 = 0x8001;
@@ -3521,6 +3806,12 @@ const WM_APP_LONGCLICK: u32 = 0x8001;
 /// （`EDIT_INK` 注释里那笔账）。所以 `WM_COMMAND` 里用 `try_lock`，
 /// 抢不到就投这一记消息，等那一层锁放开后从消息循环回来再算宽度，语义完全一样。
 const WM_APP_EDITFIT: u32 = 0x8002;
+/// 普通截图里"右键**抬起**已经到了、而且已经被吞掉"叫醒主循环用的私有消息。
+///
+/// 单独一条、不复用 `WM_APP_LONGCLICK`：两条消息的语义完全不同（一条是长截图的
+/// 点按分派、一条是取消会话），复用会让 `wnd_proc` 靠 `long_on` 猜是哪一个 ——
+/// 猜错一次就是"长截图里点一下把整场截图取消了"。
+const WM_APP_RCLICK: u32 = 0x8003;
 
 const WH_MOUSE_LL: i32 = 14;
 const LL_M_DOWN: [u32; 3] = [0x0201, 0x0204, 0x0207]; // 左 / 右 / 中 按下
@@ -3543,13 +3834,71 @@ extern "system" {
     fn CallNextHookEx(h: isize, code: i32, wp: usize, lp: isize) -> isize;
 }
 
-/// 低级鼠标钩子：长截图期间吞掉所有按键，只放行滚轮与移动。
+/// 这一记该不该吞。**纯函数** —— 单测直接锁这张表，不去碰真钩子。
+///
+/// `alive` = 会话窗口还在（`CUR != 0`）。它同时就是**看门狗**：没有会话时无论模式
+/// 停在几，一律放行。把"看门狗"写成这张表的一个入参（而不是回调里散落的 if），
+/// 是为了让"漏摘钩子最坏会怎样"能被一条单测钉死。
+fn hook_swallow(mode: u32, msg: u32, alive: bool) -> bool {
+    if !alive || mode == HOOK_OFF {
+        return false;
+    }
+    match mode {
+        /* 长截图：按下 / 抬起（左中右）全吞，滚轮与移动放行 —— 与 0.6.17 逐字一致 */
+        HOOK_ALL => LL_M_DOWN.iter().chain(LL_M_UP.iter()).any(|&v| v == msg),
+        /* 普通截图：**只吞右键**。左键（框选 / 画笔）、中键（贴图）、滚轮（粗细）、
+           移动（放大镜）一个都不能碰 —— 吞了它们等于"截图界面点不动"。 */
+        HOOK_RMB => msg == LL_M_DOWN[1] || msg == LL_M_UP[1],
+        _ => false,
+    }
+}
+
+/// 低级鼠标钩子：按 `HOOK_MODE` 决定吞谁（来龙去脉见本节开头那一大段）。
 unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
     use std::sync::atomic::Ordering;
-    if code < 0 || !HOOK_ACTIVE.load(Ordering::SeqCst) {
+    /* `code < 0` 是约定：必须原样往下传，而且这时 `lp` 不可信 */
+    if code < 0 {
+        return CallNextHookEx(0, code, wp, lp);
+    }
+    let mode = HOOK_MODE.load(Ordering::SeqCst);
+    if mode == HOOK_OFF {
+        return CallNextHookEx(0, code, wp, lp);
+    }
+    let h = CUR.load(Ordering::SeqCst);
+    /* ★ 看门狗：没有活跃会话还挂着钩子 = 某条收尾路径漏了。立刻把模式归零并放行。
+       这条比任何收尾代码都重要：漏摘钩子的代价是整台机器的右键（模式 2）或全部
+       按键（模式 1）都没反应，而这里只是白装了一个钩子。 */
+    if h == 0 {
+        HOOK_MODE.store(HOOK_OFF, Ordering::SeqCst);
+        RMB_HELD.store(false, Ordering::SeqCst);
         return CallNextHookEx(0, code, wp, lp);
     }
     let m = wp as u32;
+    if !hook_swallow(mode, m, true) {
+        return CallNextHookEx(0, code, wp, lp);
+    }
+    if mode == HOOK_RMB {
+        /* 截图里会弹**阻塞式**系统对话框（插入图片、另存为）：那时右键属于对话框，
+           吞掉等于把它弄哑，而取消还会在对话框底下偷偷生效。前台不是我们就不吞 ——
+           这条判据只在模式 2 加（长截图那边前台本来就可能是底下那个页面）。 */
+        if GetForegroundWindow() != h {
+            return CallNextHookEx(0, code, wp, lp);
+        }
+        if m == LL_M_DOWN[1] {
+            /* 按下只记账，**不取消**：现在取消就等于"窗口先销毁、抬起后到"（本 bug） */
+            RMB_HELD.store(true, Ordering::SeqCst);
+        } else {
+            /* 抬起：先吞（本函数返回 1 才是真的吞）再叫醒主循环去取消。
+               `swap` 取回"这一记抬起是不是欠着的" —— 系统偶尔会补发/重投，
+               不配对就会因为一条孤立的抬起把会话取消掉。 */
+            let held = RMB_HELD.swap(false, Ordering::SeqCst);
+            if held {
+                PostMessageW(h, WM_APP_RCLICK, 0, 0);
+            }
+        }
+        return 1;
+    }
+    /* ---------- 长截图（HOOK_ALL）---------- */
     if let Some(i) = LL_M_DOWN.iter().position(|&v| v == m) {
         let ms = &*(lp as *const MsllHookStruct);
         HOOK_X.store(ms.pt.x, Ordering::SeqCst);
@@ -3557,52 +3906,66 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
         HOOK_BTN.store(i as u32 + 1, Ordering::SeqCst);
         /* 吞掉之后系统不会再给任何窗口发消息 —— 主循环会睡死，所以必须自己叫醒它。
            110ms 后那条抓帧定时器也能兜住，但点按钮要等 110ms 才响应，手感是"迟钝"。 */
-        let h = CUR.load(Ordering::SeqCst);
-        if h != 0 {
-            PostMessageW(h, WM_APP_LONGCLICK, 0, 0);
-        }
+        PostMessageW(h, WM_APP_LONGCLICK, 0, 0);
         return 1;
     }
-    if LL_M_UP.iter().any(|&v| v == m) {
-        /* 抬起也要吞：只吞按下不吞抬起的话，底下窗口会收到"抬起但没有按下"的怪序列
-           （有的控件会停在按下态，或者干脆判定成拖拽）。 */
-        return 1;
-    }
-    CallNextHookEx(0, code, wp, lp)
+    /* 抬起也要吞：只吞按下不吞抬起的话，底下窗口会收到"抬起但没有按下"的怪序列
+       （有的控件会停在按下态，或者干脆判定成拖拽）。 */
+    1
 }
 
-/// 装上鼠标钩子（长截图开始时）。**幂等**：已经装过就直接返回。
+/// 装上鼠标钩子并设置模式。**幂等**：已经装过就只改模式，不再走系统级安装。
 ///
-/// 装失败（返回 0）时必须把 `HOOK_ACTIVE` 关回去 —— 否则"以为在吞、其实没吞"，
-/// 行为与不装时完全一样却看不出来，排查时会绕很大一圈。
+/// 装失败（`SetWindowsHookExW` 返回 0）时把模式归 0 并写一行日志 —— 否则
+/// "以为在吞、其实没吞"，行为与不装时一模一样却看不出来，排查要绕一大圈。
+/// 失败不影响右键取消：覆盖层不是透明窗，`WM_RBUTTONDOWN` / `WM_RBUTTONUP`
+/// 照旧会到 `wnd_proc`，走的是同一条 `right_click_cancel`。
 #[cfg(not(test))]
-unsafe fn long_hook_on() {
+unsafe fn hook_arm(mode: u32) {
     use std::sync::atomic::Ordering;
+    /* 换模式时把上一场的账清干净：`HOOK_BTN` 是长截图还没被 `WM_APP_LONGCLICK`
+       取走的那一下，`RMB_HELD` 是普通截图还没等到抬起的那一下 —— 进/退长截图的
+       切换点不该背着任何一边。 */
+    HOOK_BTN.store(0, Ordering::SeqCst);
+    RMB_HELD.store(false, Ordering::SeqCst);
     if MOUSE_HOOK.load(Ordering::SeqCst) != 0 {
-        HOOK_ACTIVE.store(true, Ordering::SeqCst);
+        HOOK_MODE.store(mode, Ordering::SeqCst);
         return;
     }
-    HOOK_BTN.store(0, Ordering::SeqCst);
     let h = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), GetModuleHandleW(std::ptr::null()), 0);
     if h != 0 {
         MOUSE_HOOK.store(h, Ordering::SeqCst);
-        HOOK_ACTIVE.store(true, Ordering::SeqCst);
+        HOOK_MODE.store(mode, Ordering::SeqCst);
     } else {
-        HOOK_ACTIVE.store(false, Ordering::SeqCst);
-        crate::log_runtime_opt("[long] mouse hook FAIL：装不上，点击不会被拦住");
+        HOOK_MODE.store(HOOK_OFF, Ordering::SeqCst);
+        crate::log_runtime_opt("[hook] mouse hook FAIL：装不上，右键改由窗口消息兜住");
     }
 }
 
-/// 摘掉鼠标钩子。**幂等**，可以在任何收尾路径上重复调（`deliver_to` / `exit_long` /
-/// `run()` 的善后都会来一遍）—— 这条必须比别的地方更狠：钩子没摘 = 整个系统的
-/// 鼠标按键全部失效，那比任何截图 bug 都严重。
+/// 长截图结束：钩子从"全吞"退回"只吞右键"。会话已经收尾（`CUR == 0`）时整个摘掉。
 ///
-/// 顺序：**先关开关再摘钩子**。反过来的话，摘掉那一瞬间若有一记点击正在回调里，
-/// 会走到 `CallNextHookEx` 之外的分支去（虽然无害，但逻辑上要保证"开关关了就一定放行"）。
+/// **为什么不在这里无条件摘**：整场普通截图都要靠它接那一记"抬起"；长截图只是它的
+/// 一个更狠的模式。真摘钩子的地方只有 `run()` 的收尾，和一个幂等的兜底。
 #[cfg(not(test))]
-unsafe fn long_hook_off() {
+unsafe fn hook_relax() {
     use std::sync::atomic::Ordering;
-    HOOK_ACTIVE.store(false, Ordering::SeqCst);
+    if CUR.load(Ordering::SeqCst) != 0 {
+        hook_arm(HOOK_RMB);
+    } else {
+        hook_off();
+    }
+}
+
+/// 摘掉鼠标钩子。**幂等**，任何收尾路径都可以重复调 —— 这条必须比别处更狠：
+/// 钩子没摘 = 整个系统的鼠标按键都可能被我们吞掉，比任何截图 bug 都严重。
+///
+/// 顺序：**先关模式再摘钩子**。反过来的话，摘掉那一瞬间若有一记点击正在回调里，
+/// 会走到 `CallNextHookEx` 之外的分支去（虽无害，但"模式关了就一定放行"要成立）。
+#[cfg(not(test))]
+unsafe fn hook_off() {
+    use std::sync::atomic::Ordering;
+    HOOK_MODE.store(HOOK_OFF, Ordering::SeqCst);
+    RMB_HELD.store(false, Ordering::SeqCst);
     HOOK_BTN.store(0, Ordering::SeqCst);
     let h = MOUSE_HOOK.swap(0, Ordering::SeqCst);
     if h != 0 {
@@ -3611,9 +3974,11 @@ unsafe fn long_hook_off() {
 }
 
 #[cfg(test)]
-unsafe fn long_hook_on() {}
+unsafe fn hook_arm(_mode: u32) {}
 #[cfg(test)]
-unsafe fn long_hook_off() {}
+unsafe fn hook_relax() {}
+#[cfg(test)]
+unsafe fn hook_off() {}
 
 /// 把输入框的配色换成 `(ink, key)`，并把底刷换成键色刷。
 ///
@@ -5072,13 +5437,16 @@ enum TextDbl {
 /// · 滚轮 / `[` `]` → `wheel_at` 与 `WM_KEYDOWN 0xDB|0xDD`
 /// · `F` 形状填充 → `WM_KEYDOWN 0x46`
 /// · `F1` 重新截图 → `WM_KEYDOWN 0x70` → `Ctx::restart_snip`
-/// · 右键移除当前块 → `WM_RBUTTONDOWN` → `Ctx::right_click_rollback`
+/// · 右键移除当前块 → `WM_RBUTTONDOWN` / `WM_RBUTTONUP`（0.6.18 起**落地在抬起**，
+///   见 `mouse_hook` 那一节：按下就落地会把抬起漏给底下窗口）→ `Ctx::right_click_rollback`
 /// · `A`（文字工具）描边/填充 → `WM_KEYDOWN 0x41 if !ctrl && tool == Text`
 /// · `Ctrl+R` 旋转 → `WM_KEYDOWN 0x52 if ctrl` → `Ctx::rotate_enter`
 /// · `Del` 删除选中元素 → `WM_KEYDOWN 0x2E` → `Ctx::delete_edit_op`
 /// · `Ctrl+A` / `Ctrl+C` / `Ctrl+S` / `Ctrl+Z` / `Esc` / 中键 → 老键位，未改
-const KEYS_ROWS: [(&[&str], &str, &str); 12] = [
-    (&["框外拖"], "再框一块（多框选）", "拼接方向 Tab"),
+/// · `C` 复制色值并退出 → `WM_KEYDOWN 0x43 if !ctrl` → `finish_after_color_copy`
+/// · `O` 显示/隐藏鼠标指针 → `WM_KEYDOWN 0x4F if !ctrl` → `Ctx::show_cursor`
+const KEYS_ROWS: [(&[&str], &str, &str); 17] = [
+    (&["框外拖"], "再框一块（多框选）", "拼接方向 Shift+Tab"),
     (&["再点工具"], "回到选框（可拖选区）", "二级条里改样式"),
     (&["滚轮"], "线条粗细（Shift 4px）", "[ ] 也能调"),
     (&["F"], "形状填充", "二级条可切矩形 / 椭圆"),
@@ -5089,8 +5457,18 @@ const KEYS_ROWS: [(&[&str], &str, &str); 12] = [
     (&["Del"], "删除选中的元素", "Ctrl+Z 可撤销"),
     (&["Ctrl", "A"], "选中整屏", "↑↓←→ 微调"),
     (&["Ctrl", "C"], "复制到剪贴板", "Ctrl+S 存到截图库"),
+    (&["C"], "复制色值并退出", "放大镜可见时才有"),
     (&["Esc"], "取消", "中键 贴图　　Ctrl+Z 撤销"),
+    (&["O"], "显示 / 隐藏鼠标指针", "默认隐藏"),
+    /* 0.7.0 三条：历史回溯 / 检测档 / 指针微调（owner 2026-12-11） */
+    (&[",", "."], "回溯 / 前进框选历史", "回到上一次的框选"),
+    (&["Tab"], "切换窗口 / 界面元素检测", "Shift+Tab 切拼接方向"),
+    (&["W", "A", "S", "D"], "指针移动 1 像素", "有选区时"),
 ];
+
+/// 遮罩历史的深度上限（0.7.0）。40 帧足够翻回"这张图刚打开时"，
+/// 再多就是白占内存（一帧 = 几个矩形，其实很便宜，但栈长了翻起来没意义）。
+const MASK_HIST_MAX: usize = 40;
 
 /// 快捷键面板的总高（`draw_keys` 与单测共用的**唯一公式**）
 fn keys_panel_h(rows: usize) -> i32 {
@@ -7106,6 +7484,95 @@ impl Ctx {
         true
     }
 
+    /* ---------------- 遮罩历史 / 指针微调 / 检测档（0.7.0） ----------------
+
+       owner 2026-12-11：「加入 , 和 . 快捷键回溯截屏历史（会回溯截图成功之前的
+       截图遮罩的历史，让用户重新框选范围截图）；加入 tab 快捷键，切换检测窗口 /
+       检测界面元素；加入 w a s d 控制将鼠标指针移动 1 像素」。
+
+       三个键都只改**状态**，不交付、不退出会话 —— 和 `,` `.` 在别的截图工具里
+       的语义一致（往回翻，而不是"取消这一张"）。 */
+
+    /// 压一帧遮罩历史。**每次"提交改选区手势"之后调一次**（`on_up` 里那段
+    /// `matches!(d, Drag::NewSel | Drag::MoveSel | Drag::Resize(_))` 之后）。
+    fn mask_push(&mut self) {
+        /* 从历史中间改了选区：后面的分支全部作废（和所有编辑器的 undo 一样） */
+        if self.mask_at + 1 < self.mask_hist.len() {
+            self.mask_hist.truncate(self.mask_at + 1);
+        }
+        let frame = (self.areas.clone(), self.sel);
+        /* 连续两帧一模一样就不记：拖动/缩放里每个 mouseup 都记一帧，
+           40 帧的栈几次点击就满了，翻起来也全是重复的。 */
+        if self.mask_hist.last() == Some(&frame) {
+            self.mask_at = self.mask_hist.len().saturating_sub(1);
+            return;
+        }
+        self.mask_hist.push(frame);
+        if self.mask_hist.len() > MASK_HIST_MAX {
+            self.mask_hist.remove(0);
+        }
+        self.mask_at = self.mask_hist.len().saturating_sub(1);
+    }
+
+    /// `,` = 往回一帧，`.` = 往前一帧。返回 true = 真的动了（调用方已经重绘过）。
+    fn mask_step(&mut self, back: bool) -> bool {
+        if self.mask_hist.is_empty() {
+            return false;
+        }
+        let target = if back {
+            self.mask_at.checked_sub(1)
+        } else if self.mask_at + 1 < self.mask_hist.len() {
+            Some(self.mask_at + 1)
+        } else {
+            None
+        };
+        let Some(i) = target else { return false };
+        self.mask_at = i;
+        let (areas, sel) = self.mask_hist[i].clone();
+        self.areas = areas;
+        self.sel = sel;
+        if let Some(s) = sel {
+            self.sel0 = s;
+        }
+        /* 浮层都是"指着某一刀"的（二级条/菜单/取色面板），换了遮罩就必须收掉 */
+        self.close_all_overlays();
+        self.reset_interaction_scene();
+        self.render();
+        true
+    }
+
+    /// WASD：把**系统指针**挪 1px。
+    ///
+    /// 为什么真的调 `SetCursorPos` 而不是只改 `self.mouse`：用户要的是"把指针挪过去"
+    /// （对着边角抠像素时，指针不跟手就没意义）。挪完系统会补一记 WM_MOUSEMOVE，
+    /// `self.mouse` 由 `on_move` 更新；这里先写一遍是为了同帧重绘不闪。
+    fn nudge_cursor(&mut self, dx: i32, dy: i32) {
+        let Some((x, y)) = self.mouse else { return };
+        let nx = (x + dx).clamp(0, self.w - 1);
+        let ny = (y + dy).clamp(0, self.h - 1);
+        if (nx, ny) == (x, y) {
+            return;
+        }
+        self.mouse = Some((nx, ny));
+        /* SAFETY: 纯坐标参数，没有指针；失败（权限/多桌面）也只是"没挪动" */
+        unsafe {
+            SetCursorPos(self.ox + nx, self.oy + ny);
+        }
+        self.render();
+    }
+
+    /// `Tab`：窗口检测 ⇄ 界面元素检测。切换后清掉当前高亮框，下一帧按新档重算。
+    fn toggle_detect(&mut self) {
+        self.detect_elem = !self.detect_elem;
+        self.win_hit = None;
+        let msg = if self.detect_elem {
+            "检测：界面元素（Tab 切回窗口）"
+        } else {
+            "检测：窗口（Tab 切到界面元素）"
+        };
+        self.show_notice(msg.to_string());
+    }
+
     /// 关掉**所有**浮层（下拉 / 取色面板 / 主菜单 / 「更多」面板 / 二级面板）。
     ///
     /// 0.6.8 里对应的是 `c.open = None; c.tray_hover = None; c.palette = false;`
@@ -8540,7 +9007,12 @@ impl Ctx {
         let rows = n.min(DROP_MAX_ROWS).max(1);
         let max = n.saturating_sub(rows);
         let before = self.drop_scroll;
-        let next = (self.drop_scroll as i32 + ticks).clamp(0, max as i32) as usize;
+        /* **减** ticks，不能加（owner 2026-12-07 报的"字体列表滚轮反了"）。
+           `ticks` 的正方向是**向上滚**（`WM_MOUSEWHEEL` 的 delta 正 = 滚轮朝远离用户的方向），
+           而"向上"对应的是**看更前面**的项 → 偏移要减小。写成 `+ ticks` 会让整列反向：
+           往下滚，列表往上跑。其余消费 `ticks` 的地方（线宽 / 强度 / 字号 / 长截图）都是
+           "数值随滚动方向增减"，没有"窗口偏移"这层反转，所以只有这一处需要减。 */
+        let next = (self.drop_scroll as i32 - ticks).clamp(0, max as i32) as usize;
         if next == before {
             return false;
         }
@@ -11267,6 +11739,15 @@ impl Ctx {
             return;
         }
         let [x, y, w, h] = self.hint;
+        /* ★ 0.7.0：**鼠标压上来就把顶部提示条收起来**（owner 2026-12-11：
+           「快捷面板……包括顶部的提示框也一样」）。它比快捷键面板更容易挡事 ——
+           它就在选区上方那条，用户贴边框选时指针经常正好扫过。
+           收起来时不写任何状态：下一帧鼠标离开，`on_move` 照旧每像素重绘，自动回来。 */
+        if let Some((mx, my)) = self.mouse {
+            if inside(self.hint, mx, my) {
+                return;
+            }
+        }
         let pal = self.pal;
         /* 先画大一圈的 `edge` 当 1px 描边，再画底（与 `draw_notice` 同一套差集思路） */
         self.pfill_round(x - 1, y - 1, x + w + 1, y + h + 1, 13, pal.edge);
@@ -11615,6 +12096,23 @@ impl Ctx {
             let bx = (self.w - pw - 24).max(4);
             let by = (self.h - 24 - ph).max(4);
             self.keys = [bx, by, pw, ph];
+            /* ★ 0.7.0：**鼠标压上来就把面板收起来**（owner 2026-12-11：
+               「快捷面板当鼠标移动进去会隐藏起来，鼠标离开后会再次显示出来，
+               防止遮挡哪部分的内容」）。判据只有一条：指针在不在面板矩形里。
+               收起来时**只跳过绘制**，`self.keys` 照旧记着 ——
+               `over_ui` 靠 `keys_hidden` 同步失效（否则看不见还吃点击），
+               而"鼠标离开"那一刻由 `on_move` 的每像素重绘把面板画回来。 */
+            self.keys_hidden = match self.mouse {
+                Some((mx, my)) => inside(self.keys, mx, my),
+                None => false,
+            };
+            if self.keys_hidden {
+                /* GDI 对象必须先还：这两个字体是本函数建的，提前 return 也不能漏 */
+                SelectObject(self.mem, oldf);
+                DeleteObject(f_key);
+                DeleteObject(f_txt);
+                return;
+            }
             self.bar_plate(bx, by, pw, ph, 8);
 
             /* ③ 逐行画：键帽 → 说明 → 次级说明 */
@@ -11978,8 +12476,14 @@ impl Ctx {
                指针要是箭头 —— 和其它面板同一条判据（漏了就是滚轮/放大镜穿帮）。 */
             || (self.more_open && self.more[2] > 0 && inside(self.more, x, y))
             /* AM-0004：提示条也要让放大镜让位 —— 否则鼠标扫过提示条时，
-               放大镜会盖在它上面，用户读不了那行字。 */
-            || (self.hint[2] > 0 && inside(self.hint, x, y))
+               放大镜会盖在它上面，用户读不了那行字。
+
+               **0.7.0 补一道**：提示条现在"鼠标压上来就自己不画了"（见 `draw_hint`），
+               那它也不能再算 UI —— 否则那块**看不见**的区域会变成箭头、还吃点击，
+               用户框选拉到那儿就莫名其妙断掉。判据与 `keys_hidden` 完全同一条思路。 */
+            || (self.hint[2] > 0
+                && !matches!(self.mouse, Some((mx, my)) if inside(self.hint, mx, my))
+                && inside(self.hint, x, y))
             /* ⑤ 长截图的常驻提示条同理（它是**那一整段时间里唯一在说"现在在长截图"的东西**，
                被放大镜盖住就白写了）。 */
             || (self.long_hint[2] > 0 && inside(self.long_hint, x, y))
@@ -11988,7 +12492,9 @@ impl Ctx {
             || (self.color_open && self.color_panel[2] > 0 && inside(self.color_panel, x, y))
             /* R4：元素浮层按钮（删除 / 旋转）也是可点的 UI —— 放大镜要让位 */
             || (self.el_acts[2] > 0 && inside(self.el_acts, x, y))
-            || inside(self.keys, x, y)
+            /* 快捷键面板被"鼠标压上来"收起时不算 UI：看不见的挡板比挡内容更糟
+               （点下去什么都不发生，用户会以为画布坏了）。 */
+            || (!self.keys_hidden && inside(self.keys, x, y))
     }
 
     /// 放大镜面板矩形；None = 这一帧不显示。
@@ -12015,12 +12521,22 @@ impl Ctx {
         if self.over_ui(x, y) {
             return None;
         }
-        Some(loupe_at(x, y, self.w, self.h))
+        let r = loupe_at(x, y, self.w, self.h);
+        /* ★ 0.7.0：**指针落进放大镜面板里时把它收起来**（owner 2026-12-11
+           「包括顶部的提示框也一样」）。平时它跟着光标走、光标永远在它外面；
+           只有贴到屏幕边被夹住时才会重合 —— 那种时候它正好压着用户要框的那一块。 */
+        /* 只在"面板比画布小"时才用这条规则：面板被夹到跟画布一样大（极小的画布，
+           单测里就是 300×200）时，它必然罩住光标 —— 那时藏起来等于永远不显示，
+           而它恰恰是这种小画布里唯一的取色读数。 */
+        if r[2] < self.w && r[3] < self.h && inside(r, x, y) {
+            return None;
+        }
+        Some(r)
     }
 
     /// 光标下窗口矩形（客户区坐标，已 clamp 进虚拟桌面）。
     fn window_rect_at(&self, x: i32, y: i32) -> Option<[i32; 4]> {
-        let h = unsafe { pick_window_hwnd(self.ox + x, self.oy + y) };
+        let h = unsafe { pick_window_hwnd_ex(self.ox + x, self.oy + y, self.detect_elem) };
         if h == 0 {
             return None;
         }
@@ -12199,11 +12715,14 @@ impl Ctx {
             SelectObject(self.mem, f_small);
             SetTextColor(self.mem, rgb(self.pal.text3));
             /* AM-0004：两行提示压成**一行**（`LOUPE_HINT_H` 36 → 20）。
-               两行的**全部信息仍在**（"按 C 复制颜色值" 与 "Shift 切 RGB/HEX"），
+               两行的**全部信息仍在**（"按 C 复制色值并退出" 与 "Shift 切 RGB/HEX"），
                只是用 `·` 连成一句 —— 面板矮 16px，遮住的截图内容就少 16px。
                （设计 §4.9：PRD 想把提示彻底移出放大镜、改成"首次进截图态说一次"，
                那需要"首次"状态 = 新行为，本轮不采纳。） */
-            let u3: Vec<u16> = "按 C 复制颜色值 · Shift 切 RGB/HEX".encode_utf16().collect();
+            /* T1（owner 2026-12-11）：`C` 的语义是"复制色值**并结束截图**"，
+               提示必须写出"并退出"这三个字 —— 面板写着只复制、按下去窗口就关了，
+               是最招人骂的那一类（坑 #46）。 */
+            let u3: Vec<u16> = "按 C 复制色值并退出 · Shift 切 RGB/HEX".encode_utf16().collect();
             let mut rc3 = RectPos {
                 left: gx + 2,
                 top: hy + 1,
@@ -12374,6 +12893,46 @@ unsafe fn pick_window_hwnd(sx: i32, sy: i32) -> Hwnd {
         guard += 1;
     }
     0
+}
+
+/// `Tab` 的第二档：**界面元素**检测（0.7.0）。
+///
+/// "窗口"档（`deep = false`）给的是 `GA_ROOT` —— 整个记事本 / 整个浏览器窗口；
+/// "元素"档要的是**里面那个控件**：地址栏、按钮、某一块面板。做法是从根窗口沿
+/// `GW_CHILD` 逐层往下钻，取"屏幕坐标真的落在这个子窗口矩形里"的最深那一层。
+///
+/// 为什么不用 UI Automation：那是 COM + 一次跨进程调用，在我们的覆盖层线程上
+/// 可能卡几十毫秒（窗口在别的进程里还会被它自己的消息循环拖住）；而这里要的
+/// 只是"比整个窗口更细一档的矩形"，`GetWindow(GW_CHILD)` 是纯本进程 API，
+/// 微秒级、不阻塞。代价是：只认**真实子窗口**，现代应用里那些自绘控件
+/// （Chromium 的整页、DirectUI 的整块）在系统看来是一整块 —— 那种情况下
+/// 元素档会退回窗口档，行为仍然正确，只是没那么细。
+unsafe fn deepest_child_at(root: Hwnd, sx: i32, sy: i32) -> Hwnd {
+    const GW_CHILD: u32 = 5;
+    let mut best = root;
+    let mut child = GetWindow(root, GW_CHILD);
+    let mut guard = 0;
+    while child != 0 && guard < 512 {
+        if IsWindowVisible(child) != 0 {
+            if let Some(r) = win_screen_rect(child) {
+                if sx >= r[0] && sy >= r[1] && sx < r[0] + r[2] && sy < r[1] + r[3] {
+                    best = deepest_child_at(child, sx, sy);
+                }
+            }
+        }
+        child = GetWindow(child, GW_HWNDNEXT);
+        guard += 1;
+    }
+    best
+}
+
+/// `deep = true` 时在根窗口内部继续往下钻（见 `deepest_child_at`）。
+unsafe fn pick_window_hwnd_ex(sx: i32, sy: i32, deep: bool) -> Hwnd {
+    let root = pick_window_hwnd(sx, sy);
+    if !deep || root == 0 {
+        return root;
+    }
+    deepest_child_at(root, sx, sy)
 }
 
 
@@ -12635,6 +13194,22 @@ impl Ctx {
                 0,
                 face.as_ptr(),
             );
+            /* 记账（**必须在 `WM_SETFONT` 之前**：那条消息会同步触发重绘，
+               中途失败的话句柄已经"在用了"却没人记，就又漏一把）。
+               先回收上一把：同一时刻只该有一个输入框，但 `start_text` 可以被
+               连着调两次（连点两下），中间那个框的字体不能就这么丢。
+
+               ⚠️ **前提**：本函数开头那句 `self.commit_text()` 已经回收过，
+               所以正常调用序下 `prev` 恒为 0，这里只是保险。**将来若谁把这句
+               `commit_text()` 挪走/删掉，这个分支就会去删一个活着的 EDIT 正在用的
+               字体** —— 那个框下一次重绘会掉回系统字体（不崩，但视觉很怪）。
+               要动调用序，先回来改这一段。 */
+            if f != 0 {
+                let prev = EDIT_FONT.swap(f, std::sync::atomic::Ordering::SeqCst);
+                if prev != 0 {
+                    DeleteObject(prev);
+                }
+            }
             SendMessageW(ed, 0x0030, f as usize, 1); // WM_SETFONT
             ShowWindow(ed, SW_SHOW);
             /* 焦点必须落在 EDIT 上才有插入符与输入法；覆盖层在 `commit_text` 里收回焦点。
@@ -12677,6 +13252,8 @@ impl Ctx {
         /* ② 插入符位图**只能**在窗口销毁之后回收：`DestroyCaret` 随窗口一起发生，
            提前删位图会让系统的插入符指向一块已释放的内存。 */
         free_edit_caret();
+        /* 字体与插入符位图同一套纪律：窗口没了才回收 */
+        free_edit_font();
         self.editor = 0;
         /* R5：输入框没了，那圈黑边也该跟着消失（`render` 只按 `editor != 0` 判，
            但几何留着会在下一帧被误用 —— 一并清干净） */
@@ -12933,6 +13510,8 @@ impl Ctx {
             DestroyWindow(self.editor);
             /* ② 插入符位图跟着输入框一起回收（理由见 `free_edit_caret`） */
             free_edit_caret();
+            /* ③ 字体同理：`WM_SETFONT` 只借不接管，不在这里删就永远漏 */
+            free_edit_font();
             self.editor = 0;
         }
         self.editing = None;
@@ -13856,7 +14435,7 @@ impl Ctx {
         }
         /* ③ 把**按键**独吞（滚轮与移动放行）。没有这一步，用户随便点一下鼠标就把前台
            交给了底下那个窗口 —— 之后的 Esc / Ctrl+S 全部投给别人（真机两轮"卡死"）。 */
-        unsafe { long_hook_on() };
+        unsafe { hook_arm(HOOK_ALL) };
     }
 
     /// 退出"手动滚动"层：摘穿透样式、停定时器。**长图一概不动**（那是用户的成果）。
@@ -13872,7 +14451,7 @@ impl Ctx {
         /* **先摘鼠标钩子**（比摘样式更急）：钩子留在系统里 = 全系统的鼠标按键都
            被我们吞掉，用户连别的软件都点不动 —— 那是比"截图界面点不动"严重得多的
            故障。摘它是幂等的，任何收尾路径都可以重复调。 */
-        unsafe { long_hook_off() };
+        unsafe { hook_relax() };
         let cur = CUR.load(std::sync::atomic::Ordering::SeqCst);
         if cur != 0 {
             unsafe {
@@ -15281,6 +15860,7 @@ unsafe fn long_scroll_target(_sx: i32, _sy: i32) -> u32 {
 #[cfg(test)]
 unsafe fn long_post_scroll(_sx: i32, _sy: i32) {}
 
+
 // 单测的**假帧注入队列**：`LongGrab` 一轮可能连抓两张（判"停稳了没有"），
 // 所以注入点必须是队列 —— 单槽喂不出"连续两次一样 = 这一滚没生效"那条路径。
 // 取一张少一张；队列空了就等于"抓屏失败"。
@@ -15334,6 +15914,16 @@ fn deliver_from(c: &mut Ctx, action: &str, target: Option<&str>, from: Option<&s
        重放标注用的是 `c.ops`，所以箭头/文字/涂鸦一个都不少。 */
     c.fill_base();
     c.draw_ops();
+    /* ★ T2 指针合成点（**只在这里**）：`base + ops` 已经画完、裁剪还没开始。
+       ① 只画进 `c.bits`（这一帧），不碰 `base` —— 覆盖层上不会多一个假指针；
+       ② `crop_png` / `crop_png_stack_dir` 读的正是 `c.bits`，所以单块、多块拼接
+          都自然生效：**指针落在哪一块里就只进那一块**（超出选区的部分被裁掉）。
+       ③ 长截图（`long_png`）用的是 `long_shot` 自己那份帧，这里画不到它 ——
+          长截图是"滚很多屏拼起来"的一张图，指针只属于第一屏的某个点，
+          硬贴上去等于在一张长图中间凭空多一个箭头。**明确不做**，不是漏了。 */
+    if c.show_cursor {
+        c.paint_cursor();
+    }
     /* 0.4.24 多框选：活动块若还没进集合（Ctrl+A / 移动 / 缩放路径），先入集合。
        之后要么单块（行为与老版本逐字节一致），要么多块纵向拼成一张。 */
     if !c.areas.contains(&sel) {
@@ -15412,6 +16002,169 @@ fn deliver(action: &str) {
     let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = g.as_mut() {
         deliver_to(c, action);
+    }
+}
+
+/* ================================================================================
+   剪贴板 I/O 的**唯一**落点：锁外（2026-12-11）
+
+   `C` 那一档（`WM_KEYDOWN` 的 `0x43 if !ctrl`）原来是这么写的：
+
+       if let Some(text) = c.color_text() {
+           let _ = am_core::clipimg::set_text(&text);   // ← 整段在 `CTX` 锁里
+       }
+
+   **目标行为（owner 2026-12-11 明确）**：「我需要的是截图过程中点击快捷键 C，
+   复制色值后会取消掉截图」—— 取完色就走，这是**功能**，不是 bug。但这 3 行有两个毛病：
+
+   ① **锁内做阻塞 I/O**。`set_text` 要 `OpenClipboard` / `EmptyClipboard` /
+      `SetClipboardData`（`clipimg` 走 arboard，`platform/windows.rs` 里那套：
+      opener 自己就带 5 次尝试 × 5ms 的退避）。其中两条是**同步**的跨进程
+      `SendMessage`：`EmptyClipboard` 要把 `WM_DESTROYCLIPBOARD` 递给上一个
+      所有者，`SetClipboardData` 要沿剪贴板查看链通知 `WM_DRAWCLIPBOARD`。
+      ⚠ 预先说清一条**没被证实的**猜测：有人怀疑 arboard 会同步调回我们自己的
+      `wnd_proc` 从而自锁。查过源码，不会 —— 它用 `OpenClipboard(NULL)`，
+      没有自己的窗口，那两个 `SendMessage` 的收件人都是**别的进程**。
+      真正的风险是"对方的 UI 线程卡着 → 我们跟着卡"（`SendMessage` 默认无超时），
+      而这段代码正握着 `CTX`（std Mutex，不可重入），于是覆盖层不再重绘、
+      Esc 也投不进来、`PostQuitMessage` 永远轮不到 —— 用户对这件事的描述就是
+      "截图没了"。这就是本文件反复写下的那条纪律（见 `deliver_to` 与
+      `insert_image_pending` 的调用点）—— 这次是它第三回被违反。
+
+   ② **没有任何反馈**。成功 `Ok` 被 `let _` 扔掉、失败 `Err` 也被扔掉，
+      用户既不知道色值有没有进剪贴板，也看不出截图还活着。
+
+   所以现在的写法是：锁内**只取文本**（`color_text` 是纯读），锁外才写剪贴板；
+   **写成功 → 置 `Done::cancel()` 结束会话**（与 Esc 同一个收尾原语，`run()` 那边
+   一个字都不用改），**写失败 → 会话留着 + 一句提示**。
+   "取完色就走"和"取不到别把图弄丢"这两条并不冲突：用户要的是**取到了就结束**，
+   不是"取不到也结束"。失败还收场 = 无声丢图，那是本文件反复禁止的那一类。
+
+   下面两个函数是这一步的全部逻辑。抽成 `Ctx` 的方法而不是留在 `wnd_proc` 里，
+   是为了让"成功结束 / 失败保留"这两条能被单测钉住：`wnd_proc` 在测试进程里跑不起来
+   （没有窗口、没有消息泵），而这恰恰是用户丢截图的那一类 bug。
+   ================================================================================ */
+
+/// 剪贴板现在能不能被我们打开？**只开 / 关，不 Empty、不写任何格式**。
+///
+/// 这是 Ctrl+C 的**预检**，不是复制本身：真实写入在 `main.rs` 的 `am_snip_finish` 里，
+/// 那时覆盖层已经关掉了 —— 写失败的话用户既没有得到图、也没有任何提示（截图白丢）。
+/// 提前问一句，忙就让会话留着（`0x43 if ctrl` 那一档的处理）。
+///
+/// **残余窗口照实说**：预检通过之后、`am_snip_finish` 真正写入之前还有几十毫秒，
+/// 期间别的程序抢走剪贴板仍然会失败。预检挡的是最常见的那种（浏览器 / 输入法 /
+/// 剪贴板管理器长期占着不放），不是全部。
+///
+/// 重试 3 × 5ms 与 arboard 同一个口径（`platform/windows.rs` 的
+/// `DEFAULT_OPEN_ATTEMPTS`）：免得一次瞬时的占用,就把一次正常的 Ctrl+C 挡回去。
+fn clip_free() -> bool {
+    for i in 0..3 {
+        unsafe {
+            if OpenClipboard(0) != 0 {
+                /* 关不掉也当"能开"：能开就说明没人占着；`CloseClipboard` 失败只影响
+                   这一次探测，与随后的真实写入无关（真实写入会自己再开一次）。 */
+                let _ = CloseClipboard();
+                return true;
+            }
+        }
+        if i < 2 {
+            /* 锁外，可以睡：这是"等一下别的程序把剪贴板放开"，不是重试我们自己的错。 */
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    false
+}
+
+impl Ctx {
+    /// 取色复制的**收尾**：成功就结束会话，失败就把会话留着并说一句。
+    ///
+    /// 返回值 = 这个会话该不该结束（`wnd_proc` 拿它决定要不要 `PostQuitMessage`）。
+    ///
+    /// **成功不弹提示**：这条一成功窗口就没了，`show_notice` 画出来的东西用户根本
+    /// 看不到（`render()` 之后紧接着 `PostQuitMessage` + `DestroyWindow`）。
+    /// 要告诉用户"色值已复制"得在主窗那边做；反过来给它一个 1 帧寿命的提示才是噪音。
+    /// 审计改由调用方在锁外写一行日志（`[snip] C 复制色值 … → 结束会话`）——
+    /// `runtime.log` 里那条 `snip native cancel` 分不清是 Esc 还是 C，这一行能分开。
+    ///
+    /// **失败必须保留会话**：失败还收场就是无声丢图。旧代码连 Err 都用 `let _` 扔掉，
+    /// 用户既不知道成没成、也不知道图还在。
+    fn finish_after_color_copy(&mut self, res: Result<(), String>, _text: &str) -> bool {
+        match res {
+            Ok(()) => {
+                /* 与 Esc **同一个**收尾原语：`Done::cancel()`。别自己造第三种收尾 ——
+                   `run()` 只认 `action == "cancel"` 才折成 None，别的值会被当成
+                   一次真正的交付带出去。 */
+                self.done = Some(Done::cancel());
+                true
+            }
+            Err(e) => {
+                /* 补一句"截图还在"：失败够让人慌，得让用户知道没有东西被丢掉 */
+                self.show_notice(format!("色值没复制成功：{e}（截图还在）"));
+                false
+            }
+        }
+    }
+
+    /// `O` 键：翻转"交付图里带不带指针"，返回翻转后的状态。
+    ///
+    /// 抽出来只是为了能单测"翻两次回到原状"（`wnd_proc` 在测试进程里跑不起来）。
+    /// 提示文案留在调用方：这里一 `show_notice` 就会重绘，而单测只想看状态。
+    fn toggle_cursor(&mut self) -> bool {
+        self.show_cursor = !self.show_cursor;
+        self.show_cursor
+    }
+
+    /// 把抓下来的指针**压进当前合成帧**（`self.bits`），1:1 直拷、不做 alpha 混合。
+    ///
+    /// 唯一的调用点是 `deliver_from`：`fill_base()` + `draw_ops()` 之后、裁剪之前。
+    /// **绝不能**画进 `base`（常驻冻结帧）：那样覆盖层上也会多出一个假指针 ——
+    /// 用户挪鼠标时屏幕上就有两个指针，而且它会被下一次 `fill_base()` 冲掉又回来。
+    /// 画进 `bits` 是安全的：`bits` 是"这一帧"的合成结果，下一次 `render()` 会从
+    /// `base` 重新算，所以交付失败（比如剪贴板被占）之后重绘一次指针就自己消失了。
+    ///
+    /// 返回 `true` = 真的画了（单测拿它证明"关着的时候是 no-op"）。
+    fn paint_cursor(&mut self) -> bool {
+        if !self.show_cursor {
+            return false;
+        }
+        /* take 出来做，避免 `&self.cursor_img` 与 `self.bits` 的可变借用打架 */
+        let Some(img) = self.cursor_img.take() else {
+            return false;
+        };
+        for y in 0..img.h {
+            let dy = img.at[1] + y;
+            if dy < 0 || dy >= self.h {
+                continue;
+            }
+            for x in 0..img.w {
+                let dx = img.at[0] + x;
+                if dx < 0 || dx >= self.w {
+                    continue;
+                }
+                let so = ((y * img.w + x) * 4) as usize;
+                let dof = ((dy as usize) * (self.w as usize) + dx as usize) * 4;
+                unsafe {
+                    let d = self.bits.add(dof);
+                    std::ptr::copy_nonoverlapping(img.bits.as_ptr().add(so), d, 4);
+                }
+            }
+        }
+        self.cursor_img = Some(img);
+        true
+    }
+
+    /// Ctrl+C 的剪贴板写不成：**把会话恢复成"还能再交付一次"的样子**，然后说一句。
+    ///
+    /// `deliver_from` 已经把画面重算成"冻结图 + 标注、不带选区框"的交付帧，所以这里
+    /// 必须把 `done` 撤回来并**整帧重绘**（`show_notice` 自带一次 `render`）——
+    /// 不重绘的话用户拿到的是一张没有选区框、工具条也点不动的半死画面。
+    ///
+    /// 为什么不是 `cancel`：用户按 Ctrl+C 说明他**想要**这张图。剪贴板被别的程序占着
+    /// 是我们这边的问题，不该罚他重截一次 —— 这是本文件"绝不静默丢截图"那条纪律
+    /// （见 `esc_swallow` / `right_click_rollback` 的注释）在交付路径上的同一条。
+    fn copy_failed_keep_session(&mut self, msg: String) {
+        self.done = None;
+        self.show_notice(msg);
     }
 }
 
@@ -16148,6 +16901,10 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
                         }
                     }
                 }
+                /* 0.7.0：改完遮罩压一帧历史 —— `,` / `.` 就是在这条栈上前后走。
+                   只在这三种"改选区"的手势之后压（画标注不算），
+                   否则画一笔就多一帧，翻起来全是同一块遮罩。 */
+                c.mask_push();
             }
         }
         if let Some(op) = c.ops.last() {
@@ -16469,6 +17226,29 @@ fn refit_edit_after_change(h: Hwnd, ctl: isize) {
     }
 }
 
+/// 右键取消 / 回退的**唯一落地口**：钩子叫醒的 `WM_APP_RCLICK` 与钩子没装成时的
+/// `WM_RBUTTONUP` 都从这里进来。
+///
+/// 为什么抽成一个函数：这两条路必须**逐字相同**。各写一份的下场是"装了钩子的机器"
+/// 与"没装上的机器"两套行为 —— 而后者只会在极少数机器上出现，最难复现。
+unsafe fn right_click_cancel(h: Hwnd) {
+    let mut need_cursor = false;
+    {
+        let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = g.as_mut() {
+            /* 文字输入框开着时右键**不取消**：输入框里的右键本来就什么都不做
+               （EDIT 不处理右键）。钩子装成整场之后右键再也到不了 EDIT，只能在这里挡。 */
+            if c.editor == 0 {
+                need_cursor = c.right_click_rollback();
+            }
+        }
+    }
+    /* 锁已放开：指针要重算（块没了，指针形状可能已经不对了） */
+    if need_cursor {
+        refresh_cursor(h);
+    }
+}
+
 unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isize {
     match msg {
         WM_LBUTTONDOWN => {
@@ -16554,6 +17334,19 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                         _ => c.long_bar_click(sx, sy),
                     }
                 }
+            }
+            0
+        }
+        /* 低级鼠标钩子在**右键抬起**时叫醒我们（普通截图专用，见 `mouse_hook`）。
+           与 `WM_RBUTTONUP` 走同一个 `right_click_cancel` —— 也必须是同一个。 */
+        WM_APP_RCLICK => {
+            let long_on = {
+                let g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                g.as_ref().map(|c| c.long_on).unwrap_or(false)
+            };
+            /* 长截图里右键有自己的语义（走 `WM_APP_LONGCLICK`），不许在这里再取消一次 */
+            if !long_on {
+                right_click_cancel(h);
             }
             0
         }
@@ -16683,19 +17476,28 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
            这次是回到 0.6.8 的行为（见交付说明里的「原期望 → 新期望 → 为什么」）。
 
            注意：**没有**"先收浮层再取消"的层级 —— 浮层是在移除块时**一起收掉**
-           （`right_click_rollback` 里的 `close_all_overlays`）。 */
+           （`right_click_rollback` 里的 `close_all_overlays`）。
+
+           ★ 0.6.18：这套语义一个字没改，改的是**落地的时刻** —— 从 `WM_RBUTTONDOWN`
+           挪到了 `WM_RBUTTONUP`（钩子模式下则是 `WM_APP_RCLICK`）。原因很难看但很实：
+           在按下那一刻写 `done = cancel` 会把窗口连同会话一起销毁，而用户的手指还
+           按着右键；随后那一记抬起没有窗口可投，被系统给了光标底下的真实窗口，
+           于是"截图关了、底下菜单弹出来"。详见 `mouse_hook` 那一节。 */
         WM_RBUTTONDOWN => {
-            let mut need_cursor = false;
-            {
-                let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(c) = g.as_mut() {
-                    need_cursor = c.right_click_rollback();
-                }
-            }
-            /* 锁已放开：指针要重算（块没了，指针形状可能已经不对了） */
-            if need_cursor {
-                refresh_cursor(h);
-            }
+            /* **只吞、不取消**（0.6.18）。取消推迟到抬起那一刻 —— 见 `mouse_hook` 那一节：
+               在这里写 `done = cancel` 会让消息循环立刻 break → `DestroyWindow`，
+               而这一切都发生在用户还按着右键的时候，随后那一记抬起就漏给了光标底下
+               的真实窗口（Explorer / Chromium 在抬起上弹菜单，就是 owner 看到的那个）。
+
+               返回 0 = 不让 `DefWindowProcW` 参与：它会拿右键那一对消息去生成
+               `WM_CONTEXTMENU`，那是**我们自己**的右键菜单，比底下窗口的还怪。
+
+               正常情况下这条路走不到：`HOOK_RMB` 已经把右键整对吃掉、改走
+               `WM_APP_RCLICK`。它只在钩子装不上的机器上兜底。 */
+            0
+        }
+        WM_RBUTTONUP => {
+            right_click_cancel(h);
             0
         }
         WM_MBUTTONDOWN => {
@@ -16711,6 +17513,17 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                "同一记物理按键确实被投递了两次（补投 / 自动重复 / 队列里两条）"的铁证，
                下轮 E2E 不用再猜。 */
             let mut esc_replay = false;
+            /* 锁内只**取数据**、锁外才碰剪贴板（理由见下面 `0x43` 两条分支的注释，
+               以及文件里 `剪贴板 I/O 的唯一落点` 那一节）：
+               · `color_copy` = 取色复制这一档的**待办**：`Some(None)` = 按了 C 但
+                 那个位置取不到色（要提示一句），`Some(Some(text))` = 取到了；
+                 两层 `Option` 是因为"没按 C"和"按了但没取到"是两件事，
+                 压成一个 `Option<String>` 就分不出来（P5：取不到时要给一句人话，
+                 以前是**完全没反应**，用户分不清"没生效"和"键坏了"）；
+               · `copy_pending` = Ctrl+C 已经出好的图 —— 从 `c.done` 里 **take** 出来，
+                 确认剪贴板能写之后才放回去。放回去之前会话不算结束。 */
+            let mut color_copy: Option<Option<String>> = None;
+            let mut copy_pending: Option<Done> = None;
             {
                 let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(c) = g.as_mut() {
@@ -16880,26 +17693,65 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                            只在**多块**时切换；单块时按了没有意义，所以给一句提示，
                            而不是静默（静默会让用户以为键坏了）。
                            位置放在 `Ctrl+A` 之后、所有交付键之前：它只改状态、不交付。 */
-                        0x09 => {
+                        /* 0.7.0：**裸 Tab 改成"切换检测档"**（owner 2026-12-11：
+                           「加入 tab 快捷键，切换检测窗口 / 检测界面元素」）。
+                           拼接方向挪到 **Shift+Tab** —— 它原来就占着 Tab，
+                           直接抢走会让老用户"按 Tab 拼图"变成"切检测"，所以保留一条退路，
+                           并且在面板上把键帽写成 `Shift+Tab`（坑 #46：面板与实现必须成对）。 */
+                        0x09 if shift => {
                             if c.areas.len() > 1 {
                                 c.stack_dir = c.stack_dir.toggle();
                                 c.show_notice(c.stack_dir.label().to_string());
                             } else {
-                                c.show_notice("再加一块选区后，Tab 可以切横向 / 纵向拼接".into());
+                                c.show_notice(
+                                    "再加一块选区后，Shift+Tab 可以切横向 / 纵向拼接".into(),
+                                );
+                            }
+                        }
+                        0x09 => c.toggle_detect(),
+                        /* `,` / `.`：遮罩历史前后翻（0xBC = VK_OEM_COMMA，0xBE = VK_OEM_PERIOD）。
+                           放在 Tab 之后、交付键之前：只改状态、不交付。
+                           没有历史时给一句提示，不静默（"键坏了"是最难查的反馈）。 */
+                        0xBC => {
+                            if !c.mask_step(true) {
+                                c.show_notice("已经是最早的一次框选".into());
+                            }
+                        }
+                        0xBE => {
+                            if !c.mask_step(false) {
+                                c.show_notice("已经是最新的一次框选".into());
                             }
                         }
                         // Ctrl+Shift+S 另存为（自己选路径），Ctrl+S 存到截图库
                         0x53 if ctrl && shift => deliver_to(c, "saveas"),
                         0x53 if ctrl => deliver_to(c, "save"),
-                        0x43 if ctrl => deliver_to(c, "copy"),
+                        /* Ctrl+C 复制截图：**只出图，不在这里写剪贴板**。
+                           写剪贴板要开系统剪贴板（别的程序占着时会阻塞，arboard 自己
+                           还要退避重试），而这一段**整段在 `CTX` 锁里** —— 锁内做 I/O
+                           是这个文件反复踩过的纪律（见 `deliver_to` 的注释、
+                           `insert_image_pending` 的调用点、以及上面"剪贴板 I/O 的唯一
+                           落点"那一节）。所以这里只把 `Done` **take** 到 `copy_pending`，
+                           等锁放开再预检 + 确认：**写不进去就不结束会话**。
+                           `take()` 之后 `c.done` 是 None，`close` 自然不会为真 ——
+                           见下面 `close` 的赋值。 */
+                        0x43 if ctrl => {
+                            deliver_to(c, "copy");
+                            copy_pending = c.done.take();
+                        }
                         /* 取色器：C = 复制当前色值（owner 给的界面稿上就写着
                            「按 C 复制颜色值」）。**必须排在 Ctrl+C 之后**，否则会把
                            "复制截图"截胡（0.4.19 的坑）。
-                           叉号图章的字母键让给取色（原 C → Z），两条都留在工具栏提示里。 */
+                           叉号图章的字母键让给取色（原 C → Z），两条都留在工具栏提示里。
+
+                           ★ 2026-12-11（owner：「截图过程中点击快捷键 C，复制色值后
+                           都会取消掉截图」）：这一档**只取文本**，写剪贴板挪到锁外，
+                           并且**永远不碰 `done`**。两个原因都写在上面那一节里：
+                           ① 锁内调 `set_text` 会把 UI 线程卡在跨进程的剪贴板消息上；
+                           ② 一点反馈都没有，用户没法判断"到底复制上没有"。 */
                         0x43 if !ctrl => {
-                            if let Some(text) = c.color_text() {
-                                let _ = am_core::clipimg::set_text(&text);
-                            }
+                            /* 只**取值**：取到没取到都带到锁外去处置 ——
+                               `show_notice` 会重绘，锁内不能弹（见本节标题那段）。 */
+                            color_copy = Some(c.color_text());
                         }
                         /* Ctrl+P：菜单里写着「贴到桌面 Ctrl+P」，但这颗键**从来没人接**
                            （0.4.24 实测：菜单能点、Ctrl+P 按了没反应）。用户报的
@@ -16930,6 +17782,24 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                                     "没有打开的灵感板：先在主窗右键标签打开一块板".to_string(),
                                 ),
                             }
+                        }
+                        /* ★ 0.7.0：WASD = 指针挪 1px（owner 2026-12-11）。
+                           为什么带 `tool == Select && sel.is_some()` 两道闸：
+                           `A` 与 `S` 同时是"箭头 / 图章"两个工具的字母键（下面几行），
+                           无条件抢走它们等于把工具快捷键废掉。而"抠像素"这件事只在
+                           **已经有选区、且手上是选择工具**时才发生 —— 那时按 A 想干的
+                           显然是"往左挪一格"，不是"换成箭头工具"。
+                           两道闸也让"还没框选时按 A"照旧切工具，老手感一点没丢。 */
+                        0x57 | 0x41 | 0x53 | 0x44
+                            if !ctrl && c.tool == Tool::Select && c.sel.is_some() =>
+                        {
+                            let (dx, dy) = match w as u32 {
+                                0x57 => (0, -1),
+                                0x41 => (-1, 0),
+                                0x53 => (0, 1),
+                                _ => (1, 0),
+                            };
+                            c.nudge_cursor(dx, dy);
                         }
                         /* 工具字母键（参考稿 §9）。**必须放在所有 `if ctrl` 分支之后**：
                            Rust 的 match 从上往下匹配，裸 `0x43 =>` 写在前面会把
@@ -16964,6 +17834,25 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                            这里换到 Z，工具栏上的键位提示同步改过。 */
                         0x5A if !ctrl => c.pick_tool(Tool::Cross),
                         0x49 if !ctrl => c.pick_tool(Tool::Image),
+                        /* ★ T2：`O` = 显示 / 隐藏捕获的鼠标指针（**默认隐藏**，
+                           owner 2026-12-11：「在截图中加入一个快捷键！控制显示/隐藏
+                           捕获的鼠标指针，默认是隐藏」）。
+                           为什么是 `O`：字母区已经被 V R E L A P H T N K M B G S X C Z I
+                           占满，剩下能用的里面 `D`/`U`/`W` 都和浏览器/系统的惯性快捷键
+                           贴得太近（Ctrl+W 关标签、Ctrl+D 收藏）—— 裸键虽然加了
+                           `!ctrl` 双保险，但"心里想的是浏览器快捷键"最容易出事；
+                           `O` 没有这种联想，且与 `C`（取色退出）相邻、右手顺手。
+                           位置：**必须放在所有 `if ctrl` 之后**（坑 #79：裸键写在
+                           `if ctrl` 前面会截胡组合键），和其余工具字母键同一组。 */
+                        0x4F if !ctrl => {
+                            let on = c.toggle_cursor();
+                            let msg = if on {
+                                "显示鼠标指针（只影响交付出去的图）"
+                            } else {
+                                "隐藏鼠标指针"
+                            };
+                            c.show_notice(msg.to_string());
+                        }
                         // 方向键：微调选区；Shift+方向键改大小（网页版同手感）
                         0x25 | 0x26 | 0x27 | 0x28 => {
                             if let Some(mut r) = c.sel {
@@ -17006,7 +17895,64 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                         }
                         _ => {}
                     }
-                    close = c.done.is_some();
+                    /* **只有"确认可以结束"的才算结束**：Ctrl+C 那一档把 `Done`
+                       摘到了 `copy_pending`，剪贴板写得进去才会放回 `c.done`（锁外，
+                       见下面那段），在那之前会话必须活着。写死成 `is_some()` 的话，
+                       剪贴板一被占，图片就跟着这条 `PostQuitMessage` 一起没了。 */
+                    close = copy_pending.is_none() && c.done.is_some();
+                }
+            }
+            /* ---------- 锁已**放开**：只有这里可以碰剪贴板 ---------- */
+            /* ① 取色复制：**成功就结束会话**（owner 2026-12-11 的目标行为），
+               失败留着会话 + 说一句。两条都由 `finish_after_color_copy` 决定，
+               这里只负责"要不要 `PostQuitMessage`"。 */
+            /* `Some(None)` = 按了 C 但那个位置取不到色：指针压在工具栏/面板上、
+               或者鼠标还没进过画布。旧代码在这里**一声不响**，用户只能猜。
+               提示要在锁外弹（`show_notice` → `render()`），所以先出锁再进锁。 */
+            if let Some(None) = color_copy {
+                let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(c) = g.as_mut() {
+                    c.show_notice("把鼠标移到画面上再按 C（色值只在放大镜可见时取）".to_string());
+                }
+                color_copy = None;
+            }
+            if let Some(Some(text)) = color_copy.take() {
+                let res = am_core::clipimg::set_text(&text);
+                let ended = {
+                    let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    match g.as_mut() {
+                        Some(c) => c.finish_after_color_copy(res, &text),
+                        None => false,
+                    }
+                };
+                if ended {
+                    /* 唯一收尾动作仍是下面那句 `PostQuitMessage`（与 Esc / 交付同一条路）。
+                       先在**锁外**写一行审计：`runtime.log` 里 `snip native cancel`
+                       这一行分不出"是 Esc 还是按了 C"，而这件事正是上一轮查不动的点。 */
+                    crate::log_runtime_opt(&format!("[snip] C 复制色值 {text} → 结束会话"));
+                    close = true;
+                }
+            }
+            /* ② Ctrl+C：先问一句"剪贴板现在能不能开"（只开 / 关，不写任何格式），
+               能开才把 `Done` 放回去、让会话正常结束；开不了就**撤回并提示** ——
+               截图、标注、选区原样留在屏幕上，用户可以再按一次。
+               为什么预检放在这里而不是省略：真实写入在 `am_snip_finish`（覆盖层已经
+               关掉了），那时失败就只剩"图也没了、话也没一句"这一种结局。 */
+            if let Some(d) = copy_pending.take() {
+                if clip_free() {
+                    let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(c) = g.as_mut() {
+                        c.done = Some(d);
+                        close = true;
+                    }
+                } else {
+                    let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(c) = g.as_mut() {
+                        c.copy_failed_keep_session(
+                            "剪贴板正被其他程序占用，没能复制：截图还在，稍后再按一次 Ctrl+C"
+                                .to_string(),
+                        );
+                    }
                 }
             }
             if close {
@@ -17319,6 +18265,10 @@ pub fn run(
             p[2] = ((p[2] as u32 * 45) / 100) as u8;
         }
 
+        /* ★ T2：抓指针在**锁外**做。它要开一个内存 DC + 一张 DIB、还要 `DrawIconEx`
+           —— 与剪贴板那节同一条纪律：`CTX` 是全局锁，锁内只做纯内存拼装。
+           （同一时刻：窗口还没 `ShowWindow`，所以拿到的是底下那个程序的指针。） */
+        let cursor_img = grab_cursor_tile(shot);
         {
             let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
             let mut c = Box::new(Ctx {
@@ -17335,6 +18285,10 @@ pub fn run(
                 sel: None,
                 sel0: [0; 4],
                 areas: Vec::new(),
+                mask_hist: Vec::new(),
+                mask_at: 0,
+                detect_elem: false,
+                keys_hidden: false,
                 ops: Vec::new(),
                 redo: Vec::new(),
                 tool: Tool::Select,
@@ -17460,6 +18414,9 @@ pub fn run(
                 long_maxh_told: false,
                 long_capped: false,
                 long_render_at: None,
+                /* T2：上面锁外抓好的那一块（`None` = 按下 F1 时屏幕上没有指针） */
+                cursor_img,
+                show_cursor: false,
                 done: None,
             });
             /* 第一帧就把放大镜摆在光标旁边：不能等第一次 WM_MOUSEMOVE ——
@@ -17479,6 +18436,10 @@ pub fn run(
             }
         }
 
+        /* ★ 右键整对交给钩子（普通截图模式）：不这样做的话，取消会在"手指还按着
+           右键"的瞬间把窗口销毁，随后那一记抬起就漏给了底下的真实窗口。
+           装在这里 = 上面所有"建不出来就 return"的分支都还没装钩子，不需要配对摘。 */
+        hook_arm(HOOK_RMB);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
@@ -17594,16 +18555,19 @@ pub fn run(
             DestroyWindow(leftover_editor);
             /* ② 会话结束时还开着的输入框：它的插入符位图也在这里回收 */
             free_edit_caret();
+            /* ③ 字体也一并回收 —— 这是"提交 / Esc 收尾"之外唯一能漏掉它的口子：
+               用户直接在输入框里按 Esc 退出会话时，那几个销毁点一个都不会走到 */
+            free_edit_font();
         }
         DestroyWindow(hwnd);
         DeleteObject(bmp);
         DeleteDC(mem);
         CUR.store(0, std::sync::atomic::Ordering::SeqCst);
         /* ★ **最后一道保险**：低级鼠标钩子没摘 = 用户交付完截图回到桌面，
-           发现整个系统的鼠标按键都点不动。正常路径（`exit_long` / `deliver_to`）
-           已经摘过，这里是"任何我没料到的提前 return"的兜底 —— 它幂等、几乎零成本，
-           而漏掉的代价是整台机器的鼠标。 */
-        long_hook_off();
+           发现整个系统的鼠标按键都点不动。整场截图都装着它（普通截图靠它接那一记
+           右键抬起），所以收尾必须在这里摘；它幂等、几乎零成本，而漏掉的代价是整台
+           机器的右键。钩子回调里还有一道 `CUR == 0` 的看门狗，两道都失效才会出事。 */
+        hook_off();
         out
     }
 }
@@ -17664,6 +18628,10 @@ mod bar_preview {
             h,
             ox: 0,
             areas: Vec::new(),
+            mask_hist: Vec::new(),
+            mask_at: 0,
+            detect_elem: false,
+            keys_hidden: false,
             oy: 0,
             pal,
             mem,
@@ -17796,6 +18764,9 @@ mod bar_preview {
             long_maxh_told: false,
             long_capped: false,
             long_render_at: None,
+            /* T2：离屏上下文不抓指针（不真画、也拿不到屏幕光标），用例自己造 */
+            cursor_img: None,
+            show_cursor: false,
             done: None,
             /* AM-0003 的二级面板：默认收起、无候选（几何单测自己造 targets）。 */
             targets: SnipTargets::default(),
@@ -18488,8 +19459,9 @@ mod bar_preview {
             };
             let x_of = |c: &Ctx| c.drop_rect[0] + 20;
             assert_eq!(c.drop_hit(x_of(&c), row_y(&c, 0)), Some(0));
-            /* 滚 3 格：可见行 0 变成第 3 项（命中与绘制同一个换算） */
-            assert!(c.drop_scroll_by(3), "滚轮必须能滚列表");
+            /* **向下**滚 3 格：可见行 0 变成第 3 项（命中与绘制同一个换算）。
+               `ticks` 负数 = 向下（与 `WM_MOUSEWHEEL` 同口径），所以这里传 -3。 */
+            assert!(c.drop_scroll_by(-3), "滚轮必须能滚列表");
             assert_eq!(c.drop_scroll, 3);
             assert_eq!(
                 c.drop_hit(x_of(&c), row_y(&c, 0)),
@@ -18497,9 +19469,9 @@ mod bar_preview {
                 "滚动后第 0 行不再是第 0 项"
             );
             /* 滚到底不越界 */
-            assert!(c.drop_scroll_by(999));
+            assert!(c.drop_scroll_by(-999));
             assert_eq!(c.drop_scroll, c.fonts.len() - DROP_MAX_ROWS);
-            assert!(!c.drop_scroll_by(1), "到底之后再滚不能报'有变化'");
+            assert!(!c.drop_scroll_by(-1), "到底之后再滚不能报'有变化'");
             /* 当前项可见：把 font 设到很后面，重开下拉要能看到它 */
             c.font = 99;
             c.drop_open(DropKind::Font);
@@ -20294,6 +21266,11 @@ mod bar_preview {
         assert!(has("A", "描边"), "面板缺 A 描边/填充");
         assert!(has("R", "旋转"), "面板缺 Ctrl+R 旋转文本框");
         assert!(has("Del", "删除"), "面板缺 Del 删除选中元素");
+        /* T1：C 的文案必须写"并退出"—— 只写"复制色值"就是在骗人（坑 #46） */
+        assert!(has("C", "复制色值"), "面板缺 C 复制色值");
+        assert!(has("C", "退出"), "C 的文案必须写明'会结束截图'");
+        /* T2：指针开关必须能在面板上查到，否则按 O 就是"猜出来的功能" */
+        assert!(has("O", "鼠标指针"), "面板缺 O 显示/隐藏鼠标指针");
         /* R11-1：右键语义回到 0.6.8 的"移除当前块"，
            AM-0007 · R3 那句"一次退到底"是 owner 这一轮明确推翻的口径，
            面板不许再写着它（面板写着与代码不同的行为 = 坑 #46）。 */
@@ -21613,7 +22590,8 @@ mod bar_preview {
             c.drop_rect = [200, 560, 180, 200];
             c.drop_scroll = 0;
             let s0 = snap(&c);
-            c.wheel_at(240, 600, 1, false);
+            /* ticks 负数 = 向下滚：往下滚，列表要往后走（`drop_scroll` 增大） */
+            c.wheel_at(240, 600, -1, false);
             assert_eq!(snap(&c), s0, "下拉上串台了");
             assert!(c.drop_scroll >= 1, "下拉上滚轮必须滚列表（R1）");
             c.drop = None;
@@ -23532,7 +24510,8 @@ mod menu_tests {
     ///
     /// **必须字面写死 4 对，不许从 `MENU_ITEMS` 生成** —— 从菜单生成就是"自己等于自己"，
     /// 菜单里写错键帽它也照样绿。正确性靠这里人工核对 `WM_KEYDOWN` 的分支行号：
-    ///   · `("{Ctrl+C}", "copy")`   ←→ `0x43 if ctrl => deliver_to(c, "copy")`
+    ///   · `("{Ctrl+C}", "copy")`   ←→ `0x43 if ctrl => { deliver_to(c, "copy"); … }`
+    ///     （尾部那段是"锁外写剪贴板"的确认，见 `0x43 if ctrl` 上面的注释）
     ///   · `("Ctrl+S", "save")`     ←→ `0x53 if ctrl => deliver_to(c, "save")`
     ///   · `("Ctrl+Shift+S","saveas")` ←→ `0x53 if ctrl && shift => deliver_to(c, "saveas")`
     ///   · `("Ctrl+P", "peek")`     ←→ `0x50 if ctrl => deliver_to(c, "peek")`
@@ -28978,7 +29957,8 @@ mod am0007_qa_tests {
     /// 除非把键盘分派抽成纯函数。本轮由 QA 人工逐条核对（见验收报告）。
     #[test]
     fn qa_keys_panel_is_pinned_to_the_twelve_documented_rows() {
-        let want: [(&str, &str); 12] = [
+        /* T1 加 `C`（复制色值并退出）、T2 加 `O`（显示/隐藏指针）→ 12 条变 14 条；0.7.0 加 `, .` / `Tab` / `WASD` → 17 条 */
+        let want: [(&str, &str); 17] = [
             ("框外拖", "再框一块"),
             ("再点工具", "回到选框"),
             ("滚轮", "线条粗细"),
@@ -28990,9 +29970,14 @@ mod am0007_qa_tests {
             ("Del", "删除"),
             ("Ctrl+A", "选中整屏"),
             ("Ctrl+C", "复制到剪贴板"),
+            ("C", "复制色值并退出"),
             ("Esc", "取消"),
+            ("O", "隐藏鼠标指针"),
+            (",+.", "回溯"),
+            ("Tab", "检测"),
+            ("W+A+S+D", "指针移动"),
         ];
-        assert_eq!(KEYS_ROWS.len(), 12, "面板行数必须是 12");
+        assert_eq!(KEYS_ROWS.len(), 17, "面板行数必须是 17（0.7.0 加 , . / Tab / WASD）");
         for (i, (keys, desc)) in want.iter().enumerate() {
             let joined = KEYS_ROWS[i].0.join("+");
             assert_eq!(joined, *keys, "第 {i} 行的键帽变了：{joined} != {keys}");
@@ -29012,7 +29997,7 @@ mod am0007_qa_tests {
                 keys.join("+")
             );
         }
-        assert_eq!(keys_panel_h(12), 24 + 24 * 12);
+        assert_eq!(keys_panel_h(17), 24 + 24 * 17);
     }
 
     /* ================================================================================
@@ -32775,6 +33760,574 @@ mod r11_tests {
             assert_eq!(got, None, "删空不该算一次提交");
             assert!(c.ops.is_empty(), "删空 = 删掉这条元素");
             assert_eq!(c.el_undo.len(), 1, "删除必须可撤销");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+}
+
+#[cfg(test)]
+mod hook_tests {
+    /*! 低级鼠标钩子的**取舍判据**（0.6.18 · 右键取消漏给底下窗口）。
+
+        只测纯函数 `hook_swallow`：真钩子要装进系统、要有会话窗口、要人真的按鼠标，
+        单测里既装不了也验不了（测试进程没有消息泵，`SetWindowsHookExW` 装上也收不到）。
+        但"该吞哪几个消息"恰恰是这里唯一会写错的东西：
+
+        · 模式 2 一旦把左键也吞了 → 整个截图界面点不动、画不了；
+        · 模式 2 一旦不吞右键抬起 → 底下窗口照样弹菜单（也就是这个 bug 没修）；
+        · 看门狗一旦漏判 → 某条收尾路径漏摘钩子时，整台机器的右键都没反应。
+
+        所以这三条必须被单测钉死，改判据之前先看它们。 */
+
+    use super::*;
+
+    /// 六个按键消息（左中右 × 按下/抬起）：模式的差异只体现在这一组上。
+    const BUTTONS: [u32; 6] = [
+        LL_M_DOWN[0],
+        LL_M_DOWN[1],
+        LL_M_DOWN[2],
+        LL_M_UP[0],
+        LL_M_UP[1],
+        LL_M_UP[2],
+    ];
+
+    /// 滚轮与移动：两种模式都必须放行（吞了它们 = 页面滚不动 / 放大镜不跟随）。
+    const NOT_BUTTONS: [u32; 2] = [
+        0x020A, // WM_MOUSEWHEEL
+        0x0200, // WM_MOUSEMOVE
+    ];
+
+    /// 模式 2（普通截图）：**只吞右键**，而且按下与抬起都要吞。
+    ///
+    /// 抬起那一条是修复的核心：漏了它，覆盖层销毁之后那一记就投给底下窗口，
+    /// Explorer / Chromium 在抬起上生成 `WM_CONTEXTMENU` —— 也就是"底下弹菜单"。
+    #[test]
+    fn hook_mode_rmb_swallows_the_right_button_only() {
+        assert!(hook_swallow(HOOK_RMB, LL_M_DOWN[1], true), "右键按下必须吞");
+        assert!(
+            hook_swallow(HOOK_RMB, LL_M_UP[1], true),
+            "右键抬起必须吞：漏它就是底下窗口弹菜单"
+        );
+        for &m in &[LL_M_DOWN[0], LL_M_UP[0], LL_M_DOWN[2], LL_M_UP[2]] {
+            assert!(
+                !hook_swallow(HOOK_RMB, m, true),
+                "模式 2 不许吞左/中键（吞了截图界面就点不动）：{m:#x}"
+            );
+        }
+        for &m in &NOT_BUTTONS {
+            assert!(!hook_swallow(HOOK_RMB, m, true), "模式 2 不许吞滚轮/移动：{m:#x}");
+        }
+    }
+
+    /// 模式 1（长截图）：左中右按下/抬起**全吞**，滚轮与移动放行 —— 与 0.6.17 一致。
+    #[test]
+    fn hook_mode_all_still_swallows_every_button() {
+        for &m in &BUTTONS {
+            assert!(hook_swallow(HOOK_ALL, m, true), "长截图必须吞按键：{m:#x}");
+        }
+        for &m in &NOT_BUTTONS {
+            assert!(!hook_swallow(HOOK_ALL, m, true), "长截图必须放行滚轮/移动：{m:#x}");
+        }
+    }
+
+    /// **看门狗**：没有活跃会话（`CUR == 0`）时，任何模式、任何消息都不许吞。
+    ///
+    /// 这是"漏摘钩子"的最后一道保险。漏摘的代价：模式 1 = 全系统鼠标按键失效，
+    /// 模式 2 = 全系统右键失效。所以这条判据宁可写得比需要的更严 ——
+    /// 最坏结果只是"白装了一个钩子"。
+    #[test]
+    fn hook_watchdog_passes_everything_without_a_session() {
+        for mode in [HOOK_OFF, HOOK_ALL, HOOK_RMB] {
+            for &m in BUTTONS.iter().chain(NOT_BUTTONS.iter()) {
+                assert!(
+                    !hook_swallow(mode, m, false),
+                    "没有会话时模式 {mode} 不许吞 {m:#x}"
+                );
+            }
+        }
+    }
+
+    /// 模式 0（没装 / 已归零）：任何消息都放行。
+    #[test]
+    fn hook_mode_off_passes_everything() {
+        for &m in BUTTONS.iter().chain(NOT_BUTTONS.iter()) {
+            assert!(!hook_swallow(HOOK_OFF, m, true), "模式 0 不许吞 {m:#x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod edit_font_tests {
+    /*! 输入框那把 HFONT 的回收（0.6.18 · GDI 泄漏）。
+
+        `WM_SETFONT` 只是把字体**借**给 EDIT 用，控件销毁时系统不会删它 ——
+        审计用真 EDIT 窗口跑 200 次已经复现"GDI 净增 200、窗口销毁后句柄仍有效"。
+        这里不造真窗口（测试进程里造不出稳定的 EDIT），验的是**记账成对**：
+        建了就必须有人 `swap` 走、`free_edit_font()` 之后归零、而且可以重复调。
+        "句柄有没有真被删"单测验不了（见 `GetObjectW` 声明的注释：GDI 句柄槽会被
+        并行测试复用），证据链是真窗口那 200 次原型实验。 */
+
+    use super::bar_preview::mk_ctx;
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// 本模块的用例共用 `EDIT_FONT` 这个全局量，而 cargo 默认并行跑 —— 不串行化的话，
+    /// "记账用例"里的 `free_edit_font()` 会去删"真窗口用例"正给 EDIT 用着的那把字体。
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 回收 = 真删 + 记账归零；而且可以重复调（三个销毁点都会走到）。
+    #[test]
+    fn edit_font_is_really_deleted_and_the_account_returns_to_zero() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
+            let f = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            assert!(f != 0, "CreateFontW 造不出字体（环境问题，不是被测逻辑）");
+            assert!(
+                GetObjectW(f, 0, std::ptr::null_mut()) != 0,
+                "刚建好的字体句柄必须有效，否则下面的断言没有意义"
+            );
+            EDIT_FONT.store(f, Ordering::SeqCst);
+            free_edit_font();
+            assert_eq!(EDIT_FONT.load(Ordering::SeqCst), 0, "回收后记账必须归零");
+            /* **句柄有没有真被删，这里验不了**：GDI 句柄槽会被并行跑的其他测试
+               （DIB / 画笔 / 字体）立刻复用，`GetObjectW` 对"已删但被复用"的槽位
+               照样返回结构大小（实测 92 = sizeof(LOGFONTW)），断言"必须返回 0"
+               会变成一条看运气的测试。真窗口那 200 次的原型实验（GDI 净增 200 → 修后 0）
+               才是这件事的证据链；这里锁的是**记账成对**：建了就一定要有人 swap 走。 */
+            /* 幂等：提交 / Esc 收尾 / 会话收尾三条路都可能再调一次 */
+            free_edit_font();
+            assert_eq!(EDIT_FONT.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// **真实路径**：`start_text` 建框（`CreateFontW` + `WM_SETFONT`）→
+    /// `commit_text` 销毁 → 字体账必须归零。
+    ///
+    /// 这条走的是真的 `CreateWindowExW` 出来的 EDIT（系统自带的 EDIT 类，不用注册），
+    /// 而不是只动静态量 —— 漏掉的就是这条路上的那一把 `HFONT`。
+    /// 建不出控件（无交互窗口站的纯 CI）时只验账平，不把环境问题报成产品 bug。
+    #[test]
+    fn commit_text_returns_the_font_account_to_zero() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            c.start_text(50, 50);
+            if c.editor == 0 {
+                assert_eq!(
+                    EDIT_FONT.load(Ordering::SeqCst),
+                    0,
+                    "建框失败时也不许留下半把字体"
+                );
+            } else {
+                assert!(
+                    EDIT_FONT.load(Ordering::SeqCst) != 0,
+                    "输入框建起来了却没记账 —— 那把字体就再也没人能删"
+                );
+                c.commit_text();
+                assert_eq!(c.editor, 0, "提交之后输入框必须销毁");
+                assert_eq!(
+                    EDIT_FONT.load(Ordering::SeqCst),
+                    0,
+                    "提交之后字体没回收 = GDI 泄漏（就是本用例要锁的那条）"
+                );
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// **进程级 GDI 计数**回归门（`#[ignore]`，必须独占跑）。
+    ///
+    /// 前面几条锁的是"记账成对"，这条锁的是**系统真值**：`GetGuiResources` 数的是
+    /// 整个进程的 GDI 句柄。修之前 200 轮「建框 → 销毁」GDI 净增 200（审计原型），
+    /// 修之后必须净增 0。
+    ///
+    /// **为什么 `#[ignore]`**：它读的是全进程计数，并行跑的其它用例（DIB / 画笔 /
+    /// 字体）会同时增减，差值就不可信。与 `bar_preview` 同一套规矩，单跑：
+    /// `cargo test --release gdi_font_cycle -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn gdi_font_cycle_leaks_nothing() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const GR_GDIOBJECTS: u32 = 0;
+        const N: i32 = 50;
+        unsafe {
+            let (mut c, bmp) = mk_ctx(600, 400, Palette::dark());
+            /* 先热身两轮：第一轮会额外分配一次性资源（字体枚举/系统字体落地），
+               计入基线会把"一次性开销"误判成泄漏。 */
+            for _ in 0..2 {
+                c.start_text(50, 50);
+                /* **这条断言是门的前提**：`CreateWindowExW` 建不出 EDIT 时，
+                   `start_text` 里的 `if ed != 0 { CreateFontW ... }` 整段不执行，
+                   下面 50 轮就变成空转 —— `GetGuiResources` 前后必然相等，门会"白绿"。
+                   （leak-audit 2026-12-08 指出的测试强度问题，不是产品 bug。） */
+                assert_ne!(c.editor, 0, "热身阶段没建出 EDIT：这道门会白绿，先查窗口创建");
+                c.commit_text();
+            }
+            /* `GetCurrentProcess()` 的伪句柄恒是 `(HANDLE)-1`；不声明它，
+               是因为 main.rs 里已有一份返回 `*mut c_void` 的同名声明，
+               再声明一遍会多一条"签名不一致"的警告，而这里只要那个固定值。 */
+            const CURRENT_PROCESS: isize = -1;
+            let proc = CURRENT_PROCESS;
+            let before = GetGuiResources(proc, GR_GDIOBJECTS);
+            for _ in 0..N {
+                c.start_text(50, 50);
+                c.commit_text();
+            }
+            let after = GetGuiResources(proc, GR_GDIOBJECTS);
+            assert_eq!(
+                after as i64,
+                before as i64,
+                "{N} 轮输入框开关之后 GDI 句柄净增 {}（必须为 0，否则就是又漏了）",
+                after as i64 - before as i64
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 没有输入框时回收不许出事（三个销毁点都是**无条件**调的）。
+    #[test]
+    fn free_edit_font_without_a_font_is_a_noop() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            free_edit_font();
+            assert_eq!(EDIT_FONT.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod copy_key_tests {
+    /*!「按 C 复制色值」与「Ctrl+C 复制截图」的**会话语义**（2026-12-11）。
+
+        owner 的口径（改过一次，别按老注释理解）：
+        「我需要的是截图过程中点击快捷键 C，复制色值后会取消掉截图，
+          而不是修复会取消截图这个 bug」。
+
+        所以两条判据是：
+
+        · 按 `C`（无 Ctrl）+ **复制成功** → **结束会话**（`Done::cancel()`）；
+        · 按 `C` + **复制失败** → 会话留着（截图 / 标注 / 选区原样在屏幕上）+ 一句提示；
+        · `Ctrl+C` 的剪贴板写不进去 → 同样留着会话（真实写入发生在覆盖层关掉之后的
+          `am_snip_finish` 里，那时失败就只剩"图也没了、话也没一句"）。
+
+        为什么不测 `wnd_proc`：它在测试进程里跑不起来（没有窗口、没有消息泵），
+        分派那一层仍然靠 `pitfalls.md` #79 的人工核对；而"这一档到底有没有碰 `done`"
+        可以在这里完整地验。
+
+        诚实边界：不验剪贴板内容（CI 上可能根本没有剪贴板），只验**会话状态**。 */
+
+    use super::bar_preview::mk_ctx;
+    use super::*;
+
+    /// `show_notice` 会动全局定时器与离屏重绘，串行化（与 `edit_font_tests` 同一套做法）。
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /* ---- 用户原话：「我需要的是截图过程中点击快捷键 C，复制色值后会取消掉截图」 ----
+       三条判据：C 成功 → 收场；C 失败 → 留着；Ctrl+C 失败 → 留着。 */
+
+    /// 复制成功：**结束会话**，而且用的是与 Esc 同一个 `Done::cancel()`。
+    ///
+    /// 为什么钉 `action == "cancel"`：`run()` 只把 `cancel` 折成 `None`（= 不交付）。
+    /// 如果这里写成一个别的新 action，`run()` 会把它当成一次**真正的交付**带出去，
+    /// 主窗那边就会去写盘/贴图 —— 用户按一下 C，屏幕上凭空贴出一张图。
+    #[test]
+    fn color_copy_success_ends_the_session() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let (mut c, bmp) = mk_ctx(800, 600, Palette::dark());
+            c.sel = Some([100, 100, 400, 300]);
+            c.areas = vec![[100, 100, 400, 300]];
+
+            let ended = c.finish_after_color_copy(Ok(()), "#FF8800");
+
+            assert!(ended, "复制成功必须让会话结束（owner 要的就是'取完色就走'）");
+            let d = c.done.as_ref().expect("成功必须置 done，否则窗口不会关");
+            assert_eq!(d.action, "cancel", "必须走 Esc 那条收尾原语（Done::cancel）");
+            assert!(d.png.is_empty(), "取消不该带图出去");
+            assert!(
+                c.notice.is_none(),
+                "成功路径不弹提示：这条一成功窗口就没了，提示没人看得见"
+            );
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ==================== 分派层的接线锁（QA-P2） ====================
+
+       `finish_after_color_copy` 的单测只能证明"这个方法本身对"。真正让用户按下 C
+       之后窗口关掉的是 `wnd_proc` 里那三行接线：`if ended { close = true }` 加下面
+       那句 `PostQuitMessage(0)`。分派层在测试进程里跑不起来（没有窗口、没有消息泵），
+       所以这里退一步：**读源码文本**去锁接线。有人把那三行删了、把 C 档挪回锁内、
+       或者把 O 键整档删掉，下面这条立刻红。
+
+       为什么这不算"测源码 = 作弊"：这段代码的唯一职责就是接线，没有任何可以抽成
+       纯函数的算术；而它一旦被误改，症状正是本项目最恨的那一类 ——
+       「面板/文档写着有、按下去没反应」（坑 #46），且单测全绿没人发现。
+       锚点用**字面量字符串**（`0x43 if !ctrl` / `finish_after_color_copy` /
+       `PostQuitMessage(0)`）：哪天改了写法，这条会红并提醒同步锚点，不是静默失效。 */
+    #[test]
+    fn dispatch_wiring_is_pinned_to_the_source() {
+        /* 编译期把源码嵌进测试二进制：不依赖工作目录，也不会读到别的分支的文件 */
+        let src = include_str!("snip_native.rs");
+
+        /* 先定位 `wnd_proc` 本体，再从它后面找臂 —— 文档注释里出现过同样的字面量
+           （本节上面那几段说明就写着 `0x43 if !ctrl`），直接 `find` 会命中注释。 */
+        let wp = src
+            .find("fn wnd_proc(")
+            .expect("找不到 wnd_proc（分派入口改名了？）");
+        /* 切出 `WM_KEYDOWN` 这一整档：到下一个臂 `WM_PAINT =>` 为止 */
+        let kd = src[wp..]
+            .find("WM_KEYDOWN => {")
+            .map(|i| wp + i)
+            .expect("wnd_proc 里找不到 WM_KEYDOWN 分派");
+        let kd_end = src[kd..]
+            .find("WM_PAINT =>")
+            .map(|i| kd + i)
+            .expect("WM_KEYDOWN 后面没有 WM_PAINT？锚点变了");
+        let arm = &src[kd..kd_end];
+        /* 取 `arm` 里 from 起的 n 个**字符**（不能按字节切：源码里有中文） */
+        let window = |from: usize, n: usize| -> String { arm[from..].chars().take(n).collect() };
+
+        /* ① C 档（无 Ctrl）里**不许**出现 `c.done`：done 只能等锁外确认后再写 */
+        let c_arm = arm.find("0x43 if !ctrl").expect("C 键（复制色值）那一档不见了");
+        let c_body = window(c_arm, 400)
+            .split('}')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            !c_body.contains("c.done"),
+            "C 档在**锁内**写了 done —— 剪贴板写在锁外，done 也必须等确认后再写：{c_body}"
+        );
+        assert!(
+            c_body.contains("color_text()"),
+            "C 档没取色值文本，改成什么了？：{c_body}"
+        );
+
+        /* ② 锁外那段：返回值必须接到 `close` 上，而且要在 `PostQuitMessage` 之前 */
+        /* 用 `rfind`：调用点上面那段注释里也提到了这个方法名 */
+        let fin = arm
+            .rfind("finish_after_color_copy")
+            .expect("锁外那段没调 finish_after_color_copy（按 C 不会复制色值了）");
+        let quit = arm
+            .find("PostQuitMessage(0)")
+            .expect("WM_KEYDOWN 里没有 PostQuitMessage（会话永远结束不了）");
+        assert!(
+            fin < quit,
+            "复制色值的收尾跑到了 PostQuitMessage 之后 —— 等于按了不退出"
+        );
+        /* 窗口必须**收紧到 C 这一档自己的收尾**：`close = true` 在 Ctrl+C 那段里
+           也有一份，用 `fin..quit` 会把它一起圈进来 —— 那样删掉 C 的接线测试照样绿
+           （本轮就是这么发现的：变异测试第一次没抓住）。锚点用下一段的注释 `② Ctrl+C`。 */
+        let tail = match arm[fin..].find("② Ctrl+C") {
+            Some(i) => &arm[fin..fin + i],
+            None => &arm[fin..quit],
+        };
+        assert!(
+            tail.contains("if ended"),
+            "C 的收尾没有判 `ended`（改成无条件结束了？）：{tail}"
+        );
+        assert!(
+            tail.contains("close = true"),
+            "finish_after_color_copy 的结果没有接到 close 上 —— 单测全绿、用户按 C 也不退出"
+        );
+
+        /* ③ O 键（显示/隐藏指针）必须还在，且真的走 toggle_cursor */
+        let o_arm = arm.find("0x4F if !ctrl").expect("O 键（指针开关）那一档不见了");
+        let o_body = window(o_arm, 900)
+            .split("0x25 | 0x26")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            o_body.contains("toggle_cursor"),
+            "O 档没有调 toggle_cursor（指针开关失效）：{o_body}"
+        );
+    }
+
+    /// 复制失败（剪贴板被占）：**不许结束会话**，而且要说出来。
+    /// "取完色就走"不等于"取不到也走"—— 失败还收场就是无声丢图。
+    #[test]
+    fn color_copy_failure_keeps_the_session_and_says_so() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let (mut c, bmp) = mk_ctx(800, 600, Palette::dark());
+            c.sel = Some([100, 100, 400, 300]);
+            c.areas = vec![[100, 100, 400, 300]];
+            c.ops.push(Op::Rect([120, 120, 50, 50], 0xFF0000, 3, false));
+
+            let ended = c.finish_after_color_copy(
+                Err("剪贴板正被其他程序占用，请稍后再试".into()),
+                "#FFFFFF",
+            );
+
+            assert!(!ended, "复制失败不许让会话结束");
+            assert!(c.done.is_none(), "复制失败也不许把会话取消掉");
+            assert_eq!(c.ops.len(), 1, "标注必须原样留着");
+            assert_eq!(c.sel, Some([100, 100, 400, 300]), "选区必须原样留着");
+            let (msg, _) = c.notice.as_ref().expect("失败必须提示，不能静默");
+            assert!(msg.contains("截图还在"), "失败提示要说明截图没丢：{msg}");
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// Ctrl+C 的剪贴板写不进去：`done` 必须被撤回、会话继续、画面重绘。
+    /// 这是"复制失败 ≠ 丢截图"的唯一实现点（`0x43 if ctrl` 那一档在锁外调它）。
+    #[test]
+    fn failed_ctrl_c_keeps_the_shot_on_screen() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let (mut c, bmp) = mk_ctx(800, 600, Palette::dark());
+            c.sel = Some([100, 100, 400, 300]);
+            c.areas = vec![[100, 100, 400, 300]];
+            /* 造出"deliver_to 已经出好图"的现场 */
+            c.done = Some(Done::cancel());
+            assert!(c.done.is_some(), "前提：会话处于'已交付'态");
+
+            c.copy_failed_keep_session("剪贴板正被其他程序占用".to_string());
+
+            assert!(c.done.is_none(), "剪贴板写失败时绝不许把截图丢掉");
+            assert!(c.notice.is_some(), "失败必须给提示");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    /*! T2「显示/隐藏捕获的鼠标指针」（owner 2026-12-11：默认隐藏 + 一个快捷键）。
+
+        只验**状态机与合成算术**，不验"真机上抓到的指针长什么样"（那要真窗口 +
+        真光标，测试进程里造不出来；`grab_cursor_tile` 只被 `run()` 调用）。
+
+        三条判据：
+        · 默认隐藏 —— 没人按 `O` 就不该有指针进图（默认值写错是这类功能最常见的错）；
+        · 翻两次回到原状 —— 开关的状态机错一次，用户按两下就会发现"O 不管用了"；
+        · 关着的时候 `paint_cursor` 必须**一个字节都不动** —— 它是交付路径上唯一的
+          副作用，no-op 不成立就等于偷偷改了用户截的图。 */
+
+    use super::bar_preview::mk_ctx;
+    use super::*;
+
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 造一块 2×2 的"指针"：四个像素颜色不同，方便断言"确实贴到了那个位置"。
+    fn fake_cursor(at: [i32; 2]) -> CursorImg {
+        CursorImg {
+            w: 2,
+            h: 2,
+            bits: vec![
+                0x11, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0xff, 0x77, 0x88, 0x99, 0xff, 0xaa, 0xbb,
+                0xcc, 0xff,
+            ],
+            at,
+        }
+    }
+
+    /// 读 `bits` 里某个像素的 BGRA（越界返回 None）。
+    unsafe fn px(c: &Ctx, x: i32, y: i32) -> Option<[u8; 4]> {
+        if x < 0 || y < 0 || x >= c.w || y >= c.h {
+            return None;
+        }
+        let o = ((y as usize) * (c.w as usize) + x as usize) * 4;
+        let p = c.bits.add(o);
+        Some([*p, *p.add(1), *p.add(2), *p.add(3)])
+    }
+
+    /// 新会话默认**隐藏**（owner：「默认是隐藏」）。
+    #[test]
+    fn cursor_is_hidden_by_default() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let (c, bmp) = mk_ctx(200, 120, Palette::dark());
+            assert!(!c.show_cursor, "默认必须是隐藏（owner 的原话）");
+            /* 离屏上下文不抓指针；`run()` 里那一份由 `grab_cursor_tile` 决定 */
+            assert!(c.cursor_img.is_none());
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// `O` 翻两次回到原状（状态机不能是"单向的"）。
+    #[test]
+    fn cursor_toggle_twice_returns_to_hidden() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let (mut c, bmp) = mk_ctx(200, 120, Palette::dark());
+            assert!(c.toggle_cursor(), "第一下 O 应该显示");
+            assert!(!c.toggle_cursor(), "第二下 O 应该藏回去（否则 O 只生效一次）");
+            /* 再翻两下必须是一个完整来回 —— 单向的状态机在这里就会红 */
+            assert!(c.toggle_cursor(), "第三下应该又显示");
+            assert!(!c.toggle_cursor(), "第四下应该又藏回去");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 关着的时候合成函数是 **no-op**：返回 false，且 `bits` 一个字节都没变。
+    #[test]
+    fn paint_cursor_is_noop_when_hidden() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let (mut c, bmp) = mk_ctx(200, 120, Palette::dark());
+            c.cursor_img = Some(fake_cursor([10, 20]));
+            c.show_cursor = false;
+            let before = std::slice::from_raw_parts(c.bits, (c.w * c.h * 4) as usize).to_vec();
+
+            assert!(!c.paint_cursor(), "关着的时候不许画");
+
+            let after = std::slice::from_raw_parts(c.bits, (c.w * c.h * 4) as usize);
+            assert!(before == after, "关着的时候 `bits` 必须原样（偷偷改用户截图 = P0）");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 开着的时候按 `at` 贴上去，且**只影响那一小块**（选区外的部分留给裁剪）。
+    #[test]
+    fn paint_cursor_writes_the_tile_at_its_offset() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let (mut c, bmp) = mk_ctx(200, 120, Palette::dark());
+            c.cursor_img = Some(fake_cursor([10, 20]));
+            c.show_cursor = true;
+
+            assert!(c.paint_cursor(), "开着就必须真的画");
+
+            assert_eq!(px(&c, 10, 20), Some([0x11, 0x22, 0x33, 0xff]), "左上角");
+            assert_eq!(px(&c, 11, 21), Some([0xaa, 0xbb, 0xcc, 0xff]), "右下角");
+            assert_eq!(px(&c, 12, 20), Some([0, 0, 0, 0]), "指针右边一格必须没被碰");
+            assert_eq!(px(&c, 10, 22), Some([0, 0, 0, 0]), "指针下面一格必须没被碰");
+            /* 画完要把 `cursor_img` 还回去（`paint_cursor` 是 take → put back） */
+            assert!(c.cursor_img.is_some(), "指针图不能画一次就丢");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 指针贴在屏幕边上（`at` 为负）：越界的像素**跳过**，不许 panic、不许绕回去。
+    #[test]
+    fn paint_cursor_clips_at_the_canvas_edge() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let (mut c, bmp) = mk_ctx(200, 120, Palette::dark());
+            c.cursor_img = Some(fake_cursor([-1, -1]));
+            c.show_cursor = true;
+
+            assert!(c.paint_cursor());
+            /* 只有 (0,0) 那一格落在画布内，取的是指针的右下角像素 */
+            assert_eq!(px(&c, 0, 0), Some([0xaa, 0xbb, 0xcc, 0xff]), "裁剪后只剩右下角那一格");
+            assert_eq!(px(&c, 1, 0), Some([0, 0, 0, 0]), "越界部分不许绕到右边");
+
             DeleteDC(c.mem);
             DeleteObject(bmp);
         }

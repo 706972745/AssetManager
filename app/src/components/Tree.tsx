@@ -1,9 +1,11 @@
 import { memo, useRef, useEffect, useState, type ReactNode } from "react";
 import { motion } from "motion/react";
 import type { DirNode, Source } from "../types";
+import { fmtCount } from "../types";
 import { BlinkCaretInput, Icon } from "./ui";
 import { useT } from "../lib/i18n";
 import { setActiveDock } from "../lib/dockHover";
+import { clearSideReveal, useSideHeld, useSideReveal } from "../lib/sideReveal";
 
 /** 侧栏行：图标 15 + 文字，与 FontManager .nav-row 同一套内距（行内 11 起、文字 35 起）。 */
 const ROW_PAD = 11;
@@ -191,12 +193,24 @@ function TreeImpl({
      结果就是滑出来之后再也收不回去（2026-11-21 实测踩过，自动化测试里 autoClose=false）。 */
   const [railOpen, setRailOpen] = useState(false);
   const railTimer = useRef<number | null>(null);
+  /* p15：新建分类后限时强制展开（revealSideDock）与就地输入期间的按住（setSideHold）。
+     reveal 让 `<aside>` 直接带 `.is-open`（不改 railOpen，到期自动回原状）；
+     held 让编辑/打字时不被「指针离开左缘」自动收起。 */
+  const revealDock = useSideReveal();
+  const sideHeld = useSideHeld();
+  const sideReveal = revealDock !== null || sideHeld;
   /* 菜单/弹层开着时**不许收**（owner 2026-11-21）：
      右键菜单是 portal 到 body 的，指针一进菜单就不在 `.tree` 里了 —— 以前 240ms 后
      整条侧栏滑走，菜单还悬在半空，"右击分组 → 去点菜单项"这个过程根本走不完。
      用 ref 而不是把监听重挂一遍：监听注册一次就够，事件里读当时的值。 */
   const holdRef = useRef(false);
-  holdRef.current = holdOpen;
+  holdRef.current = holdOpen || sideReveal;
+  /* 按下点：只有"按下 → 抬起之间几乎没动"才算**点击**（见 `onUp` 的 ②）。
+     以前是 pointerdown 就收侧栏，于是"按住素材准备拖到分组"的那一下也被当成点击 ——
+     侧栏当帧滑到屏外，而 `inRail` 的 `x > 10` 判据在侧栏出屏后**永远命中不到它**
+     （`elementFromPoint` 那时命中的是网格），用户拖到左边侧栏也不会回来，
+     松手就是"什么也没发生"（owner 2026-12-07 报的"素材拖不进分组/标签/快照"）。 */
+  const downAt = useRef<{ x: number; y: number } | null>(null);
   useEffect(() => {
     const stopTimer = () => {
       if (railTimer.current !== null) {
@@ -209,6 +223,8 @@ function TreeImpl({
      *  那些是用户的决定，不在这里擅自改（见 CollDock / TagDock 的 `open`）。 */
     const closeNow = () => {
       stopTimer();
+      /* p15：用户主动点侧栏外面 → 连「新建后临时展开」一起收掉，免得点了外面又弹回来 */
+      clearSideReveal();
       setRailOpen(false);
       setActiveDock(null);
     };
@@ -247,24 +263,42 @@ function TreeImpl({
        这里只改侧栏自己那两个 state，素材格的选中与双击、顶栏按钮、灯箱/对话框自己的开合
        都照原样走（`.tree` 是 absolute 覆盖层，它收起不会让网格重排，落点不会跑）。
        点在右键菜单上不能收：否则"右键分组 → 点菜单项"又走不完。 */
+    /* 按下**只记坐标**，收不收留到抬起时判（见 `onUp` 的 ②）。
+       为什么不能在这里收：拖素材到分组/标签/快照，起手那一下就是"按在侧栏外面"，
+       收了之后侧栏滑到屏外，`inRail` 再也认不出它（`x > 10` 且命中的是网格），
+       于是整趟拖拽期间侧栏都打不开 —— 落点根本不存在，松手自然没反应。 */
     const onDown = (e: PointerEvent) => {
       const el = e.target as Element | null;
       if (el?.closest(".ctx-menu")) return;
       if (holdRef.current && el?.closest(SIDE_OVERLAYS)) return;
       if (inRail(e.clientX, e.clientY, el)) return;
-      closeNow();
+      downAt.current = { x: e.clientX, y: e.clientY };
     };
 
     /* 拖拽收尾：App 在 pointerup 里 clearDrag（清 `am-dragging`、清 activeDock），
        等一拍再按**落点**判一次 —— 投到面板上的不收（用户刚放下东西），
        扔到网格上的照常收（否则鼠标一停，侧栏就一直挂着）。 */
     const onUp = (e: PointerEvent) => {
-      if (!document.body.classList.contains("am-dragging")) return;
-      const { clientX: x, clientY: y } = e;
-      window.setTimeout(() => {
-        if (document.body.classList.contains("am-dragging")) return;
-        if (inRail(x, y, document.elementFromPoint(x, y))) closeNow();
-      }, 60);
+      /* ① 拖拽收尾（原有逻辑）：等一拍再按**落点**判一次 —— 投到面板上的不收
+         （用户刚放下东西），扔到网格上的照常收（否则鼠标一停，侧栏就一直挂着）。 */
+      if (document.body.classList.contains("am-dragging")) {
+        const { clientX: x, clientY: y } = e;
+        downAt.current = null;
+        window.setTimeout(() => {
+          if (document.body.classList.contains("am-dragging")) return;
+          if (inRail(x, y, document.elementFromPoint(x, y))) closeNow();
+        }, 60);
+        return;
+      }
+      /* ② 普通点击：按下 → 抬起**几乎没动**、且不在侧栏内 = 点外面，收。
+         6px 阈值与 `Views.tsx` 里 `pressTile` 的起拖阈值同口径（那边超过 6px 才算拖），
+         所以"拖素材"永远不会被这里误判成"点击外面"。 */
+      const d = downAt.current;
+      downAt.current = null;
+      if (!d) return;
+      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 6) return;
+      if (inRail(e.clientX, e.clientY, document.elementFromPoint(e.clientX, e.clientY))) return;
+      closeNow();
     };
 
     document.addEventListener("pointermove", onMove, true);
@@ -626,7 +660,7 @@ function TreeImpl({
         {/* 内置库显示成「截图」：目录名 screenshots 是英文，用户看不出这是软件自己的 */}
         <span className="tree-name lib-off">{bi ? t("tree.screenshots") : r.name}</span>
         {builtinChip(bi, false)}
-        <span className="tree-count">{r.assetCnt > 0 ? r.assetCnt : 0}</span>
+        <span className="tree-count">{fmtCount(r.assetCnt)}</span>
         <span className="lib-switch">{t("tree.switch")}</span>
       </div>
     );
@@ -713,7 +747,7 @@ function TreeImpl({
         </span>
         <span className="tree-name">{bi ? t("tree.screenshots") : n.name}</span>
         {builtinChip(bi, true)}
-        <span className="tree-count">{n.assetCnt > 0 ? n.assetCnt : 0}</span>
+        <span className="tree-count">{fmtCount(n.assetCnt)}</span>
       </div>
     );
   };
@@ -771,7 +805,7 @@ function TreeImpl({
   const userLibCount = userRoots.length;
 
   return (
-      <aside className={`tree ${railOpen ? "is-open" : ""}`}>
+      <aside className={`tree ${railOpen || sideReveal ? "is-open" : ""}`}>
       <div className="tree-scroll scroll-hot">
         <div className="tree-section">
           <div className="tree-heading-row">
@@ -845,7 +879,10 @@ function TreeImpl({
                 <Icon name="image" size={15} stroke={1.5} />
               </span>
               <span className="grow">{t("tree.screenshots")}</span>
-              <span className="tree-count">{shotRoot.assetCnt > 0 ? shotRoot.assetCnt : 0}</span>
+              {/* AM081-512：这一段就是内置库（`screenshots`），必须和 `libRow()` 一样带
+                  「内置」小标 —— 复用同一个 `builtinChip()`，不另写一份样式。 */}
+              {builtinChip(isBuiltin(shotRoot.path), false)}
+              <span className="tree-count">{fmtCount(shotRoot.assetCnt)}</span>
             </div>
             {shotOpen && kids.get(shotRoot.id)?.map((c) => row(c, 0))}
           </div>
@@ -866,7 +903,9 @@ function TreeImpl({
         <div
           className="tree-row"
           onClick={onOpenLibrary}
-          title={t("tree.reveal_lib_tip")}
+          /* AM081-515：德语标签比栏宽长，`.tree-name` 会截断 —— `title` 里给全文（两行：
+             标签本身 + 原说明），悬停就能读全。不改语言值、不改 CSS。 */
+          title={`${t("tree.reveal_lib")}\n${t("tree.reveal_lib_tip")}`}
         >
           <span className="nav-icon">
             <Icon name="reveal" size={15} stroke={1.5} />

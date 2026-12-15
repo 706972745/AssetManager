@@ -83,7 +83,6 @@ fn main() {
                 sort: arg(&args, "--sort"),
                 cursor: None,
                 limit: arg(&args, "--limit").and_then(|s| s.parse().ok()).or(Some(20)),
-                tag: arg(&args, "--tag"),
                 ..Default::default()
             };
             // `--dir 1` 是库内 id，界面传的是全局 id（lib<<40|id）
@@ -302,9 +301,26 @@ fn main() {
                                 std::process::exit(1);
                             }
                         };
-                        match app.snapshot_import(&text) {
-                            Ok((id, name, added, skipped)) => println!(
-                                "导入完成：快照「{name}」（id={id}）新增 {added} 条，跳过 {skipped} 条"
+                        /* 0.8：快照清单（schema 2）的导入走 `shelf_io::import_json`。
+                           这里**先按 dry-run 预览**：命令行 import 不带交互，
+                           拍脑袋真写库比"先说清会写什么"危险得多。 */
+                        match am_core::shelf_io::import_json(
+                            app.shelf_db(),
+                            &app,
+                            &text,
+                            !has(&args, "--apply"),
+                        ) {
+                            Ok(r) => println!(
+                                "导入完成：分类「{}」{} 新增 {} 条 / 已有 {} 条 / 跳过 {} 条{}",
+                                r.name,
+                                if has(&args, "--apply") { "" } else { "（预览，加 --apply 才落库）" },
+                                r.inserted,
+                                r.existed,
+                                r.dropped,
+                                r.renamed_to
+                                    .as_deref()
+                                    .map(|n| format!("，已改名为「{n}」"))
+                                    .unwrap_or_default()
                             ),
                             Err(e) => {
                                 eprintln!("导入失败：{e}");
@@ -319,7 +335,7 @@ fn main() {
                                 .join(format!("import-{}", db::now_ts())),
                         };
                         let t = std::time::Instant::now();
-                        let (n, manifest) = match am_core::snapshot::unzip_package(&src, &dest) {
+                        let (n, manifest) = match am_core::pack::unzip_package(&src, &dest) {
                             Ok(v) => v,
                             Err(e) => {
                                 eprintln!("解压失败：{e}");
@@ -405,7 +421,7 @@ fn main() {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(3_600_000_000);
             let stem = arg(&args, "--stem").unwrap_or_else(|| {
-                format!("{}-cli", am_core::snapshot::safe_file_stem(root))
+                format!("{}-cli", am_core::pack::safe_file_stem(root))
             });
             let out_dir = std::path::PathBuf::from(out);
             std::fs::create_dir_all(&out_dir).ok();

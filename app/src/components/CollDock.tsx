@@ -1,7 +1,9 @@
 import { memo, useEffect, useRef, useState } from "react";
 import type { CollRow } from "../types";
+import { fmtCount } from "../types";
 import { DOCK_LEAVE_DELAY, getActiveDock, setActiveDock, useDockHover } from "../lib/dockHover";
 import { setDockOpen, useDockOpen } from "../lib/dockOpen";
+import { setSideHold, useSideReveal } from "../lib/sideReveal";
 import { BlinkCaretInput, Icon } from "./ui";
 import { useT } from "../lib/i18n";
 
@@ -35,6 +37,7 @@ function CollDockImpl({
   onMenu,
   renameId,
   hold,
+  startAdd,
 }: {
   items: CollRow[];
   activeId: number | null;
@@ -50,6 +53,8 @@ function CollDockImpl({
    */
   renameId?: number | null;
   hold?: boolean;
+  /** p15：外部（主界面右键「新建分组」）递进来的自增令牌 → 进入就地输入并保持展开 */
+  startAdd?: number;
   /** @deprecated 由 dockOpen 自动判定两块是否同开，调用点不用再传 */
   half?: boolean;
 }) {
@@ -66,6 +71,25 @@ function CollDockImpl({
 
   const activeDock = useDockHover();
   const dockOpen = useDockOpen();
+  const reveal = useSideReveal();
+  /** 外部触发「新建分组」的已消费令牌（避免重渲染时反复进入输入态） */
+  const consumedStart = useRef(startAdd ?? 0);
+
+  useEffect(() => {
+    const v = startAdd ?? 0;
+    if (v === consumedStart.current) return;
+    consumedStart.current = v;
+    setQ("");
+    setAdding(true);
+    setDraft("");
+  }, [startAdd]);
+
+  /* p15：新建 / 改名 / 过滤框聚焦期间按住侧栏抽屉（指针离开左缘也不收） */
+  const editing = adding || renaming !== null || focusHold;
+  useEffect(() => {
+    setSideHold("collections:editing", editing);
+    return () => setSideHold("collections:editing", false);
+  }, [editing]);
 
   /* 右键菜单点了「重命名」→ 外部把 id 递进来，这里进就地输入。
      面板的 open 条件里已经算上 `renaming !== null`，所以它会自己展开。
@@ -112,7 +136,14 @@ function CollDockImpl({
      展开只来自三件"手上正在做的事"：悬停（activeDock）、拖拽/菜单 hold、面板内聚焦；
      常驻只看用户自己点的「固定」。以前 `selectedHold` 会让面板在选中项存在时一直开着，
      鼠标走了也收不回去，看起来就像"自动固定"。 */
-  const open = pinned || activeDock === DOCK_ID || !!hold || focusHold || adding || renaming !== null;
+  const open =
+    pinned ||
+    activeDock === DOCK_ID ||
+    !!hold ||
+    focusHold ||
+    adding ||
+    renaming !== null ||
+    reveal === "collections";
   const showingPinned = pinned;
   const half = open && dockOpen.tags;
 
@@ -144,7 +175,11 @@ function CollDockImpl({
     const v = draft.trim();
     setAdding(false);
     setDraft("");
-    if (v) onCreate(v);
+    if (v) {
+      /* 过滤词清掉：否则刚建的分组可能被搜得看不见（新行要可见） */
+      setQ("");
+      onCreate(v);
+    }
   };
   const commitRename = () => {
     const cur = renaming;
@@ -183,11 +218,7 @@ function CollDockImpl({
       >
         <Icon name="folder-open" size={15} stroke={1.5} className="tag-dock-icon" />
         <span className="tag-dock-title">{t("dock.coll.panel")}</span>
-        {/* 0.4.24：点分组不再切库，只在**当前素材库**里看这一撮。这个标记就是让用户
-            一眼知道范围 —— 不然"为什么只有 8 张"永远要猜（owner 2026-11-21）。 */}
-        <span className="tag-dock-scope" title={t("dock.scope_tip")}>
-          {t("dock.scope")}
-        </span>
+        {/* 0.8：分类是全局的、跨库；不再有"仅当前库"的假徽标（范围由列表上方的来源提示表达） */}
         {activeId !== null ? (
           <span className="tag-dock-filter">
             <span className="tag-dock-filter-name">
@@ -240,6 +271,7 @@ function CollDockImpl({
             title={t("dock.coll.new")}
             aria-label={t("dock.coll.new")}
             onClick={() => {
+              setQ("");
               setAdding(true);
               setDraft("");
             }}
@@ -317,14 +349,14 @@ function CollDockImpl({
                   e.stopPropagation();
                   onMenu(c, e.clientX, e.clientY);
                 }}
-                title={t("dock.coll.row_tip", { name: c.name, n: c.count })}
+                title={t("dock.coll.row_tip", { name: c.name, n: fmtCount(c.count) })}
               >
                 <span className="coll-icon">
                   <Icon name="folder-open" size={13} stroke={1.6} />
                 </span>
                 <span className="coll-no tabular">{ci + 1}</span>
                 <span className="tag-row-name">{c.name}</span>
-                <span className="tag-row-count tabular">{c.count}</span>
+                <span className="tag-row-count tabular">{fmtCount(c.count)}</span>
               </div>
             ),
           )}

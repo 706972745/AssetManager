@@ -454,12 +454,32 @@ fn hex(b: &[u8; 16]) -> String {
 ///
 /// 老版本的 `.jpg` 不会被任何代码引用（`file_for` 只拼 `.webp`），留着纯占盘。
 /// 走一遍 `cache/thumbs` 删掉，返回 (文件数, 字节数)。在后台线程里调，别卡首屏。
+///
+/// **扫一次就够（2026-12-08）**：调用点在 `setup()` 里，原来**每次启动**都递归走一遍
+/// 整个缩略图缓存。缓存是按 (volume_serial, file_id, mtime, size, px) 分桶的，
+/// 用一段时间后是几万个文件 —— 这一趟全是元数据 IO，而它的产出**永远是 0**
+/// （单格式从 0.5.x 起就生效，之后不会再写出 `.jpg`）。闲置一阵子再启动时
+/// 目录项缓存已被系统回收，这趟冷盘遍历就是几百毫秒起步的纯白干。
+/// 所以：跑完一趟落一个标记文件，以后启动直接短路；标记丢了重扫一遍也无害（幂等）。
 pub fn purge_legacy(store: &ThumbStore) -> (u64, u64) {
+    let stamp = store.root.join(".legacy-jpg-purged");
+    if stamp.is_file() {
+        return (0, 0);
+    }
     let mut files = 0u64;
     let mut bytes = 0u64;
+    /* 这一趟有没有"看不清 / 删不掉"的地方。**有就不敢落标记** ——
+       标记是"以后再也不用扫"的承诺，而 `read_dir` 失败、`remove_file` 失败（文件被
+       别的句柄占着，Windows 上是 `ERROR_SHARING_VIOLATION`）都只代表"这一次没成功"。
+       落了标记，那个 `.jpg` 就**永远**不会被清了（用户关掉占用它的程序再启动也没用）。
+       只有整棵树都确认干净才敢短路。 */
+    let mut dirty = false;
     let mut stack = vec![store.root.clone()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            dirty = true;
+            continue;
+        };
         for ent in rd.flatten() {
             let p = ent.path();
             match ent.file_type() {
@@ -471,14 +491,23 @@ pub fn purge_legacy(store: &ThumbStore) -> (u64, u64) {
                         .unwrap_or(false);
                     if is_legacy_jpg {
                         let len = ent.metadata().map(|m| m.len()).unwrap_or(0);
-                        if std::fs::remove_file(&p).is_ok() {
-                            files += 1;
-                            bytes += len;
+                        match std::fs::remove_file(&p) {
+                            Ok(()) => {
+                                files += 1;
+                                bytes += len;
+                            }
+                            /* 被占用 / 只读：这次没删掉，下次启动再来 */
+                            Err(_) => dirty = true,
                         }
                     }
                 }
             }
         }
+    }
+    /* 写标记失败（只读目录）就退回"每次启动都扫"的老行为，不影响正确性；
+       这一趟有失败（`dirty`）也不写 —— 下次启动重扫，让失败的那几个自愈。 */
+    if !dirty {
+        let _ = std::fs::write(&stamp, b"1");
     }
     (files, bytes)
 }
@@ -568,6 +597,30 @@ pub fn ensure_for_asset(conn: &Connection, store: &ThumbStore, asset_id: i64, px
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `purge_legacy` 是「扫一次就够」的：第一趟删掉 `.jpg` 并落标记，
+    /// 第二趟**一个文件都不碰**（否则每次启动都白走一遍几万个文件的缓存目录）。
+    #[test]
+    fn purge_legacy_runs_at_most_once() {
+        let root = std::env::temp_dir().join(format!("am-purge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("ab")).unwrap();
+        let store = ThumbStore::new(root.clone());
+        let legacy = root.join("ab").join("deadbeef.jpg");
+        std::fs::write(&legacy, b"x").unwrap();
+
+        let (files, _) = purge_legacy(&store);
+        assert_eq!(files, 1, "第一趟必须删掉老 .jpg");
+        assert!(!legacy.exists());
+
+        // 第二趟：就算又冒出一个 .jpg 也不该再扫（标记已落，直接短路）
+        std::fs::write(&legacy, b"x").unwrap();
+        let (again, _) = purge_legacy(&store);
+        assert_eq!(again, 0, "标记存在时必须短路");
+        assert!(legacy.exists(), "短路 = 根本没去看目录，所以那个文件还在");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn jpeg_of(w: u32, h: u32) -> Vec<u8> {
         let img = image::RgbImage::from_fn(w, h, |x, y| {

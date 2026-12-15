@@ -142,6 +142,8 @@ export function LangSelect({
                 role="option"
                 aria-selected={c.value === value}
                 className={`lang-item ${i === active ? "on" : ""}`}
+                /* AM081-515：`Português (Brasil)` 这类长本名会被截断 —— 悬停给全文 */
+                title={`${c.label} · ${c.hint}`}
                 onMouseEnter={() => setActive(i)}
                 onClick={() => pick(c)}
               >

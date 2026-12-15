@@ -1,4 +1,13 @@
-import type { Asset, DirNode, Query, Source } from "../types";
+import type {
+  Asset,
+  DirNode,
+  ItemState,
+  Query,
+  ShelfItem,
+  ShelfRow,
+  ShelfTagTree,
+  Source,
+} from "../types";
 import { t } from "../lib/i18n";
 
 /** 浏览器预览用的假数据源：形状与桌面端一致，方便 UI 单独开发。 */
@@ -137,12 +146,217 @@ function buildAssets(nodes: DirNode[], pathToId: Map<string, number>): Asset[] {
 const tree = buildTree();
 let assets = buildAssets(tree.nodes, tree.pathToId);
 
+/* ============================================================================
+   0.8 分类 mock：**三件事必须真做**，否则前端占位 / 游标逻辑在浏览器里永远测不到
+   （施工图 §7.3.3）：
+     ① 3 个假库（A / B / 内置）；② 成员 gid 高位不同（跨库）；③ `?mock=missing`
+     把 5 条成员分别标成 libGone / rowGone / fileGone；
+   另外 `shelfItemsPage` 必须**真按 cursor+limit 切片**（不许每次返回全量）。
+   ============================================================================ */
+const MOCK_LIBS = [
+  { id: 1, root: "D:\\素材库A" },
+  { id: 2, root: "E:\\素材库B" },
+  { id: 3, root: "<内置>\\screenshots" },
+];
+const mockGid = (lib: number, local: number) => lib * 1099511627776 + local;
+const mockLocal = (gid: number) => Math.floor(gid % 1099511627776);
+const mockLibOf = (gid: number) => Math.floor(gid / 1099511627776);
+
+/** `?mock=missing`：把最后 5 条成员标成占位（三类原因各不同） */
+const MOCK_MISSING =
+  typeof location !== "undefined" &&
+  new URLSearchParams(location.search).get("mock") === "missing";
+
+/** 一条成员（内存版，字段与后端 `ShelfItem` 对齐） */
+type MockItem = ShelfItem;
+
+let mockShelfSeq = 20;
+let mockShelfIdSeq = 20;
+const mockShelves: ShelfRow[] = [];
+const mockShelfItems = new Map<number, MockItem[]>();
+
+function mkShelf(
+  id: number,
+  kind: ShelfRow["kind"],
+  name: string,
+  opts: Partial<ShelfRow> = {},
+): ShelfRow {
+  const now = Math.floor(Date.now() / 1000);
+  const row: ShelfRow = {
+    id,
+    kind,
+    name,
+    color: null,
+    grp: null,
+    ruleJson: null,
+    sort: id,
+    createdAt: now - 86400,
+    updatedAt: now,
+    itemCnt: 0,
+    liveCnt: 0,
+    ruleCnt: null,
+    cntAt: now,
+    ...opts,
+  };
+  mockShelves.push(row);
+  return row;
+}
+
+/** 从演示素材里挑一批，按库分散（跨库成员），带三种占位 */
+function seedItems(shelfId: number, take: number, offset = 0): void {
+  const rows: MockItem[] = [];
+  for (let i = 0; i < take; i++) {
+    const a = assets[(offset + i) % assets.length];
+    // 让成员跨库：按序号轮换 1/2/3 三个库号，gid 高位因此不同
+    const lib = MOCK_LIBS[i % MOCK_LIBS.length].id;
+    rows.push({
+      gid: mockGid(lib, a.id),
+      seq: mockShelfSeq++,
+      addedAt: Math.floor(Date.now() / 1000) - i,
+      state: "live",
+      name: a.name,
+      ext: a.ext,
+      size: a.size,
+      dirPath: a.path.slice(0, a.path.lastIndexOf("/")),
+      relDir: a.path.slice(0, a.path.lastIndexOf("/")),
+      w: a.width,
+      h: a.height,
+      mtime: a.mtime,
+      hash: "ab" + String(a.id).padStart(6, "0"),
+    });
+  }
+  mockShelfItems.set(shelfId, rows);
+  const sh = mockShelves.find((s) => s.id === shelfId);
+  if (sh) {
+    sh.itemCnt = rows.length;
+    sh.liveCnt = rows.length;
+  }
+}
+
+/* 四块分类（分类内分视觉三区：分组 / 快照 / 标签（含规则）） */
+const sGroup = mkShelf(1, "group", "精选", { color: "teal" });
+mkShelf(2, "group", "待处理", { color: "amber" });
+const sSnap = mkShelf(3, "snap", "初选", { color: "violet" });
+const sTagA = mkShelf(4, "tag", "风景", { grp: 1, color: "teal" });
+mkShelf(5, "tag", "人物", { grp: 1, color: "amber" });
+mkShelf(6, "tag", "未分组标签", { color: null });
+const sRule = mkShelf(7, "rule", "psd 草稿", {
+  grp: 1,
+  ruleJson: JSON.stringify({ dir: "", ext: ["psd"], kind: [0], sizeMin: 0, sizeMax: 0, pxMin: 0, pxMax: 0, needDims: false }),
+  ruleCnt: 42,
+});
+mkShelf(8, "snap", "旧项目归档", { color: null });
+
+seedItems(sGroup.id, 120, 0);
+seedItems(sSnap.id, 64, 30);
+seedItems(sTagA.id, 240, 60);
+
+/* `?mock=missing`：把「精选」最后 5 条改成占位（2 libGone / 2 rowGone / 1 fileGone） */
+if (MOCK_MISSING) {
+  const rows = mockShelfItems.get(sGroup.id) ?? [];
+  const tail = rows.slice(-5);
+  const kinds: ItemState[] = ["libGone", "libGone", "rowGone", "rowGone", "fileGone"];
+  tail.forEach((it, i) => {
+    it.state = kinds[i];
+    if (it.state === "libGone") {
+      // 库真的不在：把 gid 高位指到一个不存在的库号，并且拿不到 dirPath
+      it.gid = mockGid(9, mockLocal(it.gid!));
+      it.dirPath = "";
+      it.relDir = "";
+    } else if (it.state === "rowGone") {
+      it.dirPath = "";
+      it.relDir = "";
+    }
+  });
+  if (sGroup.liveCnt !== null) sGroup.liveCnt = sGroup.itemCnt - 5;
+}
+
+/** 按 kind 组装标签树（分组 + 未分组，一次给全） */
+function buildMockTagTree(): ShelfTagTree {
+  const groups = [
+    { id: 1, name: "常用", color: "teal" as string | null, sort: 0 },
+  ];
+  const leavesOf = (kind: ShelfRow["kind"]) =>
+    mockShelves
+      .filter((s) => s.kind === kind)
+      .map((s) => ({
+        id: s.id,
+        kind: s.kind,
+        name: s.name,
+        color: s.color,
+        itemCnt: s.itemCnt,
+        sort: s.sort,
+        /* 与后端 `TagLeaf.shown_cnt` 同口径（AM081-534：前端读 shownCnt） */
+        shownCnt: s.kind === "rule" ? s.ruleCnt : s.liveCnt,
+        missingCnt: null,
+        cntAt: s.cntAt,
+      }));
+  const tagLeaves = [...leavesOf("tag"), ...leavesOf("rule")];
+  const nodes = groups.map((g) => ({
+    ...g,
+    shelves: tagLeaves.filter((l) => mockShelves.find((s) => s.id === l.id)?.grp === g.id),
+  }));
+  const ungrouped = tagLeaves.filter((l) => mockShelves.find((s) => s.id === l.id)?.grp == null);
+  return { groups: nodes, ungrouped, total: tagLeaves.length };
+}
+
+function shelfRowById(id: number): ShelfRow {
+  const r = mockShelves.find((s) => s.id === id);
+  if (!r) throw new Error("这个分类已经不在了");
+  return r;
+}
+
+function addMembers(id: number, gids: number[]): { inserted: number; existed: number; dropped: number; shelf: ShelfRow } {
+  const sh = shelfRowById(id);
+  if (sh.kind === "rule") throw new Error("自动标签不接受手工成员");
+  const rows = mockShelfItems.get(id) ?? [];
+  let inserted = 0;
+  let existed = 0;
+  let dropped = 0;
+  for (const gid of gids) {
+    if (mockLibOf(gid) !== 1 && mockLibOf(gid) !== 2 && mockLibOf(gid) !== 3) {
+      dropped++;
+      continue;
+    }
+    if (rows.some((r) => r.gid === gid)) {
+      existed++;
+      continue;
+    }
+    const a = assets.find((x) => x.id === mockLocal(gid));
+    rows.push({
+      gid,
+      seq: mockShelfSeq++,
+      addedAt: Math.floor(Date.now() / 1000),
+      state: "live",
+      name: a?.name ?? "素材不存在",
+      ext: a?.ext ?? "",
+      size: a?.size ?? 0,
+      dirPath: a?.path.slice(0, a.path.lastIndexOf("/")) ?? "",
+      relDir: a?.path.slice(0, a.path.lastIndexOf("/")) ?? "",
+      w: a?.width ?? null,
+      h: a?.height ?? null,
+      mtime: a?.mtime ?? 0,
+      hash: a ? "ab" + String(a.id).padStart(6, "0") : null,
+    });
+    inserted++;
+  }
+  mockShelfItems.set(id, rows);
+  sh.itemCnt = rows.length;
+  sh.liveCnt = (sh.liveCnt ?? 0) + inserted;
+  sh.updatedAt = Math.floor(Date.now() / 1000);
+  return { inserted, existed, dropped, shelf: sh };
+}
+
+let mockGroupSeq = 1;
+
 function svgThumb(a: Asset, px: number): string {
   const w = a.width ?? 1200;
   const h = a.height ?? 900;
   const hue = (a.id * 37) % 360;
   const hue2 = (hue + 40) % 360;
-  const label = a.name.replace(/\.[^.]+$/, "");
+  // 防御：调用方可能只传了 `{id, mtime}`（`ShelfView` 的 LiveTile 曾经这样），
+  // 直接 `.replace` 会 TypeError 并带崩整棵树。缺名字就退化成占位文字。
+  const label = String(a.name || "素材").replace(/\.[^.]+$/, "");
   const fs = Math.max(14, Math.round(px / 14));
   const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">` +
@@ -382,60 +596,277 @@ export const mockSource: Source = {
   async openUrl(url: string) {
     window.open(url, "_blank");
   },
-  /* 预览里给三块侧栏面板塞几条假数据：① 预览能演示拖放到标签/分组/快照的
-     完整链路（真机回归要用浏览器自动化验，没有行就没法验）；② 以前预览模式
-     这三块永远是空的，看着像"面板坏了"。 */
-  async tags() {
-    return [
-      { name: "风景", count: 3, color: "teal", group: null },
-      { name: "人物", count: 1, color: "amber", group: null },
-    ];
+  /* ---------------- 0.8 分类（shelves）mock：真实现分页 / 跨库 / 三类占位 ---------------- */
+  async shelfList(kind) {
+    return kind ? mockShelves.filter((s) => s.kind === kind) : [...mockShelves];
   },
-  async autoTags() {
+  async shelfCreate(kind, name, color, grp, rule) {
+    const id = ++mockShelfIdSeq;
+    mkShelf(id, kind, name, {
+      color: color ?? null,
+      grp: grp ?? null,
+      ruleJson: rule ? JSON.stringify(rule) : null,
+      ruleCnt: rule ? 0 : null,
+    });
+    return id;
+  },
+  async shelfRename(id, name) {
+    shelfRowById(id).name = name;
+  },
+  async shelfDelete(id) {
+    const i = mockShelves.findIndex((s) => s.id === id);
+    if (i >= 0) mockShelves.splice(i, 1);
+    mockShelfItems.delete(id);
+  },
+  async shelfSetColor(id, color) {
+    shelfRowById(id).color = color;
+  },
+  async shelfSetGroup(id, grp) {
+    shelfRowById(id).grp = grp;
+  },
+  async shelfGetRule(id) {
+    const r = shelfRowById(id);
+    return r.ruleJson ? (JSON.parse(r.ruleJson) as import("../types").AutoRule) : null;
+  },
+  async shelfSetRule(id, rule) {
+    const r = shelfRowById(id);
+    r.ruleJson = JSON.stringify(rule);
+    r.kind = "rule";
+  },
+  async shelfCopy(src, dstKind, name) {
+    const id = ++mockShelfIdSeq;
+    const srcRow = shelfRowById(src);
+    const row = mkShelf(id, dstKind, name, {
+      color: srcRow.color,
+      itemCnt: srcRow.itemCnt,
+      liveCnt: srcRow.liveCnt,
+    });
+    // 复制成员（seq 原样复制 = 顺序不变）
+    mockShelfItems.set(id, (mockShelfItems.get(src) ?? []).map((r) => ({ ...r })));
+    return row;
+  },
+  async shelfStats(id) {
+    const sh = shelfRowById(id);
+    const rows = mockShelfItems.get(id) ?? [];
+    const count = (s: ItemState) => rows.filter((r) => r.state === s).length;
+    return {
+      itemCnt: sh.itemCnt,
+      liveCnt: sh.liveCnt,
+      libGone: count("libGone"),
+      rowGone: count("rowGone"),
+      fileGone: count("fileGone"),
+      lastRecountAt: sh.cntAt,
+    };
+  },
+  async shelfTagTree() {
+    return buildMockTagTree();
+  },
+  async shelfGroupList() {
+    return [{ id: 1, name: "常用", color: "teal", sort: 0, createdAt: 1700000000 }];
+  },
+  async shelfGroupNew() {
+    return ++mockGroupSeq;
+  },
+  async shelfGroupRename() {},
+  async shelfGroupSetColor() {},
+  async shelfGroupDelete() {},
+  async shelfItemsPage(id, cursor, limit) {
+    const rows = mockShelfItems.get(id) ?? [];
+    const pageLimit = Math.max(1, Math.min(2000, limit ?? 200));
+    // 真按 cursor+limit 切片（keyset：seq > cursor）
+    const start = cursor == null ? 0 : rows.findIndex((r) => r.seq > cursor);
+    const from = start < 0 ? rows.length : start;
+    const slice = rows.slice(from, from + pageLimit);
+    const last = slice[slice.length - 1];
+    const sh = shelfRowById(id);
+    return {
+      items: slice.map((r) => ({ ...r })),
+      nextCursor: slice.length === pageLimit && last ? last.seq : null,
+      total: sh.itemCnt,
+      live: sh.liveCnt,
+    };
+  },
+  async shelfRulePage(id, cursor, limit) {
+    /* 规则型没有成员行：mock 里按演示素材造一页（真机按规则跨库现算） */
+    const sh = shelfRowById(id);
+    const pageLimit = Math.max(1, Math.min(2000, limit ?? 200));
+    const start = cursor == null ? 0 : Number(cursor) || 0;
+    const slice = assets.slice(start, start + pageLimit);
+    const last = slice[slice.length - 1];
+    const total = assets.length;
+    return {
+      items: slice.map((a) => ({
+        gid: mockGid(1, a.id),
+        seq: mockGid(1, a.id),
+        addedAt: a.addedAt ?? 0,
+        state: "live" as const,
+        name: a.name,
+        ext: a.ext,
+        size: a.size,
+        dirPath: a.path.slice(0, Math.max(0, a.path.lastIndexOf("\\"))),
+        relDir: "",
+        w: a.width ?? null,
+        h: a.height ?? null,
+        mtime: a.mtime,
+        hash: null,
+      })),
+      nextCursor: null,
+      nextRuleCursor:
+        slice.length === pageLimit && last ? String(start + slice.length) : null,
+      total: sh.ruleCnt ?? total,
+      live: sh.ruleCnt ?? total,
+    };
+  },
+  async shelfItemsAdd(id, gids) {
+    return addMembers(id, gids);
+  },
+  async shelfItemsAddFromShelf(dst, src, cap) {
+    const srcRows = mockShelfItems.get(src) ?? [];
+    const gids = srcRows.slice(0, cap ?? 50000).map((r) => r.gid!).filter((g) => g != null);
+    return addMembers(dst, gids);
+  },
+  async shelfItemsAddFromRule(dst, ruleShelf) {
+    // 物化：命中集用演示素材代替（真机按规则现算）
+    const gids = assets.slice(0, 20).map((a) => mockGid(1, a.id));
+    return addMembers(dst, gids);
+  },
+  async shelfItemsRemove(id, gids) {
+    const rows = mockShelfItems.get(id) ?? [];
+    const keep = rows.filter((r) => r.gid == null || !gids.includes(r.gid));
+    const removed = rows.length - keep.length;
+    mockShelfItems.set(id, keep);
+    const sh = shelfRowById(id);
+    sh.itemCnt = keep.length;
+    sh.liveCnt = null; // 置脏（与后端同一策略：不猜减量）
+    return removed;
+  },
+  async shelvesOfAsset(gid) {
+    return mockShelves.filter((s) => (mockShelfItems.get(s.id) ?? []).some((r) => r.gid === gid));
+  },
+  async shelvesOfAssets(gids) {
+    return gids.map((gid) => {
+      const rows = mockShelves.filter((s) => (mockShelfItems.get(s.id) ?? []).some((r) => r.gid === gid));
+      return {
+        gid,
+        tags: rows.filter((r) => r.kind === "tag" || r.kind === "rule").map((r) => r.name),
+        groups: rows.filter((r) => r.kind === "group" || r.kind === "snap").map((r) => r.name),
+      };
+    });
+  },
+  async shelfRulesFor() {
     return [];
   },
-  async autoTagsFor() {
+  async shelfOpen() {
+    throw new Error(t("mock.board"));
+  },
+  async shelfPaste() {
+    throw new Error(t("mock.board"));
+  },
+  async shelfRecount(id) {
+    const sh = shelfRowById(id);
+    const rows = mockShelfItems.get(id) ?? [];
+    const live = rows.filter((r) => r.state === "live").length;
+    sh.liveCnt = live;
+    sh.cntAt = Math.floor(Date.now() / 1000);
+    return { shelf: id, processed: rows.length, live, total: rows.length, done: true };
+  },
+  async shelfRepair() {
+    return {
+      hashed: 0,
+      rebound: 0,
+      reboundByTriple: 0,
+      skippedNoHash: 0,
+      skippedAmbiguous: 0,
+      batches: 0,
+    };
+  },
+  async shelfPruneEmpty(dryRun = true) {
+    const empty = mockShelves.filter(
+      (s) => s.kind !== "rule" && (mockShelfItems.get(s.id) ?? []).length === 0,
+    ).length;
+    return { shelves: empty, deleted: dryRun ? 0 : empty, dryRun };
+  },
+  async shelfPrunePlaceholders(opts) {
+    const rows = mockShelfItems.get(sGroup.id) ?? [];
+    const ph = rows.filter((r) => r.state !== "live").length;
+    return {
+      dryRun: opts.dryRun,
+      total: ph,
+      byState: {
+        libGone: rows.filter((r) => r.state === "libGone").length,
+        rowGone: rows.filter((r) => r.state === "rowGone").length,
+        fileGone: rows.filter((r) => r.state === "fileGone").length,
+      },
+      noHash: 0,
+      recoverable: ph,
+      shelves: 1,
+      deleted: 0,
+      tombstones: 0,
+      stale: 0,
+      backupPath: "(mock) backup/shelf-prune-0.json",
+      note: "（mock）只预览，不会真删",
+    };
+  },
+  async shelfReset(scope, dryRun = true) {
+    return {
+      dryRun,
+      shelves: mockShelves.length,
+      shelfItems: [...mockShelfItems.values()].reduce((n, r) => n + r.length, 0),
+      shelfGroups: 1,
+      boardItems: 0,
+      boardNotes: 0,
+      boardAnn: 0,
+      boardLinks: 0,
+      libs: MOCK_LIBS.length,
+      tombstones: 0,
+      markers: 0,
+      thumbCache: 0,
+      backupPath: "(mock) backup/shelf-reset-0.json",
+      libFiles: { paths: MOCK_LIBS.map((l) => `libs/lib-${l.id}.db`) },
+      markerFiles: { paths: [] },
+      thumbDirs: { paths: [] },
+    };
+  },
+  async shelfRestoreBackup() {
+    return {
+      shelfGroups: 0,
+      shelves: 0,
+      shelfItems: 0,
+      boardRows: 0,
+      libs: 0,
+      skipped: 0,
+      renumbered: 0,
+    };
+  },
+  async shelfListBackups() {
     return [];
   },
-  async assetTags() {
-    return [];
+  async libRemovePlan(libId) {
+    return {
+      libId,
+      root: MOCK_LIBS.find((l) => l.id === libId)?.root ?? "",
+      gidsAffected: 0,
+      members: 0,
+      byKind: {},
+      shelvesBecomeEmpty: 0,
+      indexFile: `libs/lib-${libId}.db`,
+      marker: "",
+    };
   },
-  async tagCreate() {
-    /* mock：新建空标签，列表本来就随 refreshKey 重算 */
+  async libRemove(libId) {
+    return { libId, membersDetached: 0, filesTrashed: 0, retryNeeded: false, backupPath: "(mock)" };
   },
-  async tagAssets(_ids: number[], _tag: string) {
-    /* 假成功：预览只演示交互，不落盘。返回数量让 toast 显示"已打 N 项" */
-    return _ids.length;
+  async shelfExportManifest() {
+    return null;
   },
-  async untagAssets() {
-    return 0;
+  async shelfExportZip() {
+    return null;
   },
-  async deleteTag() {
-    throw new Error(t("mock.tag_delete"));
+  async shelfImportManifest() {
+    return null;
   },
-  async tagGroups() {
-    return [{ name: "常用", count: 4, color: null, tags: 2 }];
-  },
-  async setTagColor() {
-    throw new Error(t("mock.tag_color"));
-  },
-  async setTagGroup() {
-    throw new Error(t("mock.tag_group"));
-  },
-  async renameTag() {
-    throw new Error(t("mock.tag_rename"));
-  },
-  async newGroup() {
-    throw new Error(t("mock.group_new"));
-  },
-  async renameGroup() {
-    throw new Error(t("mock.group_rename"));
-  },
-  async setGroupColor() {
-    throw new Error(t("mock.group_color"));
-  },
-  async deleteGroup() {
-    throw new Error(t("mock.group_delete"));
+  async shelfCombine() {
+    throw new Error(t("mock.snapshot"));
   },
   async remove() {
     throw new Error(t("mock.delete"));
@@ -542,57 +973,15 @@ export const mockSource: Source = {
   async boardMount(board: string, path: string) {
     return { ok: true, key: board, label: "参考", path, gid: 1 };
   },
-  async collList() {
-    return [
-      { id: 1, name: "精选", count: 2, createdAt: 1700000000000 },
-      { id: 2, name: "待处理", count: 0, createdAt: 1700000100000 },
-    ];
+  /* 命令面板（Ctrl+K）：浏览器预览里给两条假候选，双击开板仍然会抛（和上面一致） */
+  async paletteData() {
+    return {
+      groups: [{ id: 1, name: "参考图", count: 3 }],
+      snaps: [{ id: 1, name: "初选", count: 1 }],
+    };
   },
-  async collCreate() {
-    return 0;
-  },
-  async collRename() {},
-  async collDelete() {},
-  async collAdd(_id: number, ids: number[]) {
-    /* 假成功：预览只演示交互 */
-    return ids.length;
-  },
-  async collAddTag() {
-    return 0;
-  },
-  async collRemove() {
-    return 0;
-  },
-  async collOf() {
-    return [];
-  },
-  async collOpen() {
-    throw new Error(t("mock.board"));
-  },
-  async collPaste() {
-    throw new Error(t("mock.board"));
-  },
-  async snapshotList() {
-    return [{ id: 1, name: "初选", count: 1, createdAt: 1700000000000, updatedAt: 1700000000000 }];
-  },
-  async snapshotStats() {
-    return { total: 1, found: 1, missing: 0 };
-  },
-  async snapshotCreate() {
-    throw new Error(t("mock.snapshot"));
-  },
-  async snapshotRename() {},
-  async snapshotDelete() {},
-  async snapshotAdd(_id: number, ids: number[]) {
-    /* 假成功：预览只演示交互 */
-    return { added: ids.length, total: ids.length, already: 0, failed: [] };
-  },
-  async snapshotAddTag() {
-    throw new Error(t("mock.snapshot"));
-  },
-  async snapshotCombine() {
-    throw new Error(t("mock.snapshot"));
-  },
+  async paletteClose() {},
+  async paletteMain() {},
   async boardLayout() {
     return [];
   },
@@ -630,31 +1019,6 @@ export const mockSource: Source = {
   },
   async boardAddPaths() {
     return [[], [t("mock.library")]];
-  },
-  async snapshotResolve() {
-    return { items: [], found: 0, missing: 0 };
-  },
-  async snapshotRemove() {
-    return 0;
-  },
-  async snapshotRemoveAssets(_id: number, ids: number[]) {
-    /* 假成功：预览没有真快照表，只让"删掉了吗"这条链路能走通 */
-    return ids.length;
-  },
-  async snapshotExport() {
-    return null;
-  },
-  async snapshotImport() {
-    return null;
-  },
-  async snapshotExportZip() {
-    return null;
-  },
-  async snapshotOpen() {
-    throw new Error(t("mock.board"));
-  },
-  async snapshotPaste() {
-    throw new Error(t("mock.board"));
   },
   async peekTop(on: boolean) {
     return on;
@@ -700,12 +1064,6 @@ export const mockSource: Source = {
   },
   async renameApply() {
     throw new Error(t("mock.rename_batch"));
-  },
-  async tagGetRule() {
-    return null;
-  },
-  async tagSetRule() {
-    throw new Error(t("mock.auto_rule"));
   },
   async libFiles() {
     return [] as [string, string, number][];

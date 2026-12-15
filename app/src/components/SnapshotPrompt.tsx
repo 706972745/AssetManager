@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { motion } from "motion/react";
 import type { SnapshotRow } from "../types";
+import { fmtCount } from "../types";
 import { BlinkCaretInput, Icon } from "./ui";
 import { scrimFade, springSnappy } from "../design/springs";
 import { useT } from "../lib/i18n";
@@ -126,7 +127,7 @@ export function SnapshotPrompt({
             {picks.slice(0, 8).map((s) => (
               <button key={s.id} className="tag-chip pick" onClick={() => onPick?.(s.id)}>
                 {s.name}
-                <span className="snap-pick-count mono">{s.count}</span>
+                <span className="snap-pick-count mono">{fmtCount(s.count)}</span>
               </button>
             ))}
           </div>

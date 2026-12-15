@@ -96,80 +96,6 @@ CREATE TABLE IF NOT EXISTS thumb_lru (
 );
 CREATE INDEX IF NOT EXISTS idx_lru_time ON thumb_lru(last_used);
 
-/* 手动标签的关联（T21 / T28）。
-   标签**本体**（名字 / 颜色 / 分组 / 自动规则）在注册库 `reg::tags` 里，只有一份；
-   这里只存「这张素材打了这个标签」，`tag_id` 就是注册库里的 id。
-   为什么不再建外键到 tags：跨库外键 SQLite 做不到，硬做就得在删标签时逐库对账 ——
-   而删标签本来就要逐库清关联（`App::delete_tag`），那条路径是唯一的入口，写在那里更清楚。
-   素材一侧的外键保留：删素材（重扫时的对账）靠 ON DELETE CASCADE 把关联一起带走。 */
-/* 标签体系**每库一份**（0.3.9 起）。
-   以前它住在注册库里、全库共享 —— 于是切到 A 库能看到 B 库的标签，
-   换台机器或重装注册库就等于标签全丢。现在跟着库文件走，
-   `asset_tags.tag_id` 指的就是**本库** `tags.id`（不再是全局 id）。 */
-CREATE TABLE IF NOT EXISTS tag_groups (
-  id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  color TEXT,
-  sort INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS tags (
-  id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  created_at INTEGER NOT NULL DEFAULT 0,
-  color TEXT,
-  group_id INTEGER,
-  auto_rule TEXT
-);
-
-/* 快照（0.3.10 起每库一份）：一批图片的书签，条目身份是**内容哈希**。
-   以前住在注册库、"跨库存在"；现在跟着库走 —— 整库搬走/移除再导入，
-   灵感板还在。跨库的旧快照在升级时按条目归属拆到各库（见 `App::migrate_snapshots`）。 */
-CREATE TABLE IF NOT EXISTS snapshots (
-  id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS snapshot_items (
-  snapshot_id INTEGER NOT NULL,
-  hash TEXT NOT NULL,
-  name TEXT NOT NULL DEFAULT '',
-  size INTEGER NOT NULL DEFAULT 0,
-  w INTEGER,
-  h INTEGER,
-  path TEXT NOT NULL DEFAULT '',
-  lib TEXT NOT NULL DEFAULT '',
-  added_at INTEGER NOT NULL,
-  PRIMARY KEY (snapshot_id, hash)
-);
-CREATE INDEX IF NOT EXISTS idx_snapshot_items_hash ON snapshot_items(hash);
-
-CREATE TABLE IF NOT EXISTS asset_tags (
-  asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
-  tag_id   INTEGER NOT NULL,
-  PRIMARY KEY (asset_id, tag_id)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_asset_tags_tag ON asset_tags(tag_id, asset_id);
-
-/* 分组（0.4.4 起每库一份）：用户自己攒的一撮素材。
-   以前住在注册库、成员是**全局** asset id（一个分组能横跨几个库）—— 切库时
-   分组列表纹丝不动，用户看到的是"A 库的分组里装着 B 库的图"。
-   现在跟着库走：成员是本库 `assets.id`，删素材靠外键级联一起清。
-   老数据在升级时按成员的库号拆到各库（`App::migrate_collections_into_libs`）。 */
-CREATE TABLE IF NOT EXISTS collections (
-  id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  created_at INTEGER NOT NULL,
-  sort INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS collection_assets (
-  collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
-  asset_id      INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
-  added_at      INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (collection_id, asset_id)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_collection_assets_asset ON collection_assets(asset_id);
 
 /* 引用关系（T26）：**谁用了这张图 / 哪些引用已经找不到文件**。
    - `src_id` 是"工程文件"（.blend / .psd / .max / .c4d …）在本库的 id；
@@ -338,15 +264,6 @@ fn has_column(c: &Connection, table: &str, col: &str) -> bool {
     found
 }
 
-fn has_table(c: &Connection, table: &str) -> bool {    c.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-        params![table],
-        |r| r.get::<_, i64>(0),
-    )
-    .unwrap_or(0)
-        > 0
-}
-
 /// 老库加列 + `cnt_all` 一次性回填。
 ///
 /// 为什么要版本标记：`ALTER TABLE` 只在第一次跑，但**新库建表就有这一列**、
@@ -392,24 +309,11 @@ fn migrate(c: &Connection) -> Res<()> {
     )
     .map_err(e2s)?;
 
-    /* 老库（0.7.x 及以前）里 tags / tag_groups 还在这张表里。0.8.0 起它们搬到注册库,
-       但**迁移不是在这里做**：单库文件不知道自己是不是"曾经的主库"。
-       真实迁移在 `App::open`（见 `migrate_legacy`），这里只负责把老库新加的列补齐。 */
-    if has_table(c, "tags") {
-        if !has_column(c, "tags", "color") {
-            c.execute("ALTER TABLE tags ADD COLUMN color TEXT", []).map_err(e2s)?;
-        }
-        if !has_column(c, "tags", "group_id") {
-            c.execute("ALTER TABLE tags ADD COLUMN group_id INTEGER", []).map_err(e2s)?;
-        }
-        /* 索引必须建在补列**之后**：0.4.x 的 tags 没有 group_id，
-           把这条放进 SCHEMA 会让老库在 `execute_batch(SCHEMA)` 阶段直接报错。 */
-        c.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tags_group ON tags(group_id)",
-            [],
-        )
-        .map_err(e2s)?;
-    }
+    /* 0.8 把旧分类模型（库内 tags / tag_groups / snapshots / snapshot_items /
+       collections / collection_assets）整批删掉了：分类只有一份，落在 `index.db`
+       的 `shelves` / `shelf_items` / `shelf_groups`（见 `crate::shelf`）。
+       老库文件里若还留着那几张表，`migrate` 不再给它们补列 —— 补了也没人读，
+       而"给已废弃的表做 ALTER"只会在启动路径上多一次失败机会。 */
 
     if !has_column(c, "dirs", "cnt_all") {
         c.execute("ALTER TABLE dirs ADD COLUMN cnt_all INTEGER NOT NULL DEFAULT 0", [])
@@ -839,12 +743,17 @@ fn fts_del(c: &Connection, id: i64, name: &str, note: &str, tags: &str) -> Res<(
     Ok(())
 }
 
-/// 一个目录的「对账式」入库：返回 (新增, 更新, 删除)。
+/// 一个目录的「对账式」入库：返回 (新增, 更新, 新标缺失)。
 ///
 /// 保留既有行的 thumb_key / rating / note —— 只要 mtime+size 没变就不清缩略图。
 pub struct DirSync {
     pub inserted: i64,
     pub updated: i64,
+    /// 本次扫描**新标成 `missing = 1`** 的行数（AM081-531）。
+    ///
+    /// 字段名沿用旧名 `removed`（原先这些行被 `DELETE`）：现在磁盘上消失的文件**保留行**、
+    /// 只置 `missing = 1`（`shelf_resolve` 的 `FileGone` 占位态才有正常数据路径），
+    /// 文件回来后现有复位分支会把 `missing` 写回 0。已经 `missing = 1` 的行不重复计数。
     pub removed: i64,
     /// 文件事实没变、连 UPDATE 都没发的行（0.4.24：重扫大目录不再空转写库）
     pub unchanged: i64,
@@ -927,22 +836,25 @@ pub fn sync_dir(c: &Connection, dir_id: i64, entries: &[crate::scan::RawEntry]) 
         }
     }
 
-    // 删除磁盘上已不存在的行。
-    // 上方 `existing` 里已经有这个目录的全部 (name → id/…)，这里不再整表查第二遍 ——
-    // 每扫一个目录都多一次全目录扫描，纯冗余（行数多时是扫描热路径里的一笔固定税）。
-    let stale: Vec<(i64, String)> = existing
+    /* 磁盘上已不存在的文件：**保留行**，只标 `missing = 1`（AM081-531）。
+       - `DELETE FROM assets` 会让 `shelf_resolve` 的 `FileGone`（文件找不到 / 硬盘没插）
+         永远不可达 —— 成员直接退到 `RowGone`（已不在索引中），A27 / TXT-18 验收不了；
+       - `missing = 1` 的行被列表 / 计数 / 搜索（`where_sql` 带 `a.missing = 0`）自然排除；
+         FTS 行也保留（同样按 `a.missing = 0` 过滤），文件回来时不用重建索引；
+       - `AND missing = 0` 让已缺失的行不再每次重扫都写一遍（没有实际变化就不发 UPDATE）。 */
+    let stale: Vec<i64> = existing
         .iter()
         .filter(|(n, _)| !seen.contains(n.as_str()))
-        .map(|(n, (id, _, _, _))| (*id, n.clone()))
+        .map(|(_, (id, _, _, _))| *id)
         .collect();
-    for (id, name) in stale {
-        /* FTS 删除失败不阻断资产行删除（列表/筛选都以 assets 为准），但留日志 ——
-           以前 `let _ =` 吞掉，索引残留孤儿行时无从查起。 */
-        if let Err(e) = fts_del(c, id, &name, "", "") {
-            eprintln!("[AssetManager] FTS 删除失败（asset id={id}）：{e}");
-        }
-        c.execute("DELETE FROM assets WHERE id=?1", params![id]).map_err(e2s)?;
-        st.removed += 1;
+    for id in stale {
+        let n = c
+            .execute(
+                "UPDATE assets SET missing = 1 WHERE id = ?1 AND missing = 0",
+                params![id],
+            )
+            .map_err(e2s)?;
+        st.removed += n as i64;
     }
 
     /* `cnt_all` 只可能在两种情况下变：本目录素材有增删改，或子目录数变了。
@@ -1057,70 +969,40 @@ pub fn list_assets(c: &Connection, q: &AssetQuery) -> Res<Vec<Asset>> {
         }
     }
 
-    /* 搜索（0.5.0 起**同时命中标签名**）：
-       - 普通词：文件名/备注（FTS trigram）**并上**标签名；
-       - `#词`：只搜标签 —— 用户打 `#` 就是明确要找标签，别让文件名噪音混进来；
-       - 1–2 字符退回 LIKE（trigram 索引对这么短的串用不上）。
-       T28 之后标签**名字**在注册库、关联在库内，跨文件 JOIN 做不到：
-       所以名字 → id 的那一步在 `App::list` 里查完，用 `search_tag_ids` 传下来。 */
-    let tag_only = text.starts_with('#');
-    let needle = if tag_only { text.trim_start_matches('#').trim() } else { text };
+    /* 搜索：文件名 / 备注（FTS trigram）。
+       0.8 起**不再并上标签名**：标签是全局 `shelves(kind='tag')`，成员在
+       `index.db` 的 `shelf_items` 里，而这里查的是某个库文件的 `assets` ——
+       跨文件 JOIN 做不到，也不该做（一张图可能在 3 个库的标签里）。
+       "按标签筛"走 `App::list` 的 `ids` 参数（先由 `shelf_items` 取 gid 再拆库），
+       与分组 / 快照完全同一条路。 */
+    let needle = if text.starts_with('#') {
+        // `#` 前缀曾经是"只搜标签"：标签不在本库里了，这里给**空结果**而不是
+        // 退回成"搜文件名" —— 用户敲 `#` 就是明确要找标签，混淆比空更糟。
+        return Ok(Vec::new());
+    } else {
+        text
+    };
     if !needle.is_empty() {
-        let tag_ids: Vec<i64> = q.search_tag_ids.clone().unwrap_or_default();
-        let tag_placeholder = tag_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let tag_hit = if tag_ids.is_empty() {
-            None
-        } else {
-            Some(format!(
-                "a.id IN (SELECT asset_id FROM asset_tags WHERE tag_id IN ({tag_placeholder}))"
-            ))
-        };
-        // 注意：占位符顺序必须和 args 的 push 顺序**逐字一致**，否则参数会错位
-        if tag_only {
-            match tag_hit {
-                Some(h) => {
-                    where_sql.push_str(&format!(" AND {h} "));
-                    for i in &tag_ids {
-                        args.push(Box::new(*i));
-                    }
-                }
-                // 没有标签名字命中 → 空结果（不能退化成"不筛"，那会把全库都列出来）
-                None => where_sql.push_str(" AND 0 "),
+        match needle.chars().count() >= 3 {
+            true => {
+                where_sql.push_str(
+                    " AND a.id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?) ",
+                );
+                args.push(Box::new(format!("\"{}\"", needle.replace('"', "\"\""))));
             }
-        } else {
-            match needle.chars().count() >= 3 {
-                true => {
-                    let h = tag_hit.map(|h| format!(" OR {h}")).unwrap_or_default();
-                    where_sql.push_str(&format!(
-                        " AND (a.id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?){h}) "
-                    ));
-                    args.push(Box::new(format!("\"{}\"", needle.replace('"', "\"\""))));
-                }
-                false => {
-                    /* 短词（1–2 字）兜底：**不用 `LIKE '%x%'`**。
-                       它吃不到任何索引，还拖着 dirs JOIN + ORDER BY 一起全量走，
-                       20 万行"无命中"实测 948 ms（1M 外推 4–5 s），全程持全局锁 ——
-                       用户看到的就是"刚打两个字，窗口僵一下"。
-                       `instr(lower(a.name), lower(?))` 只扫 assets 单表（同数据 25 ms）。
-                       `lower` 只折 ASCII，与 LIKE 的大小写不敏感行为一致；
-                       instr 按字面匹配，`%`/`_` 不再当通配符 —— 与 like_contains
-                       的转义结果一致，用户输入永远按字面找。 */
-                    let h = tag_hit.map(|h| format!(" OR {h}")).unwrap_or_default();
-                    where_sql.push_str(&format!(
-                        " AND (instr(lower(a.name), lower(?)) > 0{h}) "
-                    ));
-                    args.push(Box::new(needle.to_string()));
-                }
-            }
-            for i in &tag_ids {
-                args.push(Box::new(*i));
+            false => {
+                /* 短词（1–2 字）兜底：**不用 `LIKE '%x%'`**。
+                   它吃不到任何索引，还拖着 dirs JOIN + ORDER BY 一起全量走，
+                   20 万行"无命中"实测 948 ms（1M 外推 4–5 s），全程持全局锁 ——
+                   用户看到的就是"刚打两个字，窗口僵一下"。
+                   `instr(lower(a.name), lower(?))` 只扫 assets 单表（同数据 25 ms）。
+                   `lower` 只折 ASCII，与 LIKE 的大小写不敏感行为一致；
+                   instr 按字面匹配，`%`/`_` 不再当通配符 —— 与 like_contains
+                   的转义结果一致，用户输入永远按字面找。 */
+                where_sql.push_str(" AND (instr(lower(a.name), lower(?)) > 0) ");
+                args.push(Box::new(needle.to_string()));
             }
         }
-    }
-
-    // 标签筛选：自动标签翻译成列条件，手工标签走 asset_tags —— 都在 SQL 里筛
-    if let Some(tag) = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        push_tag_filter(&mut where_sql, &mut args, tag, q.tag_ids.as_deref(), q.tag_rule.as_deref());
     }
 
     // 颜色筛选（T24）：色桶是枚举值，一次索引查找
@@ -1260,71 +1142,6 @@ fn like_prefix(dir: &str) -> String {
     )
 }
 
-/// 标签筛选：自动标签 → 列条件；规则标签 → 规则翻译成列条件；手工标签 → asset_tags。
-///
-/// 为什么不在前端过滤：百万级库前端只有当前页，按标签筛必须落到 SQL 才能正确分页。
-fn push_tag_filter(
-    where_sql: &mut String,
-    args: &mut Vec<Box<dyn rusqlite::ToSql>>,
-    tag: &str,
-    tag_ids: Option<&[i64]>,
-    tag_rule: Option<&str>,
-) {
-    use crate::autotag::{self, AutoFilter};
-    if let Some(f) = autotag::parse_filter(tag) {
-        match f {
-            AutoFilter::Ext(e) => {
-                where_sql.push_str(" AND lower(a.ext) = ? ");
-                args.push(Box::new(e));
-            }
-            AutoFilter::Kind(k) => {
-                where_sql.push_str(" AND a.kind = ? ");
-                args.push(Box::new(k));
-            }
-            AutoFilter::Place(lo, hi) => {
-                where_sql.push_str(" AND MAX(COALESCE(a.width,0), COALESCE(a.height,0)) >= ? ");
-                args.push(Box::new(lo));
-                if let Some(hi) = hi {
-                    where_sql.push_str(" AND MAX(COALESCE(a.width,0), COALESCE(a.height,0)) < ? ");
-                    args.push(Box::new(hi));
-                }
-            }
-            AutoFilter::Orient(o) => {
-                where_sql.push_str(match o {
-                    "landscape" => " AND a.width > 0 AND a.height > 0 AND a.width > a.height ",
-                    "portrait" => " AND a.width > 0 AND a.height > 0 AND a.width < a.height ",
-                    _ => " AND a.width > 0 AND a.height > 0 AND a.width = a.height ",
-                });
-            }
-            AutoFilter::Size(lo, hi) => {
-                where_sql.push_str(" AND a.size >= ? ");
-                args.push(Box::new(lo));
-                if let Some(hi) = hi {
-                    where_sql.push_str(" AND a.size < ? ");
-                    args.push(Box::new(hi));
-                }
-            }
-        }
-        return;
-    }
-    if let Some(rule) = tag_rule.and_then(crate::reg::parse_rule) {
-        push_rule_conditions(where_sql, args, &rule);
-        return;
-    }
-    match tag_ids {
-        Some(ids) if !ids.is_empty() => {
-            let ph = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-            where_sql.push_str(&format!(
-                " AND a.id IN (SELECT asset_id FROM asset_tags WHERE tag_id IN ({ph})) "
-            ));
-            for id in ids {
-                args.push(Box::new(*id));
-            }
-        }
-        // 标签名在注册库里查不到（刚被别人删掉 / 拼错了）：给空结果，别悄悄"不筛"
-        _ => where_sql.push_str(" AND 0 "),
-    }
-}
 
 /// 把一条自动标签规则翻译成列条件（T34）。
 ///
@@ -1564,94 +1381,26 @@ pub fn auto_tag_counts(c: &Connection) -> Res<Vec<TagCount>> {
     Ok(out)
 }
 
-/// 每个标签在本库的命中数（跨库由 `App` 汇总同一 tag_id 的数）。
-pub fn counts_by_tag(c: &Connection) -> Res<Vec<(i64, i64)>> {
-    let mut st = c
-        .prepare(
-            "SELECT att.tag_id, COUNT(a.id)
-             FROM asset_tags att JOIN assets a ON a.id = att.asset_id AND a.missing = 0
-             GROUP BY att.tag_id",
-        )
-        .map_err(e2s)?;
-    let rows = st
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
-        .map_err(e2s)?;
-    Ok(rows.filter_map(|x| x.ok()).collect())
-}
 
-/// 一批素材各自的标签 id（当前页一次查完，别每行一次 IPC）
-pub fn tag_ids_for_assets(c: &Connection, ids: &[i64]) -> Res<Vec<(i64, Vec<i64>)>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let ph = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let sql = format!(
-        "SELECT asset_id, tag_id FROM asset_tags WHERE asset_id IN ({ph}) ORDER BY tag_id"
-    );
-    let mut st = c.prepare(&sql).map_err(e2s)?;
-    let args: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|i| i as &dyn rusqlite::ToSql).collect();
-    let rows = st
-        .query_map(args.as_slice(), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
-        .map_err(e2s)?;
 
-    let mut map: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
-    for (id, tid) in rows.flatten() {
-        map.entry(id).or_default().push(tid);
-    }
-    Ok(map.into_iter().collect())
-}
 
-/// 批量打标签。返回**真正新增**的关联数（已经打过的重复调用无害）。
-pub fn insert_asset_tags(c: &Connection, ids: &[i64], tag_id: i64) -> Res<i64> {
-    if ids.is_empty() {
-        return Ok(0);
-    }
-    let mut n = 0i64;
-    let mut st = c
-        .prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)")
-        .map_err(e2s)?;
-    for id in ids {
-        n += st.execute(params![id, tag_id]).map_err(e2s)? as i64;
-    }
-    Ok(n)
-}
 
-/// 批量去掉标签（标签本身保留，可能别的素材还在用）
-pub fn delete_asset_tags(c: &Connection, ids: &[i64], tag_id: i64) -> Res<i64> {
-    let mut n = 0i64;
-    let mut st = c
-        .prepare("DELETE FROM asset_tags WHERE asset_id = ?1 AND tag_id = ?2")
-        .map_err(e2s)?;
-    for id in ids {
-        n += st.execute(params![id, tag_id]).map_err(e2s)? as i64;
-    }
-    Ok(n)
-}
 
-/// 详情面板保存：整组替换（用户增删完点保存时一次写清）
-pub fn set_asset_tags(c: &Connection, asset_id: i64, tag_ids: &[i64]) -> Res<()> {
-    c.execute("DELETE FROM asset_tags WHERE asset_id = ?1", params![asset_id])
-        .map_err(e2s)?;
-    for tid in tag_ids {
-        c.execute(
-            "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)",
-            params![asset_id, tid],
-        )
-        .map_err(e2s)?;
-    }
-    Ok(())
-}
-
-/// 备份恢复专用：把一批「评分 / 备注 / 来源 / 标签」在**一个事务**里写回。
+/// 备份恢复专用：把一批「评分 / 备注 / 来源」在**一个事务**里写回。
 ///
-/// 为什么不能复用 `set_rating` / `set_note` / `set_source_url` / `set_asset_tags`：
+/// 为什么不能复用 `set_rating` / `set_note` / `set_source_url`：
 /// 它们各自会开事务，1 万条素材 = 3~4 万次 WAL 提交，恢复 10 万条备份要几分钟。
-/// 空串 / 0 / 空标签表示「备份里没有这项」—— 与导入的「只补非空」语义一致，不擦现有数据。
+/// 空串 / 0 表示「备份里没有这项」—— 与导入的「只补非空」语义一致，不擦现有数据。
+///
+/// **0.8 起这里不再写标签**：标签是全局 `shelves(kind='tag')`，成员在
+/// `index.db` 的 `shelf_items` 里，与"某个库文件"不在同一个库里。
+/// 用户数据的导出 / 导入因此只覆盖"人写在素材上的"三样（评分 / 备注 / 来源），
+/// 标签归属的搬运由 `carry` 负责（移动 / 复制素材时按 gid 走）。
 ///
 /// 返回真正被写过（至少一项非空）的行数。
 pub fn apply_userdata_batch(
     c: &Connection,
-    rows: &[(i64, i32, String, String, Vec<i64>)],
+    rows: &[(i64, i32, String, String)],
 ) -> Res<usize> {
     let tx = c.unchecked_transaction().map_err(e2s)?;
     let mut touched = 0usize;
@@ -1665,13 +1414,7 @@ pub fn apply_userdata_batch(
         let mut up_src = tx
             .prepare("UPDATE assets SET source_url=?2 WHERE id=?1")
             .map_err(e2s)?;
-        let mut del_tags = tx
-            .prepare("DELETE FROM asset_tags WHERE asset_id=?1")
-            .map_err(e2s)?;
-        let mut ins_tag = tx
-            .prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1,?2)")
-            .map_err(e2s)?;
-        for (id, rating, note, src, tags) in rows {
+        for (id, rating, note, src) in rows {
             let mut did = false;
             if *rating > 0 {
                 up_rating.execute(params![id, rating]).map_err(e2s)?;
@@ -1685,13 +1428,6 @@ pub fn apply_userdata_batch(
                 up_src.execute(params![id, src]).map_err(e2s)?;
                 did = true;
             }
-            if !tags.is_empty() {
-                del_tags.execute(params![id]).map_err(e2s)?;
-                for tg in tags {
-                    ins_tag.execute(params![id, tg]).map_err(e2s)?;
-                }
-                did = true;
-            }
             if did {
                 touched += 1;
             }
@@ -1701,36 +1437,8 @@ pub fn apply_userdata_batch(
     Ok(touched)
 }
 
-/// 去标签时连带清空所有库里的关联（`App::delete_tag` 逐库调）。
-pub fn delete_tag_refs(c: &Connection, tag_id: i64) -> Res<i64> {
-    let n = c
-        .execute("DELETE FROM asset_tags WHERE tag_id = ?1", params![tag_id])
-        .map_err(e2s)?;
-    Ok(n as i64)
-}
 
-/// 标签改名撞已有名字时**合并**：把旧 id 的关联整体搬到新 id（逐库执行）。
-pub fn move_tag_refs(c: &Connection, old_id: i64, new_id: i64) -> Res<i64> {
-    let n = c
-        .execute(
-            "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id)
-             SELECT asset_id, ?1 FROM asset_tags WHERE tag_id = ?2",
-            params![new_id, old_id],
-        )
-        .map_err(e2s)? as i64;
-    c.execute("DELETE FROM asset_tags WHERE tag_id = ?1", params![old_id])
-        .map_err(e2s)?;
-    Ok(n)
-}
 
-/// 本库里还在用的标签 id（合并/清理时判断"这个标签彻底没人用了"）
-pub fn used_tag_ids(c: &Connection) -> Res<Vec<i64>> {
-    let mut st = c
-        .prepare("SELECT DISTINCT tag_id FROM asset_tags")
-        .map_err(e2s)?;
-    let rows = st.query_map([], |r| r.get::<_, i64>(0)).map_err(e2s)?;
-    Ok(rows.filter_map(|x| x.ok()).collect())
-}
 
 /* --------------------------------------------------- 颜色 / 主色板（T24） */
 
@@ -2275,20 +1983,6 @@ pub fn thumb_lru_rows(c: &Connection) -> Res<Vec<(String, i64, i64)>> {
     Ok(rows.filter_map(|x| x.ok()).collect())
 }
 
-/// 库里所有「素材 → 标签 id」的关联（导出用户数据用）
-pub fn all_asset_tags(c: &Connection) -> Res<Vec<(i64, Vec<i64>)>> {
-    let mut st = c
-        .prepare("SELECT asset_id, tag_id FROM asset_tags ORDER BY asset_id, tag_id")
-        .map_err(e2s)?;
-    let rows = st
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
-        .map_err(e2s)?;
-    let mut map: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
-    for (aid, tid) in rows.flatten() {
-        map.entry(aid).or_default().push(tid);
-    }
-    Ok(map.into_iter().collect())
-}
 
 /// 用户层字段导出行：(id, 目录, 名字, 扩展名, 体积, 修改时间, 评分, 备注, 来源 URL)
 pub type UserRow = (i64, String, String, String, i64, i64, i64, String, String);
@@ -2301,112 +1995,17 @@ pub struct CollRow {
     pub id: i64,
     pub name: String,
     pub created_at: i64,
-    /// **原始成员数**（含 missing=1 的行）。界面上的数字由 `App::coll_list` 重算。
+    /// **原始成员数**（含 missing=1 的行）。界面上的数字由 `shelf_resolve::stats` 重算。
     pub count: i64,
 }
 
-pub fn coll_list(c: &Connection) -> Res<Vec<CollRow>> {
-    let mut st = c
-        .prepare(
-            "SELECT c.id, c.name, c.created_at,
-                    (SELECT COUNT(*) FROM collection_assets a WHERE a.collection_id = c.id)
-             FROM collections c
-             ORDER BY c.sort, c.created_at, c.id",
-        )
-        .map_err(e2s)?;
-    let rows = st
-        .query_map([], |r| {
-            Ok(CollRow { id: r.get(0)?, name: r.get(1)?, created_at: r.get(2)?, count: r.get(3)? })
-        })
-        .map_err(e2s)?;
-    Ok(rows.filter_map(|x| x.ok()).collect())
-}
 
-/// 新建分组。**同名直接返回已有的 id**（和快照同一口径：点两次不该出两个一样的）。
-pub fn coll_create(c: &Connection, name: &str) -> Res<i64> {
-    let name = crate::reg::validate_coll_name(name)?;
-    c.query_row(
-        "INSERT INTO collections (name, created_at) VALUES (?1, ?2)
-         ON CONFLICT(name) DO UPDATE SET name = collections.name
-         RETURNING id",
-        rusqlite::params![name, now_ts()],
-        |r| r.get(0),
-    )
-    .map_err(e2s)
-}
 
-pub fn coll_rename(c: &Connection, id: i64, name: &str) -> Res<()> {
-    let name = crate::reg::validate_coll_name(name)?;
-    let taken: Option<i64> = c
-        .query_row(
-            "SELECT id FROM collections WHERE name = ?1 AND id <> ?2",
-            rusqlite::params![name, id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(e2s)?;
-    if taken.is_some() {
-        return Err(format!("已经有一个叫「{name}」的分组了"));
-    }
-    c.execute("UPDATE collections SET name = ?2 WHERE id = ?1", rusqlite::params![id, name])
-        .map_err(e2s)?;
-    Ok(())
-}
 
-/// 删分组：**只删分组和成员行，素材本身一个都不动**。
-pub fn coll_delete(c: &Connection, id: i64) -> Res<()> {
-    c.execute("DELETE FROM collection_assets WHERE collection_id = ?1", rusqlite::params![id])
-        .map_err(e2s)?;
-    c.execute("DELETE FROM collections WHERE id = ?1", rusqlite::params![id])
-        .map_err(e2s)?;
-    Ok(())
-}
 
-pub fn coll_add(c: &Connection, id: i64, asset_ids: &[i64]) -> Res<usize> {
-    let mut st = c
-        .prepare(
-            "INSERT INTO collection_assets (collection_id, asset_id, added_at)
-             VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
-        )
-        .map_err(e2s)?;
-    let now = now_ts();
-    let mut n = 0usize;
-    for aid in asset_ids {
-        n += st
-            .execute(rusqlite::params![id, aid, now])
-            .map_err(e2s)?;
-    }
-    Ok(n)
-}
 
-pub fn coll_remove(c: &Connection, id: i64, asset_ids: &[i64]) -> Res<usize> {
-    let mut st = c
-        .prepare("DELETE FROM collection_assets WHERE collection_id = ?1 AND asset_id = ?2")
-        .map_err(e2s)?;
-    let mut n = 0usize;
-    for aid in asset_ids {
-        n += st.execute(rusqlite::params![id, aid]).map_err(e2s)?;
-    }
-    Ok(n)
-}
 
-/// 这个分组里的**本库**素材 id（含 missing 的，计数再筛）。
-pub fn coll_ids(c: &Connection, id: i64) -> Res<Vec<i64>> {
-    let mut st = c
-        .prepare("SELECT asset_id FROM collection_assets WHERE collection_id = ?1 ORDER BY added_at, asset_id")
-        .map_err(e2s)?;
-    let rows = st.query_map(rusqlite::params![id], |r| r.get::<_, i64>(0)).map_err(e2s)?;
-    Ok(rows.flatten().collect())
-}
 
-/// 这张素材在**本库**的哪些分组里。
-pub fn coll_of(c: &Connection, asset_id: i64) -> Res<Vec<i64>> {
-    let mut st = c
-        .prepare("SELECT collection_id FROM collection_assets WHERE asset_id = ?1 ORDER BY collection_id")
-        .map_err(e2s)?;
-    let rows = st.query_map(rusqlite::params![asset_id], |r| r.get::<_, i64>(0)).map_err(e2s)?;
-    Ok(rows.flatten().collect())
-}
 
 /// 资产包导出用的一行：(id, 目录, 名字, 体积, 修改时间, 宽, 高, 评分, 备注)。
 ///
@@ -2448,8 +2047,7 @@ pub fn user_rows(c: &Connection) -> Res<Vec<UserRow>> {
              FROM assets a JOIN dirs d ON d.id = a.dir_id
              WHERE a.missing = 0
                AND (a.rating > 0 OR TRIM(COALESCE(a.note,'')) <> ''
-                    OR TRIM(COALESCE(a.source_url,'')) <> ''
-                    OR a.id IN (SELECT asset_id FROM asset_tags))
+                    OR TRIM(COALESCE(a.source_url,'')) <> '')
              ORDER BY a.id",
         )
         .map_err(e2s)?;
@@ -3105,11 +2703,11 @@ mod tests {
         // 只导出"人写过东西"的素材：这张图什么都没写过 → 列表为空（不是漏导）
         assert_eq!(v["assets"].as_array().unwrap().len(), 0);
 
-        // 写点评分/备注/标签之后必须出现在导出里
+        // 写点评分/备注之后必须出现在导出里
+        // （0.8：用户数据只含"人写在素材上的"三样，标签归属走 `am_shelf_export`）
         let id = gids(&app)[0];
         app.set_rating(&[id], 4).unwrap();
         app.set_note(id, "留一手").unwrap();
-        app.tag_assets(&[id], "客户稿").unwrap();
         let json = app.export_userdata(None).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let assets = v["assets"].as_array().unwrap();
@@ -3118,7 +2716,7 @@ mod tests {
         assert_eq!(assets[0]["ext"], "png");
         assert_eq!(assets[0]["rating"], 4);
         assert_eq!(assets[0]["note"], "留一手");
-        assert_eq!(assets[0]["tags"][0], "客户稿");
+        assert!(assets[0].get("tags").is_none(), "0.8 的用户数据不再写 tags 字段");
 
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -3168,129 +2766,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 标签（2026-11-16）：写入 / 计数 / 按手工标签筛 / 按自动标签筛 / 整组替换 / 移除。
+    /// 搜索：文件名命中 + `#` 前缀的语义（0.8 起标签不在库文件里）。
+    ///
+    /// 0.8 删掉的是「手工标签的关联表」（`asset_tags`）：一张素材打了哪些标签，
+    /// 现在是 `index.db` 的 `shelf_items`，库文件里查不到。所以搜索**只**命中
+    /// 文件名 / 备注；`#词` 曾经是"只搜标签"，现在给**空结果**——
+    /// 用户敲 `#` 就是明确要找标签，退化成搜文件名只会让人以为搜坏了。
     #[test]
-    fn tags_crud_and_filter() {
-        let d = tmp("tags");
+    fn text_search_hits_names_and_hash_prefix_returns_empty() {
+        let d = tmp("textsearch");
         let root = d.join("lib");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.png"), b"x").unwrap();
         std::fs::write(root.join("b.PNG"), b"y").unwrap();
-        std::fs::write(root.join("c.pdf"), b"z").unwrap();
+        std::fs::write(root.join("客户稿.pdf"), b"z").unwrap();
 
         let mut app = crate::App::open(&d).unwrap();
         app.scan(&root.to_string_lossy(), |_p| {}).unwrap();
-        let ids = gids(&app);
-        assert_eq!(ids.len(), 3);
+        assert_eq!(gids(&app).len(), 3);
 
-        // 打标签：两条素材
-        assert_eq!(app.tag_assets(&ids[0..2], "客户稿").unwrap(), 2);
-        assert_eq!(app.tag_assets(&ids[0..2], "客户稿").unwrap(), 0, "重复打不报错也不重复计数");
-        let tags = app.tags().unwrap();
-        assert_eq!(tags.len(), 1);
-        assert_eq!(tags[0].name, "客户稿");
-        assert_eq!(tags[0].count, 2);
-
-        // 每素材的标签
-        let per = app.tags_for(&ids).unwrap();
-        assert_eq!(per.len(), 2);
-        assert_eq!(per[0].1, vec!["客户稿".to_string()]);
-
-        // 按手工标签筛 / 按自动标签筛：两张 png（大小写不同），一张 pdf
-        let by_tag = |tag: &str| {
-            app.list(&AssetQuery {
-                recursive: true,
-                tag: Some(tag.into()),
-                limit: Some(50),
-                ..Default::default()
-            })
-            .unwrap()
-            .len()
-        };
-        assert_eq!(by_tag("客户稿"), 2);
-        assert_eq!(by_tag("fmt:png"), 2);
-        assert_eq!(by_tag("fmt:pdf"), 1);
-        assert_eq!(by_tag("kind:doc"), 1);
-
-        // 自动标签计数（跨库汇总那份）
-        let auto = app.auto_tags().unwrap();
-        assert!(auto.iter().any(|t| t.name == "fmt:png" && t.count == 2));
-
-        // 整组替换：把第一张改成「交付/精选」
-        app.set_asset_tags(ids[0], &["交付".into(), "精选".into()]).unwrap();
-        let per = app.tags_for(&[ids[0]]).unwrap();
-        assert_eq!(per[0].1, vec!["交付".to_string(), "精选".to_string()]);
-
-        // 从所有素材移除
-        assert_eq!(app.delete_tag("交付").unwrap(), 1);
-        assert!(app.tags().unwrap().iter().all(|t| t.name != "交付"));
-
-        // 保留命名空间不给手工用
-        assert!(crate::reg::validate_tag_name("fmt:jpg").is_err());
-        assert!(crate::reg::validate_tag_name("  ").is_err());
-        assert!(app.tag_assets(&ids, "place:4k").is_err());
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// 0.5.0：分组 / 颜色 / 改名合并 / **搜索命中标签名**（T28 之后名字在注册库）。
-    #[test]
-    fn tag_groups_colors_and_search() {
-        let d = tmp("tagmeta");
-        let root = d.join("lib");
-        std::fs::create_dir_all(&root).unwrap();
-        for n in ["a.png", "b.jpg", "c.pdf"] {
-            std::fs::write(root.join(n), b"x").unwrap();
-        }
-
-        let mut app = crate::App::open(&d).unwrap();
-        app.scan(&root.to_string_lossy(), |_p| {}).unwrap();
-        let ids = gids(&app);
-        assert_eq!(ids.len(), 3);
-
-        // 颜色：白名单之外一律拒（存任意字符串会让深浅主题都失控）
-        assert!(crate::reg::validate_color(Some("neon")).is_err());
-        assert_eq!(crate::reg::validate_color(Some(" Blue ")).unwrap().as_deref(), Some("blue"));
-
-        // 打标签 + 上色 + 进组
-        app.tag_assets(&[ids[0]], "客户稿").unwrap();
-        app.set_tag_color("客户稿", Some("blue")).unwrap();
-        app.set_tag_group("客户稿", Some("客户")).unwrap();
-
-        let tags = app.tags().unwrap();
-        assert_eq!(tags.len(), 1);
-        assert_eq!(tags[0].color.as_deref(), Some("blue"));
-        assert_eq!(tags[0].group.as_deref(), Some("客户"));
-        assert_eq!(tags[0].count, 1);
-
-        // 空组也要返回（用户刚建完就看不见会以为没建成）
-        app.group_new("空组").unwrap();
-        let groups = app.groups().unwrap();
-        assert_eq!(groups.len(), 2);
-        let g = groups.iter().find(|g| g.name == "客户").unwrap();
-        assert_eq!(g.count, 1);
-        assert_eq!(g.tags, 1);
-        let e = groups.iter().find(|g| g.name == "空组").unwrap();
-        assert_eq!((e.count, e.tags), (0, 0));
-
-        // 分组换色 / 改名
-        app.group_set_color("客户", Some("teal")).unwrap();
-        app.group_rename("客户", "客户与项目").unwrap();
-        assert!(app.groups().unwrap().iter().any(|g| g.name == "客户与项目"));
-        assert_eq!(
-            app.groups().unwrap().iter().find(|g| g.name == "客户与项目").unwrap().color.as_deref(),
-            Some("teal")
-        );
-
-        // 改名撞已有标签 → **合并**，不是报错
-        app.tag_assets(&[ids[1]], "归档").unwrap();
-        let merged = app.rename_tag("归档", "客户稿").unwrap();
-        assert_eq!(merged, 1);
-        let tags = app.tags().unwrap();
-        assert_eq!(tags.len(), 1, "合并后只留一条标签");
-        assert_eq!(tags[0].count, 2);
-
-        // 搜索命中标签名（文件名里没有「客户」两个字）
         let by_text = |t: &str| {
             app.list(&AssetQuery {
                 text: Some(t.into()),
@@ -3301,75 +2795,15 @@ mod tests {
             .unwrap()
             .len()
         };
-        assert_eq!(by_text("客户"), 2, "标签名要能被普通搜索命中");
-        assert_eq!(by_text("#客户"), 2, "`#` 前缀 = 只搜标签");
-        assert_eq!(by_text("#不存在的标签"), 0);
-        // 文件名照旧能搜（a.png）
+        // trigram 走 FTS（≥3 字符）
         assert_eq!(by_text("a.png"), 1);
-
-        // 解散分组：标签回到未分组，标签本身不能丢
-        assert_eq!(app.group_delete("客户与项目").unwrap(), 1);
-        let tags = app.tags().unwrap();
-        assert_eq!(tags.len(), 1);
-        assert_eq!(tags[0].group, None);
-        assert_eq!(tags[0].color.as_deref(), Some("blue"), "解散分组不影响标签自己的颜色");
+        assert_eq!(by_text("客户稿"), 1);
+        // 1–2 字走 `instr(lower(), lower())` 兜底
+        assert_eq!(by_text("客户"), 1);
+        // `#` 前缀 = 只搜标签：0.8 起标签不在库文件里，给空结果（不许退化成搜文件名）
+        assert_eq!(by_text("#客户"), 0);
 
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// 老库升级（0.4.x → 0.5.0 / 0.8.0）：`tags` 表还没有 color / group_id。
-    ///
-    /// 这条是**真踩过的坑**：一开始把 `CREATE INDEX ... ON tags(group_id)` 放在 SCHEMA 里，
-    /// 老库执行 SCHEMA 时列还不存在 → 直接 `no such column: group_id`，
-    /// 软件连启动都做不到（setup hook 里报「打开索引失败」）。所以索引必须放到补列之后。
-    /// T28 之后 tags 住在注册库，补列在 `libs_migrate::ensure_reg_columns`。
-    #[test]
-    fn migrates_old_tags_table() {
-        let d = tmp("tagmigrate");
-        std::fs::create_dir_all(&d).unwrap();
-        let path = d.join("index.db");
-        {
-            // 0.4.x 的 tags：只有 id/name/created_at（连 libs 表都没有）
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE tags (
-                   id INTEGER PRIMARY KEY,
-                   name TEXT NOT NULL UNIQUE,
-                   created_at INTEGER NOT NULL
-                 );
-                 INSERT INTO tags (name, created_at) VALUES ('老标签', 1);",
-            )
-            .unwrap();
-        }
-
-        // App::open 会走注册库建表 + 补列；老标签一条都不能丢
-        let mut app = crate::App::open(&d).expect("老库必须能打开，不许在启动阶段崩");
-        let tags = app.tags().unwrap();
-        assert_eq!(tags.len(), 1, "老标签一条都不能丢");
-        assert!(
-            libs_migrate_has_column(&app, "tags", "color"),
-            "libs_migrate 必须给 tags 补上 color / group_id / auto_rule"
-        );
-
-        // 升级后立刻能上色、进组
-        app.set_tag_color("老标签", Some("red")).unwrap();
-        app.set_tag_group("老标签", Some("老组")).unwrap();
-        let t = &app.tags().unwrap()[0];
-        assert_eq!(t.color.as_deref(), Some("red"));
-        assert_eq!(t.group.as_deref(), Some("老组"));
-        assert_eq!(app.groups().unwrap().len(), 1);
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    fn libs_migrate_has_column(app: &crate::App, table: &str, col: &str) -> bool {
-        let mut st = app
-            .reg
-            .prepare(&format!("PRAGMA table_info({table})"))
-            .expect("读表结构");
-        let names: Vec<String> =
-            st.query_map([], |r| r.get::<_, String>(1)).unwrap().flatten().collect();
-        names.iter().any(|n| n.eq_ignore_ascii_case(col))
     }
 
     /// name_asc 深翻（2026-11-16）：必须按 (name, id) keyset 翻页 ——
@@ -3551,6 +2985,172 @@ mod tests {
             .unwrap();
         assert_eq!(rest.len(), 2, "翻页后还剩 2 条");
         assert!(rest.iter().all(|r| r.id != first[0].id), "不许重复");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// AM081-531：重扫发现已消失的文件 → **保留行并置 `missing = 1`**（不再 DELETE）。
+    ///
+    /// 走生产路径（`App::scan` → `sync_dir`）：
+    /// 1. 删除文件后重扫：行还在且 `missing = 1`；总数 / 列表 / 目录计数 / 搜索都排除它；
+    /// 2. 成员分页把它判成 `FileGone`（`shelf.ph.fileGone` 灰卡态可达），不是 `RowGone`；
+    /// 3. 文件放回来后重扫：同一行复位 `missing = 0`（不重复插行），成员恢复 `Live`。
+    #[test]
+    fn rescan_marks_vanished_files_missing_and_filegone_is_reachable() {
+        use crate::shelf::{ShelfKind, ShelfOpts, ShelfStore};
+
+        let d = tmp("missing531");
+        let dir = d.join("lib");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep.png"), b"keep").unwrap();
+        std::fs::write(dir.join("gone.png"), b"gone").unwrap();
+
+        let mut app = crate::App::open(&d).unwrap();
+        app.scan(&dir.to_string_lossy(), |_| {}).unwrap();
+        let lib_id = app.libs[0].id;
+        let gone_local: i64 = lib(&app)
+            .query_row("SELECT id FROM assets WHERE name='gone.png'", [], |r| r.get(0))
+            .unwrap();
+        let snap =
+            ShelfStore::create(app.shelf_db(), ShelfKind::Snap, "含消失图", &ShelfOpts::default())
+                .unwrap();
+        ShelfStore::add_items(app.shelf_db(), snap, &[crate::ids::gid(lib_id, gone_local)])
+            .unwrap();
+
+        // 删文件 → 重扫
+        std::fs::remove_file(dir.join("gone.png")).unwrap();
+        app.scan(&dir.to_string_lossy(), |_| {}).unwrap();
+
+        let row: (i64, i64) = lib(&app)
+            .query_row(
+                "SELECT id, missing FROM assets WHERE id=?1",
+                params![gone_local],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, gone_local, "行不许被删（AM081-531）");
+        assert_eq!(row.1, 1, "消失的文件要标 missing=1");
+        let total_rows: i64 = lib(&app)
+            .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_rows, 2, "仍是两行（保留行，不 DELETE）");
+        assert_eq!(count_assets(lib(&app)).unwrap(), 1, "count_assets 只数 missing=0");
+
+        // 列表 / 搜索 / 目录计数都不许露出 missing=1 的行
+        let listed = list_assets(
+            lib(&app),
+            &AssetQuery { recursive: true, limit: Some(10), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "keep.png");
+        let searched = list_assets(
+            lib(&app),
+            &AssetQuery {
+                recursive: true,
+                text: Some("gone".into()),
+                limit: Some(10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(searched.is_empty(), "missing=1 的行不许被搜出来（FTS 行保留）");
+        let (ac, ca): (i64, i64) = lib(&app)
+            .query_row(
+                "SELECT asset_cnt, cnt_all FROM dirs WHERE path=?1",
+                params![dir.to_string_lossy()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((ac, ca), (1, 1), "目录计数不计 missing 行");
+
+        // shelf_resolve：成员显示 FileGone（灰卡可达）
+        let gid = crate::ids::gid(lib_id, gone_local);
+        let page = crate::shelf_resolve::resolve_page_in(app.shelf_db(), &app.libs, snap, None, 10)
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].state, crate::shelf_resolve::ItemState::FileGone);
+        assert_eq!(page.items[0].gid, Some(gid));
+        let st = crate::shelf_resolve::stats(app.shelf_db(), &app, snap).unwrap();
+        assert_eq!(st.file_gone, 1);
+        assert_eq!(st.row_gone, 0, "不再是 RowGone（行还在，只是 missing=1）");
+
+        // 文件放回来（内容也变了）→ 同一行复位 missing=0，不重复插行
+        std::fs::write(dir.join("gone.png"), b"gone-back").unwrap();
+        app.scan(&dir.to_string_lossy(), |_| {}).unwrap();
+        let after: Vec<(i64, i64)> = {
+            let mut st = lib(&app)
+                .prepare("SELECT id, missing FROM assets WHERE name='gone.png'")
+                .unwrap();
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.filter_map(|x| x.ok()).collect()
+        };
+        assert_eq!(after.len(), 1, "同名文件回来复用旧行，不重复插入");
+        assert_eq!(after[0], (gone_local, 0));
+        let page = crate::shelf_resolve::resolve_page_in(app.shelf_db(), &app.libs, snap, None, 10)
+            .unwrap();
+        assert_eq!(page.items[0].state, crate::shelf_resolve::ItemState::Live);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// AM081-531 的 `DirSync.removed` 口径：只计**这次新标成 missing** 的行；
+    /// 已经 missing 的行再扫不重复写库、也不重复计数（否则每次重扫都白跑重算）。
+    #[test]
+    fn sync_dir_counts_newly_missing_once() {
+        let d = tmp("missing531-count");
+        let dir = d.join("lib");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep.png"), b"keep").unwrap();
+        std::fs::write(dir.join("gone.png"), b"gone").unwrap();
+        let mut app = crate::App::open(&d).unwrap();
+        app.scan(&dir.to_string_lossy(), |_| {}).unwrap();
+
+        let dir_id: i64 = lib(&app)
+            .query_row(
+                "SELECT id FROM dirs WHERE path=?1",
+                params![dir.to_string_lossy()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (keep_size, keep_mtime): (i64, i64) = lib(&app)
+            .query_row(
+                "SELECT size, mtime FROM assets WHERE name='keep.png'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let entries = vec![crate::scan::RawEntry {
+            name: "keep.png".into(),
+            ext: "png".into(),
+            kind: 0,
+            size: keep_size,
+            mtime: keep_mtime,
+            width: None,
+            height: None,
+        }];
+
+        // 第一次：gone.png 从 alive 变 missing → removed=1
+        let st1 = sync_dir(lib(&app), dir_id, &entries).unwrap();
+        assert_eq!((st1.inserted, st1.updated, st1.removed), (0, 0, 1));
+        // 第二次：已经 missing=1 → 不再 UPDATE、removed=0
+        let st2 = sync_dir(lib(&app), dir_id, &entries).unwrap();
+        assert_eq!(st2.removed, 0, "已经 missing 的行不重复计数");
+        // 新文件出现：普通新增，不受影响
+        let entries2 = vec![
+            entries[0].clone(),
+            crate::scan::RawEntry {
+                name: "new.png".into(),
+                ext: "png".into(),
+                kind: 0,
+                size: 3,
+                mtime: 1,
+                width: None,
+                height: None,
+            },
+        ];
+        let st3 = sync_dir(lib(&app), dir_id, &entries2).unwrap();
+        assert_eq!((st3.inserted, st3.removed), (1, 0));
 
         let _ = std::fs::remove_dir_all(&d);
     }

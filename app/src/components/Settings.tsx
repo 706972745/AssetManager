@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { HotkeyField } from "./HotkeyField";
 import { hotkeyBindings, loadHotkeys, saveHotkeys, type HotkeySet } from "../lib/hotkeys";
-import { fmtSize, MAIN_BORDER_DEFAULT, MAIN_BORDER_NONE, type Prefs, type Source, type WarmProgress } from "../types";
+import { fmtCount, fmtSize, MAIN_BORDER_DEFAULT, MAIN_BORDER_NONE, type Prefs, type Source, type WarmProgress } from "../types";
 import { Icon } from "./ui";
 import { DataFolderCard } from "./DataFolderCard";
 import { LibraryCard } from "./LibraryCard";
@@ -172,6 +172,9 @@ export function Settings({
   onRemoveLib,
   activePath,
   updateAvailable,
+  onOpenPrune,
+  onOpenReset,
+  onRecountAll,
 }: {
   open: boolean;
   /** 首次打开定位到哪一页（`?settings=cache` 用；不传就是「常用」） */
@@ -200,6 +203,11 @@ export function Settings({
    * 用户主动打开设置才看得到「有这么一页该去点」，不做自动弹窗。
    */
   updateAvailable?: string | null;
+  /** 0.8 维护入口（设置 →「库数据与备份」页底部的「维护」卡）：
+   *  打开「清理无主占位」/「重置分类数据」对话框；立即对所有分类重算计数。 */
+  onOpenPrune: () => void;
+  onOpenReset: () => void;
+  onRecountAll: () => Promise<void>;
 }) {
   const t = useT();
   /* 语言偏好必须订阅：`t` 是模块级稳定函数，光调 `useT()` 不会让 `groups` 的
@@ -274,6 +282,7 @@ export function Settings({
         uiScale: draft.uiScale,
         trashRetentionDays: draft.trashRetentionDays,
         shadowColor: draft.shadowColor,
+        peekSize: draft.peekSize,
       })
       .catch(() => {});
   }, [
@@ -282,6 +291,7 @@ export function Settings({
     draft.uiScale,
     draft.trashRetentionDays,
     draft.shadowColor,
+    draft.peekSize,
     source,
   ]);
 
@@ -618,6 +628,19 @@ export function Settings({
               { v: "waterfall", label: t("settings.viewWaterfall") },
             ], (v) => patch({ view: v as Prefs["view"] })),
           },
+          {
+            /* 贴图尺寸（owner 2026-12-11）：默认「原尺寸」。和上一行「默认缩略图尺寸」
+               挨着 —— 两个都是"图以多大出现"，用户找其中一个时会看到另一个。
+               只影响**新贴的**图：已经贴着的、以及用户自己滚轮缩过的，以窗口记录为准。 */
+            id: "peekSize",
+            label: t("settings.peekSize"),
+            hint: t("settings.peekSizeHint"),
+            kw: t("settings.kw.peekSize"),
+            node: seg(draft.peekSize, [
+              { v: "original", label: t("settings.peekSizeOriginal") },
+              { v: "fixed", label: t("settings.peekSizeFixed") },
+            ], (v) => patch({ peekSize: v as Prefs["peekSize"] })),
+          },
         ],
       },
       {
@@ -783,7 +806,7 @@ export function Settings({
             label: t("settings.thumbCache"),
             icon: "database",
             hint: stat
-              ? t("settings.cacheStat", { count: stat.files.toLocaleString() })
+              ? t("settings.cacheStat", { count: fmtCount(stat.files) })
               : t("settings.cacheCounting"),
             kw: t("settings.kw.cacheSize"),
             node: (
@@ -816,14 +839,14 @@ export function Settings({
               ? t("settings.warmNever")
               : warm.running
                 ? t("settings.warmRunning", {
-                    done: warm.done.toLocaleString(),
-                    total: warm.total.toLocaleString(),
+                    done: fmtCount(warm.done),
+                    total: fmtCount(warm.total),
                   })
                 : warm.done >= warm.total
-                  ? t("settings.warmDone", { total: warm.total.toLocaleString() })
+                  ? t("settings.warmDone", { total: fmtCount(warm.total) })
                   : t("settings.warmStopped", {
-                      done: warm.done.toLocaleString(),
-                      total: warm.total.toLocaleString(),
+                      done: fmtCount(warm.done),
+                      total: fmtCount(warm.total),
                     }),
             kw: t("settings.kw.warmNow"),
             node: (
@@ -923,27 +946,6 @@ export function Settings({
                 >
                   {t("settings.scan")}
                 </button>
-              </div>
-            ),
-          },
-          {
-            id: "cache-limit",
-            label: t("settings.cacheLimit"),
-            hint: t("settings.cacheLimitHint"),
-            kw: t("settings.kw.cacheLimit"),
-            node: (
-              <div className="set-num">
-                <input
-                  type="number"
-                  min={256}
-                  step={256}
-                  value={draft.cacheLimitMB}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    if (Number.isFinite(v) && v > 0) patch({ cacheLimitMB: Math.round(v) });
-                  }}
-                />
-                <span className="set-unit">MB</span>
               </div>
             ),
           },
@@ -1255,18 +1257,20 @@ export function Settings({
               />
             ),
           },
-          { id: "k1", label: t("app.cmd.preview"), kw: t("settings.kw.preview"), node: <Kbd keys={["Space"]} /> },
-          { id: "k2", label: t("shortcuts.prevNext"), kw: t("settings.kw.prevNext"), node: <Kbd keys={["←", "→"]} /> },
-          { id: "k3", label: t("shortcuts.closeAll"), kw: t("settings.kw.closeAll"), node: <Kbd keys={["Esc"]} /> },
-          { id: "k4", label: t("app.cmd.undo"), kw: t("settings.kw.undo"), node: <Kbd keys={["Ctrl", "Z"]} /> },
-          { id: "k5", label: t("shortcuts.openSettings"), kw: t("settings.kw.openSettings"), node: <Kbd keys={["Ctrl", ","]} /> },
+          /* 0.7.0：全局命令面板。默认 Ctrl+K；它是**系统级**的（别的软件里也吃），
+             所以 hint 里要说清楚，免得用户以为是软件内的键。 */
           {
-            id: "k6",
-            label: t("shortcuts.commandPalette"),
-            kw: t("settings.kw.commandPalette"),
-            node: <Kbd keys={["Ctrl", "K"]} />,
+            id: "hk-palette",
+            label: t("shortcuts.hkPalette"),
+            hint: t("shortcuts.hkPaletteHint"),
+            kw: t("settings.kw.hkPalette"),
+            node: (
+              <HotkeyField
+                value={hotkeys.palette}
+                onChange={(v) => void applyHotkey("palette", v)}
+              />
+            ),
           },
-          { id: "k6", label: t("shortcuts.openDefault"), kw: t("settings.kw.openDefault"), node: <Kbd keys={[t("shortcuts.kbdDouble")]} /> },
         ],
       },
       {
@@ -1359,6 +1363,9 @@ export function Settings({
               <button
                 key={n.key}
                 className={`set-nav-row ${section === n.key && !needle ? "sel" : ""}`}
+                /* AM081-515：德语这类长词（`Bibliotheksdaten & Sicherung`）在 348px 窄栏里会被
+                   `text-overflow` 截断 —— 悬停用 `title` 兜出全文，不改语言值、不改 CSS。 */
+                title={t(n.tk)}
                 onClick={() => {
                   setQ("");
                   setSection(n.key);
@@ -1439,6 +1446,48 @@ export function Settings({
                 </div>
               ))
             )}
+            {/* 0.8「维护」卡：三个破坏性 / 重算入口的宿主（默认最保守，破坏性动作都先预览）。
+                只在「库数据与备份」页显示，不和常用项挤在一起。 */}
+            {section === "backup" && !needle && (
+              <div className="set-sec">
+                <div className="set-card">
+                  <div className="set-card-head">{t("settings.maint.title")}</div>
+                  <div className="set-row">
+                    <div className="set-row-text">
+                      <div className="set-row-label">{t("settings.maint.recount")}</div>
+                      <div className="set-row-hint">{t("settings.maint.recount_hint")}</div>
+                    </div>
+                    <div className="set-row-ctl">
+                      <button className="set-btn" onClick={() => void onRecountAll()}>
+                        {t("settings.maint.recount_btn")}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="set-row">
+                    <div className="set-row-text">
+                      <div className="set-row-label">{t("settings.maint.prune")}</div>
+                      <div className="set-row-hint">{t("settings.maint.prune_hint")}</div>
+                    </div>
+                    <div className="set-row-ctl">
+                      <button className="set-btn" onClick={onOpenPrune}>
+                        {t("settings.maint.open")}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="set-row">
+                    <div className="set-row-text">
+                      <div className="set-row-label">{t("settings.maint.reset")}</div>
+                      <div className="set-row-hint">{t("settings.maint.reset_hint")}</div>
+                    </div>
+                    <div className="set-row-ctl">
+                      <button className="set-btn set-btn-danger" onClick={onOpenReset}>
+                        {t("settings.maint.open")}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           <footer className="set-foot">
@@ -1510,12 +1559,3 @@ function SetHint({ text }: { text: string }) {
   );
 }
 
-function Kbd({ keys }: { keys: string[] }) {
-  return (
-    <span className="kbd-set">
-      {keys.map((k) => (
-        <kbd key={k}>{k}</kbd>
-      ))}
-    </span>
-  );
-}

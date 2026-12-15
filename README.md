@@ -11,10 +11,10 @@
 <br>
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-gray?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.7.0-blue?style=flat-square)](../../releases)
+[![Version](https://img.shields.io/badge/Version-0.8.1-blue?style=flat-square)](../../releases)
 [![Platform](https://img.shields.io/badge/Platform-Windows-gray?style=flat-square)](#平台与构建)
 [![Built with Tauri](https://img.shields.io/badge/Built%20with-Tauri%20v2-gray?style=flat-square)](https://tauri.app)
-[![Status](https://img.shields.io/badge/Status-正式版%20(0.6.9)-blue?style=flat-square)](#已知限制)
+[![Status](https://img.shields.io/badge/Status-正式版%20(0.8.1)-blue?style=flat-square)](#已知限制)
 
 <br>
 
@@ -82,9 +82,16 @@ cd .. && ./app/node_modules/.bin/tauri dev
 ./app/node_modules/.bin/tauri build
 ```
 
+## 0.8.1 更新了什么
+
+- **分组 / 快照 / 标签统一成「书架」**：一套分类模型与计数，分类数据独立于素材库文件，换库或移除素材库不再连带丢失整理结果；缺失的成员保留占位并注明原因（库已移除 / 索引行已消失 / 文件找不到），可单张移出。
+- **自动标签（规则）**：按扩展名等条件自动推导，可在侧栏「自动标签」段新建、编辑规则、查看命中结果；规则只读，不能手工往里拖素材。
+- **侧栏与新建交互**：主界面右键新增「新建分组」「新建快照」；创建标签 / 分组 / 快照 / 自动标签后，侧栏与对应面板保持展开，可以直接看到刚建好的那一行。
+- **修复**：重扫时消失的文件改为保留索引并标记缺失，文件放回即恢复，缺失期间不出现在搜索结果里；灵感板移除成员后侧栏计数立即刷新、不留孤儿布局行；自动标签编辑卡展开后被窗口裁切、标签计数显示「…」、俄语等语言包截断与未翻译、设置页失效项等问题一并修复。
+
 ## 0.3.28 更新了什么
 
-- **贴图默认带一圈蓝色边框**：白底网页/文档上贴图不再"糊成一片看不出边界"。右键菜单「蓝色边框」可关，关掉就是干净的图。
+- **贴图默认带一圈浅阴影**：白底网页/文档上贴图不再"糊成一片看不出边界"。右键菜单「阴影」可关，关掉就是干净的图。
 - **按 `F1` 截图时贴图不消失**：以前会把贴图藏起来再冻结屏幕（贴图闪一下不见），现在全程留在画面上 —— 框选范围内有贴图会被一起截进去，这是刻意的。
 - **截图后中键贴图，图片默认进软件回收站**：想留底就在回收站里「还原」（回 `screenshots`）或「还原到…」（存到自己挑的文件夹）。
 - **`F3` 连按翻历史**：最近 10 张，来源只有 `screenshots` 与软件回收站两个地方（不再用内部剪贴板缓存），剪贴板里没有图时按 `F3` 也会翻历史。

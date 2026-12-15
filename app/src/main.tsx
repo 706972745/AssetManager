@@ -24,6 +24,9 @@ const Snip = lazy(() =>
 const Board = lazy(() =>
   import("./components/Board").then((m) => ({ default: m.Board }))
 );
+const PaletteWindow = lazy(() =>
+  import("./components/PaletteWindow").then((m) => ({ default: m.PaletteWindow }))
+);
 
 /* 同一个前端包跑三种窗口：主窗（App）、贴图（Peek）、截图覆盖层（Snip）。
    用**初始化脚本注入的全局变量**区分（Rust 侧 `initialization_script` 写 __AM_PEEK__）：
@@ -31,16 +34,20 @@ const Board = lazy(() =>
 const isPeek = !!(window as unknown as { __AM_PEEK__?: unknown }).__AM_PEEK__;
 const isSnip = !!(window as unknown as { __AM_SNIP__?: unknown }).__AM_SNIP__;
 const isBoard = !!(window as unknown as { __AM_BOARD__?: unknown }).__AM_BOARD__;
+/* Ctrl+K 命令面板（0.7.0）：第五种窗口，同样靠注入的全局变量认 */
+const isPalette = !!(window as unknown as { __AM_PALETTE__?: unknown }).__AM_PALETTE__;
+
+const aux = isPeek || isSnip || isBoard || isPalette;
 
 /* 主窗在下面的 boot 里要先 await 语言包，App 的 chunk 又是动态 import ——
    不预取的话这两个请求是串行的。这里只是提前发起，模块表会复用同一个 promise，
    `lazy(() => import("./App"))` 拿到的还是同一份。贴图 / 截图 / 板窗**不**预取。 */
-if (!isPeek && !isSnip && !isBoard) void import("./App").catch(() => {});
+if (!aux) void import("./App").catch(() => {});
 
 /* 语言必须在**第一次渲染之前**定下来（0.3.30）：放进 App 的 effect 里做，
    首帧会先按浏览器语言画一遍、再跳成用户选的语言，屏幕上闪一下。
    偏好还是以 prefs 为准（设置页写的是它），i18n 自己那份 localStorage 只是缓存。 */
-if (!isPeek && !isSnip && !isBoard) {
+if (!aux) {
   const saved = loadPrefs().locale;
   if (isLocalePref(saved)) hydrateLocalePref(saved);
 }
@@ -50,11 +57,11 @@ if (!isPeek && !isSnip && !isBoard) {
    Ctrl 滚轮 / 横向滚动一律放行、减动效时关闭）。 */
 /* 贴图窗口**不装惯性滚动**：它没有可滚动的内容，
    而惯性滚动会把一次滚轮拆成十几帧合成事件 —— 我们的"滚轮缩放窗口"会被放大十几倍。 */
-if (!isPeek && !isSnip && !isBoard) installMomentumScroll();
+if (!aux) installMomentumScroll();
 
 /* 滚动条「靠近变粗」：指针进容器右缘 14px 内就给那个容器挂 .scroll-hot。
    ::-webkit-scrollbar 只认宿主元素的类，所以必须逐个容器挂，不能挂在父级。 */
-if (!isPeek && !isSnip && !isBoard) installScrollHot();
+if (!aux) installScrollHot();
 
 /* 帧预算埋点（P3 T43）：默认关，`?perf=1` 或 localStorage["am.perf"]="1" 才真的开始采样。
    永远挂上 window.__amPerf() 供自测脚本读一份当前统计。 */
@@ -81,7 +88,17 @@ async function boot() {
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <Suspense fallback={null}>
-        {isSnip ? <Snip /> : isBoard ? <Board /> : isPeek ? <Peek /> : <App />}
+        {isSnip ? (
+          <Snip />
+        ) : isPalette ? (
+          <PaletteWindow />
+        ) : isBoard ? (
+          <Board />
+        ) : isPeek ? (
+          <Peek />
+        ) : (
+          <App />
+        )}
       </Suspense>
     </StrictMode>
   );

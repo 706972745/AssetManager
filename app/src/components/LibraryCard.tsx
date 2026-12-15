@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { DirNode, Source } from "../types";
+import { fmtCount } from "../types";
 import { onAppEvent } from "../data/source";
 import { Icon } from "./ui";
 import { useT } from "../lib/i18n";
@@ -227,7 +228,7 @@ export function LibraryCard({
                     {r.path}
                   </span>
                   <span className="lib-cnt">
-                    {t("app.common.n_assets", { count: r.assetCnt.toLocaleString() })}
+                    {t("app.common.n_assets", { count: fmtCount(r.assetCnt) })}
                   </span>
                   <span className="lib-tag" title={t("lib.builtinChipTip")}>
                     {t("tree.builtin_chip")}
@@ -255,7 +256,7 @@ export function LibraryCard({
                     {r.path}
                   </span>
                   <span className="lib-cnt">
-                    {t("app.common.n_assets", { count: r.assetCnt.toLocaleString() })}
+                    {t("app.common.n_assets", { count: fmtCount(r.assetCnt) })}
                   </span>
                   {dataBtn(r.path)}
                   {exportBtn(r.path)}

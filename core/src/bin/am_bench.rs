@@ -136,7 +136,6 @@ fn main() {
         sort: Some(sort.to_string()),
         cursor,
         limit: Some(200),
-        tag: None,
         ..Default::default()
     };
 
@@ -238,7 +237,6 @@ fn main() {
                     sort: Some("mtime_desc".into()),
                     cursor: None,
                     limit: Some(200),
-                    tag: None,
                     ..Default::default()
                 };
                 println!(

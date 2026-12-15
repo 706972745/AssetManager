@@ -106,6 +106,109 @@ pub fn is_usable(dir: &Path) -> bool {
     }
 }
 
+/// 环境变量名：绝对路径，**存在且可写**就直接用它（0.8 W4）。
+///
+/// 用途有两个，都写在 owner 的诉求里：
+/// · 测试 / 排障时把数据隔离到临时目录（不动安装目录里的真库）；
+/// · 便携部署（整个目录拎到 U 盘上跑）。
+pub const ENV_DATA_DIR: &str = "AM_DATA_DIR";
+
+/// 默认数据目录的**来源**（日志与设置面板要说清"为什么是这个目录"）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultDirSource {
+    /// 环境变量 `AM_DATA_DIR`
+    Env,
+    /// `<exe 所在目录>\data`（默认；「非必须在 C 盘的数据都不放 C 盘」）
+    BesideExe,
+    /// 回退 `%LOCALAPPDATA%\AssetManager`（exe 目录不可写时）
+    Legacy,
+}
+
+impl DefaultDirSource {
+    /// 日志 / 界面用的短标签。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DefaultDirSource::Env => "env:AM_DATA_DIR",
+            DefaultDirSource::BesideExe => "exe/data",
+            DefaultDirSource::Legacy => "legacy:LOCALAPPDATA",
+        }
+    }
+}
+
+/// 默认目录的仲裁结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DefaultDirChoice {
+    pub dir: PathBuf,
+    pub source: DefaultDirSource,
+    /// 给人看的一句话（回退 / 忽略环境变量时非空）。调用方负责 `eprintln!` + 写启动日志。
+    pub note: Option<String>,
+}
+
+/// 目录**可当数据目录**：不存在就先建出来（`<exe>\data` 首次运行还不存在），
+/// 建不出来 / 建出来写不进去 → 不可用。
+///
+/// 与 [`is_usable`] 的分工：那个是"用户**已经指定**的目录"，故意不自动创建
+/// （见它的注释：偷偷重建一个空库是灾难）；这里是"我们要用的默认位置"，
+/// 第一次运行本来就该被创建。
+fn usable_or_create(dir: &Path) -> bool {
+    if !dir.is_dir() && std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    is_usable(dir)
+}
+
+/// 按优先级挑默认数据目录：**`AM_DATA_DIR` > `<exe>\data` > `%LOCALAPPDATA%\AssetManager`**。
+///
+/// 纯函数（不读环境变量、不读写别的全局状态），所以单测能直接钉死三条分支。
+/// 调用方（[`crate::default_data_dir`]）负责把 `std::env::var` 的结果喂进来。
+///
+/// 三条口径：
+/// 1. 环境变量必须是**绝对路径**才认 —— 相对路径跟着"当前工作目录"变，
+///    而数据目录一旦飘走，用户看到的是"库空了"（比不让用更糟）；
+/// 2. 环境变量给了但不可用 → **只记一句、继续往下挑**，不报错。
+///    排障时手写错一个盘符就让软件打不开，是更坏的失败；
+/// 3. 最后回退 `%LOCALAPPDATA%`（C 盘）时必须说清**原因**，否则用户永远查不出
+///    "为什么我的数据跑到 C 盘去了"。
+pub fn pick_default_dir(env: Option<&Path>, beside_exe: &Path, legacy: &Path) -> DefaultDirChoice {
+    let mut note: Option<String> = None;
+    if let Some(e) = env {
+        let absolute = e.is_absolute();
+        /* 环境变量**不自动创建**：手写错一个盘符就被凭空建出一堆空目录，
+           比"没用上环境变量"更难查。存在 + 可写才认。 */
+        if absolute && e.is_dir() && is_usable(e) {
+            return DefaultDirChoice {
+                dir: e.to_path_buf(),
+                source: DefaultDirSource::Env,
+                note: None,
+            };
+        }
+        note = Some(if absolute {
+            format!("环境变量 {ENV_DATA_DIR} 指向的目录不可用，已忽略：{}", e.display())
+        } else {
+            format!(
+                "环境变量 {ENV_DATA_DIR} 不是绝对路径，已忽略：{}",
+                e.display()
+            )
+        });
+    }
+    if usable_or_create(beside_exe) {
+        return DefaultDirChoice {
+            dir: beside_exe.to_path_buf(),
+            source: DefaultDirSource::BesideExe,
+            note,
+        };
+    }
+    DefaultDirChoice {
+        dir: legacy.to_path_buf(),
+        source: DefaultDirSource::Legacy,
+        note: Some(format!(
+            "回退到了 C 盘 %LOCALAPPDATA%\\AssetManager，原因是 exe 目录不可写：{}（{}）",
+            beside_exe.display(),
+            note.clone().unwrap_or_else(|| "没有环境变量覆盖".to_string())
+        )),
+    }
+}
+
 /// 真正要用的数据目录：启用了自定义 + 目录可用 → 用它，否则回退默认。
 pub fn resolve(default_dir: &Path) -> PathBuf {
     let cfg = load(default_dir);
@@ -230,6 +333,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// 默认目录三条分支（0.8 W4，owner：「非必须在 C 盘的数据都不放 C 盘」）：
+    /// `AM_DATA_DIR` > `<exe>/data` > `%LOCALAPPDATA%`，且回退时必须说清原因。
+    #[test]
+    fn pick_default_dir_env_then_beside_exe_then_legacy() {
+        let base = tmp("pick");
+        let exe = base.join("App"); // 假装"exe 所在目录"
+        let beside = exe.join("data");
+        let env_dir = base.join("隔离数据");
+        let legacy = base.join("C盘回退");
+        std::fs::create_dir_all(&exe).unwrap();
+        std::fs::create_dir_all(&env_dir).unwrap();
+
+        // ① 环境变量给了且可用 → 用它（哪怕 `<exe>/data` 也能用）
+        let c = pick_default_dir(Some(&env_dir), &beside, &legacy);
+        assert_eq!(c.dir, env_dir, "环境变量优先");
+        assert_eq!(c.source, DefaultDirSource::Env);
+        assert_eq!(c.note, None);
+        assert!(
+            !beside.exists(),
+            "环境变量赢的时候不该顺手去建 <exe>/data（不做多余的文件系统动作）"
+        );
+
+        // ② 没给环境变量 → `<exe>/data`
+        let c = pick_default_dir(None, &beside, &legacy);
+        assert_eq!(c.dir, beside);
+        assert_eq!(c.source, DefaultDirSource::BesideExe);
+
+        // ③ 环境变量是相对路径 → 不认，继续往下挑（记录原因）
+        let rel = Path::new("relative\\data");
+        let c = pick_default_dir(Some(rel), &beside, &legacy);
+        assert_eq!(c.dir, beside, "相对路径不许当数据目录");
+        assert_eq!(c.source, DefaultDirSource::BesideExe);
+        assert!(
+            c.note.as_deref().unwrap_or("").contains("不是绝对路径"),
+            "要说明为什么忽略了环境变量：{:?}",
+            c.note
+        );
+
+        // ④ exe 目录不可写 → 回退 legacy，并写明"原因"
+        //    造一个"建不出来的目录"：父级是个**文件**，create_dir_all 必然失败
+        let blocked_parent = base.join("blocked");
+        std::fs::write(&blocked_parent, b"x").unwrap();
+        let beside_blocked = blocked_parent.join("data");
+        let c = pick_default_dir(None, &beside_blocked, &legacy);
+        assert_eq!(c.dir, legacy, "exe 目录不可写必须回退，不能让软件打不开");
+        assert_eq!(c.source, DefaultDirSource::Legacy);
+        let note = c.note.unwrap_or_default();
+        assert!(note.contains("C 盘"), "回退理由要说人话：{note}");
+        assert!(note.contains("exe 目录不可写"), "要点明原因：{note}");
+
+        // ⑤ 环境变量给了但那个目录根本不存在 → 忽略 + 继续往下挑（不偷偷建）
+        let missing = base.join("不存在的目录");
+        let c = pick_default_dir(Some(&missing), &beside, &legacy);
+        assert_eq!(c.dir, beside);
+        assert_eq!(c.source, DefaultDirSource::BesideExe);
+        assert!(!missing.exists(), "环境变量指的空目录不该被凭空建出来");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 没配置 → 用默认；配了且可用 → 用自定义；目录没了 → 回退默认（软件必须能开）。

@@ -37,72 +37,12 @@ CREATE TABLE IF NOT EXISTS libs (
   file TEXT NOT NULL DEFAULT ''
 );
 
-/* 标签体系（全局）：颜色只存语义键（red / teal …），不存 #RRGGBB ——
-   同一个键在浅色/深色主题下映射到不同色值，存十六进制就跟着主题糊掉。
-   `auto_rule`（T34）：JSON 规则，命中即视为打了这个标签（**不物化**成关联行，
-   否则库一动就得全量重算；规则是"活"的，查询时才翻译成 SQL 条件）。 */
-CREATE TABLE IF NOT EXISTS tags (
-  id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  created_at INTEGER NOT NULL,
-  color TEXT,
-  group_id INTEGER,
-  auto_rule TEXT
-);
-
-CREATE TABLE IF NOT EXISTS tag_groups (
-  id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  color TEXT,
-  sort INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL
-);
-
-/* 快照（0.12.0）：一批图片的书签，**跨库存在**（同一块板可能横跨几个库）。
-   条目身份是**内容哈希**，不是 id 也不是路径 —— 改名 / 换目录 / 换库都还认得出来，
-   原因和取舍写在 `core/src/snapshot.rs` 的头注释里。 */
-CREATE TABLE IF NOT EXISTS snapshots (
-  id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS snapshot_items (
-  snapshot_id INTEGER NOT NULL,
-  hash TEXT NOT NULL,
-  name TEXT NOT NULL DEFAULT '',
-  size INTEGER NOT NULL DEFAULT 0,
-  w INTEGER,
-  h INTEGER,
-  path TEXT NOT NULL DEFAULT '',
-  lib TEXT NOT NULL DEFAULT '',
-  added_at INTEGER NOT NULL,
-  PRIMARY KEY (snapshot_id, hash)
-);
-CREATE INDEX IF NOT EXISTS idx_snapshot_items_hash ON snapshot_items(hash);
-
-/* 分组（0.2.x）：用户自己攒的「一撮素材」，**跨库存在**（同一组可以横跨几个素材库）。
-   存的是**全局 asset id**（`ids::gid` = 库号 + 库内 id），不是哈希也不是路径：
-   分组是"我现在挑出来的这几张"，跟着素材走；素材被删/丢了，这一行自动查不到，计数时跳过。
-   与「标签」的区别（照 FontManager）：标签是**属性**（一张图可以有多个），
-   分组是**收纳**（用户在侧栏点名要看的那一批）；所以分组进侧栏、标签进标签面板。 */
-CREATE TABLE IF NOT EXISTS collections (
-  id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  created_at INTEGER NOT NULL,
-  sort INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS collection_assets (
-  collection_id INTEGER NOT NULL,
-  asset_gid INTEGER NOT NULL,
-  added_at INTEGER NOT NULL,
-  PRIMARY KEY (collection_id, asset_gid)
-);
-/* 这里的索引**不能写进上面这段批量脚本**：一个库里已经有一张同名但结构不同的
-   `collection_assets`（0.4.4 起库 db 里那份用 `asset_id`）时，`CREATE TABLE IF NOT EXISTS`
-   会静默跳过，紧接着按 `asset_gid` 建索引就报 `no such column`。见 `open()` 里的条件建索引。 */
+/* 0.8：旧分类模型（`tags` / `tag_groups` / `snapshots` / `snapshot_items` /
+   `collections` / `collection_assets`）已从注册库整批删除。分类只有一份，
+   落在同一张 `index.db` 里的 `shelves` / `shelf_items` / `shelf_groups`
+   （DDL 与全部索引在 `crate::shelf::SCHEMA`，由 `shelf::ensure_schema` 幂等建）。
+   为什么不再"注册库一份 + 各库一份"：分类是**全局视图**（施工图 §3.3），
+   按库拆开会让同名标签在侧栏出现 N 次。 */
 
 /* 灵感板的摆位（0.1.18）：板上每张图的**位置与尺寸**，跨库存在（一块板可以横跨几个库）。
    `board` = `tag:<标签名>` / `snap:<快照 id>`；`gid` 是全局素材 id。
@@ -196,6 +136,27 @@ CREATE TABLE IF NOT EXISTS board_links (
   PRIMARY KEY (board, lid)
 ) WITHOUT ROWID;
 
+/* 库墓碑（0.8，施工图 §3.2）：记住"这个 lib_id 曾经是哪个根目录"。
+   - 缺成员（占位）要能说清"这张图原属 D:\素材\2023（已移除）"，而不是"库 #3"；
+   - 重新添加同一个根目录时优先复用这个 id → 同一批 gid 复活 → 分类零操作复活；
+   - **`removed_at` 是「清无主占位」的时间闸门**（附录 A5 条件 ②：墓碑满 30 天才清
+     `LibGone` 占位），所以它必须是"移除那一刻"的真实时间，不许用 `updated_at` 之类代替。
+   为什么不只靠用户磁盘上的 `.AssetManager/lib.json`：那个文件在**用户的文件夹**里，
+   用户完全可能把整个文件夹删了/搬了；墓碑在全局库里，是软件自己的记忆，更可靠。 */
+CREATE TABLE IF NOT EXISTS lib_tombstones (
+  /* 主键列名是 `id`（**不是** `lib_id`）：施工图 §3.2 的 DDL 就是 `id INTEGER PRIMARY KEY`，
+     而 0.8 W2/W3 已经落地的两个写入/读取点都按 `id` 写
+     （`lib_remove.rs:342` 的 `INSERT OR REPLACE`、`shelf_detach.rs:554/569/590`）。
+     改名的收益是"更清楚"，代价是那三处要一起改 —— 本批纪律是只加不删，所以沿用地设计口径。 */
+  id         INTEGER PRIMARY KEY,          -- 原 lib id
+  root       TEXT NOT NULL,
+  name       TEXT NOT NULL DEFAULT '',     -- 展示用（根目录名）
+  removed_at INTEGER NOT NULL
+);
+/* 唯一索引（按 `root`）**不写进这段批量脚本**：老库里万一已经有两条同 root 的墓碑，
+   `CREATE UNIQUE INDEX` 会失败 —— 而它在 `execute_batch` 里失败会让**整个 REG_SCHEMA
+   回滚、软件直接打不开**。所以它放在 `open()` 里单独建、失败只留一行痕迹（见那里的注释）。 */
+
 "#;
 
 pub struct LibRow {
@@ -207,25 +168,9 @@ pub struct LibRow {
 pub fn open(path: &Path) -> Res<Connection> {
     let c = db::open_raw(path)?;
     c.execute_batch(REG_SCHEMA).map_err(e2s)?;
-    // 索引**建在补列之后**：0.4.x 的 tags 没有 group_id，把这条 CREATE INDEX 放进
-    // REG_SCHEMA 会让老库直接在启动阶段报 `no such column: group_id`（真踩过）。
-    if let Some(cols) = columns(&c, "tags")? {
-        if cols.iter().any(|c| c == "group_id") {
-            c.execute("CREATE INDEX IF NOT EXISTS idx_tags_group ON tags(group_id)", [])
-                .map_err(e2s)?;
-        }
-    }
-    /* 同一个道理：`collection_assets` 可能已经是库 db 那一版（列叫 `asset_id`），
-       只有确认列真的叫 `asset_gid` 才建索引 —— 否则打开就报 `no such column`。 */
-    if let Some(cols) = columns(&c, "collection_assets")? {
-        if cols.iter().any(|c| c == "asset_gid") {
-            c.execute(
-                "CREATE INDEX IF NOT EXISTS idx_collection_assets_gid ON collection_assets(asset_gid)",
-                [],
-            )
-            .map_err(e2s)?;
-        }
-    }
+    /* 0.8 删掉的两张旧表（`tags` / `collection_assets`）以前在这里条件建索引：
+       老库的列可能不一样，直接建索引会让启动报 `no such column`。现在表本身没了，
+       那两段也一起删 —— 启动路径上少两次失败机会。 */
     /* 灵感板的组与文字外观（0.4.17）：`CREATE TABLE IF NOT EXISTS` 不会给老表补列，
        老库必须在打开时补上，否则 `SELECT grp` 直接报 `no such column`。
        补列只加不改、全部带默认值 —— 老数据落进去就是"没打组 / 默认外观"。 */
@@ -242,6 +187,18 @@ pub fn open(path: &Path) -> Res<Connection> {
        正好等于"两端都走最短连线"的新默认行为 —— 老线升级后自动变聪明，不需要用户重连。 */
     add_col(&c, "board_links", "a_t", "a_t REAL")?;
     add_col(&c, "board_links", "b_t", "b_t REAL")?;
+    /* 库墓碑的唯一索引（0.8）：**单独建、失败不算致命**。
+       为什么不能放进 `REG_SCHEMA`：`execute_batch` 里任何一句失败都会让整批回滚 →
+       打开数据库这一步就报错，软件直接起不来。而"老库里已经有两条同 root 的墓碑"
+       完全可能（0.8 早期的构建写过一个没有唯一约束的版本）。
+       失败了也不影响正确性：`put_tombstone` 用 `INSERT OR REPLACE`，
+       `tombstones()` 按 `removed_at` 排序，重复行最多让清单里多一条。 */
+    if let Err(e) = c.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_tomb_root ON lib_tombstones(root)",
+        [],
+    ) {
+        eprintln!("[AssetManager] 建 lib_tombstones 唯一索引失败（不影响启动）：{e}");
+    }
     db::migrate_versioned(&c)?;
     Ok(c)
 }
@@ -355,78 +312,6 @@ pub fn validate_color(color: Option<&str>) -> Res<Option<String>> {
     }
 }
 
-/// 标签名校验：空、超长、带自动标签命名空间的都拒（后者会和 `fmt:` 那套撞车）
-pub fn validate_tag_name(name: &str) -> Res<String> {
-    let n = name.trim();
-    if n.is_empty() {
-        return Err("标签名不能为空".into());
-    }
-    if n.chars().count() > 32 {
-        return Err("标签名最多 32 个字".into());
-    }
-    if crate::autotag::is_reserved_name(n) {
-        return Err("fmt:/kind:/place:/orient:/size: 是自动标签的专用前缀，换个名字".into());
-    }
-    Ok(n.to_string())
-}
-
-pub fn ensure_tag(c: &Connection, name: &str) -> Res<i64> {
-    c.execute(
-        "INSERT OR IGNORE INTO tags (name, created_at) VALUES (?1, ?2)",
-        params![name, db::now_ts()],
-    )
-    .map_err(e2s)?;
-    c.query_row("SELECT id FROM tags WHERE name = ?1", params![name], |r| r.get(0))
-        .map_err(e2s)
-}
-
-pub fn tag_id_by_name(c: &Connection, name: &str) -> Res<Option<i64>> {
-    c.query_row("SELECT id FROM tags WHERE name = ?1", params![name], |r| r.get::<_, i64>(0))
-        .optional()
-        .map_err(e2s)
-}
-
-/// 标签的元数据（跨库共用那一份）：id / 名字 / 颜色 / 分组 / 自动规则。
-pub struct TagMeta {
-    pub id: i64,
-    pub name: String,
-    pub color: Option<String>,
-    pub group: Option<String>,
-    pub rule: Option<String>,
-}
-
-pub fn tags_meta(c: &Connection) -> Res<Vec<TagMeta>> {
-    let mut st = c
-        .prepare(
-            "SELECT t.id, t.name, t.color, g.name, t.auto_rule
-             FROM tags t LEFT JOIN tag_groups g ON g.id = t.group_id",
-        )
-        .map_err(e2s)?;
-    let rows = st
-        .query_map([], |r| {
-            Ok(TagMeta {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                color: r.get(2)?,
-                group: r.get(3)?,
-                rule: r.get(4)?,
-            })
-        })
-        .map_err(e2s)?;
-    Ok(rows.filter_map(|x| x.ok()).collect())
-}
-
-pub fn set_tag_color(c: &Connection, name: &str, color: Option<&str>) -> Res<()> {
-    let color = validate_color(color)?;
-    let n = c
-        .execute("UPDATE tags SET color = ?1 WHERE name = ?2", params![color, name])
-        .map_err(e2s)?;
-    if n == 0 {
-        return Err(format!("没有这个标签：{name}"));
-    }
-    Ok(())
-}
-
 /* ------------------------------------------------- 自动标签规则（T34） */
 
 /// 规则里的一个"与"条件。全部条件都满足才算命中；空字段 = 不限制。
@@ -470,539 +355,16 @@ pub fn parse_rule(json: &str) -> Option<AutoRule> {
     }
 }
 
-pub fn set_tag_rule(c: &Connection, name: &str, rule: Option<&AutoRule>) -> Res<()> {
-    let json = match rule {
-        Some(r) if !r.is_empty() => Some(serde_json::to_string(r).map_err(e2s)?),
-        _ => None,
-    };
-    let n = c
-        .execute("UPDATE tags SET auto_rule = ?1 WHERE name = ?2", params![json, name])
-        .map_err(e2s)?;
-    if n == 0 {
-        return Err(format!("没有这个标签：{name}"));
-    }
-    Ok(())
-}
-
-/* ------------------------------------------------------------- 标签分组 */
-
-pub fn validate_group_name(name: &str) -> Res<String> {
-    let n = name.trim();
-    if n.is_empty() {
-        return Err("分组名不能为空".into());
-    }
-    if n.chars().count() > 24 {
-        return Err("分组名最多 24 个字".into());
-    }
-    Ok(n.to_string())
-}
-
-fn ensure_group(c: &Connection, name: &str) -> Res<i64> {
-    let n = validate_group_name(name)?;
-    c.execute(
-        "INSERT OR IGNORE INTO tag_groups (name, created_at, sort)
-         VALUES (?1, ?2, (SELECT COALESCE(MAX(sort), 0) + 1 FROM tag_groups))",
-        params![n, db::now_ts()],
-    )
-    .map_err(e2s)?;
-    c.query_row("SELECT id FROM tag_groups WHERE name = ?1", params![n], |r| r.get(0))
-        .map_err(e2s)
-}
-
-/// 把标签放进某个分组；`group=None` 表示移回「未分组」。分组不存在就顺手建出来。
-pub fn set_tag_group(c: &Connection, name: &str, group: Option<&str>) -> Res<()> {
-    let gid = match group.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(g) => Some(ensure_group(c, g)?),
-        None => None,
-    };
-    let n = c
-        .execute("UPDATE tags SET group_id = ?1 WHERE name = ?2", params![gid, name])
-        .map_err(e2s)?;
-    if n == 0 {
-        return Err(format!("没有这个标签：{name}"));
-    }
-    Ok(())
-}
-
-pub fn group_new(c: &Connection, name: &str) -> Res<()> {
-    let n = validate_group_name(name)?;
-    let exists: i64 = c
-        .query_row("SELECT COUNT(*) FROM tag_groups WHERE name = ?1", params![n], |r| r.get(0))
-        .map_err(e2s)?;
-    if exists > 0 {
-        return Err(format!("已经有叫「{n}」的分组了"));
-    }
-    c.execute(
-        "INSERT INTO tag_groups (name, created_at, sort)
-         VALUES (?1, ?2, (SELECT COALESCE(MAX(sort), 0) + 1 FROM tag_groups))",
-        params![n, db::now_ts()],
-    )
-    .map_err(e2s)?;
-    Ok(())
-}
-
-pub fn group_rename(c: &Connection, old: &str, new: &str) -> Res<()> {
-    let n = validate_group_name(new)?;
-    if n == old {
-        return Ok(());
-    }
-    let exists: i64 = c
-        .query_row("SELECT COUNT(*) FROM tag_groups WHERE name = ?1", params![n], |r| r.get(0))
-        .map_err(e2s)?;
-    if exists > 0 {
-        return Err(format!("已经有叫「{n}」的分组了"));
-    }
-    let m = c
-        .execute("UPDATE tag_groups SET name = ?1 WHERE name = ?2", params![n, old])
-        .map_err(e2s)?;
-    if m == 0 {
-        return Err(format!("没有这个分组：{old}"));
-    }
-    Ok(())
-}
-
-pub fn group_set_color(c: &Connection, name: &str, color: Option<&str>) -> Res<()> {
-    let color = validate_color(color)?;
-    let n = c
-        .execute("UPDATE tag_groups SET color = ?1 WHERE name = ?2", params![color, name])
-        .map_err(e2s)?;
-    if n == 0 {
-        return Err(format!("没有这个分组：{name}"));
-    }
-    Ok(())
-}
-
-/// 解散分组：**只解散，不删标签**（里面的标签回到「未分组」）。返回被解散的标签数。
-pub fn group_delete(c: &Connection, name: &str) -> Res<i64> {
-    let Some(gid) = c
-        .query_row("SELECT id FROM tag_groups WHERE name = ?1", params![name], |r| r.get::<_, i64>(0))
-        .optional()
-        .map_err(e2s)?
-    else {
-        return Ok(0);
-    };
-    let n = c
-        .execute("UPDATE tags SET group_id = NULL WHERE group_id = ?1", params![gid])
-        .map_err(e2s)? as i64;
-    c.execute("DELETE FROM tag_groups WHERE id = ?1", params![gid])
-        .map_err(e2s)?;
-    Ok(n)
-}
-
-/// 标签组 + 「组里的命中数 / 多少个标签」。
-///
-/// 空组也要返回：用户刚建完的组如果立刻消失，他会以为没建成。
-/// 口径：`count` = **组内各标签的命中数之和**（同一素材被组内两个标签命中会算两次）。
-/// 为什么不去重：去重要跨库对 (tag_id, asset_id) 做并集，代价和"看一眼侧栏"完全不成比例。
-/// 侧栏这个数字只用来判断"这组东西多不多"，不是审计口径。
-pub fn groups(
-    c: &Connection,
-    tags: &[TagMeta],
-    counts: &std::collections::HashMap<i64, i64>,
-) -> Res<Vec<TagGroupRow>> {
-    let mut st = c
-        .prepare(
-            "SELECT g.name, g.color,
-                    (SELECT COUNT(*) FROM tags t WHERE t.group_id = g.id)
-             FROM tag_groups g
-             ORDER BY g.sort ASC, g.name COLLATE NOCASE ASC",
-        )
-        .map_err(e2s)?;
-    let rows = st
-        .query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?))
-        })
-        .map_err(e2s)?;
-    let base: Vec<(String, Option<String>, i64)> = rows.filter_map(|x| x.ok()).collect();
-
-    let mut out = Vec::new();
-    for (name, color, tags_n) in base {
-        let mut sum = 0i64;
-        for t in tags {
-            if t.group.as_deref() == Some(name.as_str()) {
-                sum += counts.get(&t.id).copied().unwrap_or(0);
-            }
-        }
-        out.push(TagGroupRow { name, color, count: sum, tags: tags_n });
-    }
-    Ok(out)
-}
-
-pub struct TagGroupRow {
-    pub name: String,
-    pub color: Option<String>,
-    pub count: i64,
-    pub tags: i64,
-}
-
-/// 分组名，按与 [`groups`] **完全相同的排序**（`sort ASC, name COLLATE NOCASE`）。
-///
-/// 给 `App::tags()` 算排序位用：它只要「分组名 → 第几个」，不需要任何计数；
-/// 而 `groups()` 内部要 `tags_meta` + `counts_by_tag`（关联表 GROUP BY），
-/// 侧栏同一 tick 还会另调一次 `am_tag_groups` —— 不能为了排序把聚合跑三遍。
-pub fn group_names(c: &Connection) -> Res<Vec<String>> {
-    let mut st = c
-        .prepare("SELECT name FROM tag_groups ORDER BY sort ASC, name COLLATE NOCASE ASC")
-        .map_err(e2s)?;
-    let rows = st
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(e2s)?;
-    Ok(rows.filter_map(|x| x.ok()).collect())
-}
-
-/* ------------------------------------------------------------------ 快照 */
-
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotRow {
-    pub id: i64,
-    pub name: String,
-    /// 条目数：**记下来的条数**，不是"现在找得到的张数"。
-    /// 移动硬盘没插时也还是这么多条 —— 条目永远不会因为找不到而消失。
-    pub count: i64,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
-
-fn row_to_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotRow> {
-    Ok(SnapshotRow {
-        id: r.get(0)?,
-        name: r.get(1)?,
-        count: r.get(2)?,
-        created_at: r.get(3)?,
-        updated_at: r.get(4)?,
-    })
-}
-
-const SNAP_SELECT: &str = "SELECT s.id, s.name,
-        (SELECT COUNT(*) FROM snapshot_items i WHERE i.snapshot_id = s.id),
-        s.created_at, s.updated_at
-     FROM snapshots s ";
-
-pub fn snapshots(c: &Connection) -> Res<Vec<SnapshotRow>> {
-    let mut st = c
-        .prepare(&format!("{SNAP_SELECT} ORDER BY s.created_at DESC, s.id DESC"))
-        .map_err(e2s)?;
-    let rows = st.query_map([], |r| row_to_snapshot(r)).map_err(e2s)?;
-    Ok(rows.flatten().collect())
-}
-
-pub fn snapshot(c: &Connection, id: i64) -> Res<Option<SnapshotRow>> {
-    let mut st = c
-        .prepare(&format!("{SNAP_SELECT} WHERE s.id = ?1"))
-        .map_err(e2s)?;
-    st.query_row(params![id], |r| row_to_snapshot(r))
-        .optional()
-        .map_err(e2s)
-}
-
-pub fn validate_snapshot_name(name: &str) -> Res<String> {
-    let n = name.trim();
-    if n.is_empty() {
-        return Err("快照名不能为空".into());
-    }
-    if n.chars().count() > 60 {
-        return Err("快照名太长了（最多 60 个字）".into());
-    }
-    Ok(n.to_string())
-}
-
-/// 新建快照。**同名直接返回已有的 id，不报错**：用户点两次不该出现两个一样的。
-pub fn snapshot_create(c: &Connection, name: &str) -> Res<i64> {
-    let name = validate_snapshot_name(name)?;
-    let now = db::now_ts();
-    c.query_row(
-        "INSERT INTO snapshots (name, created_at, updated_at) VALUES (?1, ?2, ?2)
-         ON CONFLICT(name) DO UPDATE SET updated_at = snapshots.updated_at
-         RETURNING id",
-        params![name, now],
-        |r| r.get(0),
-    )
-    .map_err(e2s)
-}
-
-pub fn snapshot_rename(c: &Connection, id: i64, name: &str) -> Res<()> {
-    let name = validate_snapshot_name(name)?;
-    // 重名要在界面上说清楚，不能静默改成"名字 (2)"
-    let taken: Option<i64> = c
-        .query_row(
-            "SELECT id FROM snapshots WHERE name = ?1 AND id <> ?2",
-            params![name, id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(e2s)?;
-    if taken.is_some() {
-        return Err(format!("已经有一个叫「{name}」的快照了"));
-    }
-    c.execute(
-        "UPDATE snapshots SET name = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, name, db::now_ts()],
-    )
-    .map_err(e2s)?;
-    Ok(())
-}
-
-pub fn snapshot_delete(c: &Connection, id: i64) -> Res<()> {
-    c.execute("DELETE FROM snapshot_items WHERE snapshot_id = ?1", params![id])
-        .map_err(e2s)?;
-    c.execute("DELETE FROM snapshots WHERE id = ?1", params![id])
-        .map_err(e2s)?;
-    Ok(())
-}
-
-pub fn snapshot_items(c: &Connection, id: i64) -> Res<Vec<crate::snapshot::SnapItem>> {
-    let mut st = c
-        .prepare(
-            "SELECT hash, name, size, w, h, path, lib FROM snapshot_items
-             WHERE snapshot_id = ?1 ORDER BY added_at ASC, name COLLATE NOCASE ASC",
-        )
-        .map_err(e2s)?;
-    let rows = st
-        .query_map(params![id], |r| {
-            Ok(crate::snapshot::SnapItem {
-                hash: r.get(0)?,
-                name: r.get(1)?,
-                size: r.get(2)?,
-                w: r.get(3)?,
-                h: r.get(4)?,
-                path: r.get(5)?,
-                lib: r.get(6)?,
-            })
-        })
-        .map_err(e2s)?;
-    Ok(rows.flatten().collect())
-}
-
-/// 批量塞条目。返回**真正新增**的条数（同一张图重复加入是幂等的）。
-///
-/// 整批一个事务：5000 张的快照原来是 5000 次 autocommit（一次加几千张时秒级且卡全局锁）。
-pub fn snapshot_insert_items(
-    c: &Connection,
-    id: i64,
-    items: &[crate::snapshot::SnapItem],
-) -> Res<usize> {
-    let now = db::now_ts();
-    let tx = c.unchecked_transaction().map_err(e2s)?;
-    let mut n = 0usize;
-    {
-        let mut st = tx
-            .prepare(
-                "INSERT OR IGNORE INTO snapshot_items
-                   (snapshot_id, hash, name, size, w, h, path, lib, added_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )
-            .map_err(e2s)?;
-        for it in items {
-            n += st
-                .execute(params![
-                    id,
-                    it.hash,
-                    it.name,
-                    it.size,
-                    it.w,
-                    it.h,
-                    it.path,
-                    it.lib,
-                    now
-                ])
-                .map_err(e2s)?;
-        }
-    }
-    snapshot_touch(&tx, id)?;
-    tx.commit().map_err(e2s)?;
-    Ok(n)
-}
-
-/// 刷新"最后一次见到的位置"（只影响显示：改名/换库后详情里显示的是新路径）
-pub fn snapshot_touch_item(c: &Connection, id: i64, hash: &str, name: &str, path: &str, lib: &str) -> Res<()> {
-    c.execute(
-        "UPDATE snapshot_items SET name = ?3, path = ?4, lib = ?5
-         WHERE snapshot_id = ?1 AND hash = ?2",
-        params![id, hash, name, path, lib],
-    )
-    .map_err(e2s)?;
-    Ok(())
-}
-
-/// 批量刷新"最后一次见到的位置"（对账时一个快照几千条，逐条 UPDATE 太贵）。
-///
-/// 一个事务写完；失败时整批回滚（这些字段只用于显示，回滚不会影响"找不找得到"）。
-pub fn snapshot_touch_items(
-    c: &Connection,
-    id: i64,
-    updates: &[(String, String, String, String)],
-) -> Res<()> {
-    if updates.is_empty() {
-        return Ok(());
-    }
-    let tx = c.unchecked_transaction().map_err(e2s)?;
-    {
-        let mut st = tx
-            .prepare(
-                "UPDATE snapshot_items SET name = ?3, path = ?4, lib = ?5
-                 WHERE snapshot_id = ?1 AND hash = ?2",
-            )
-            .map_err(e2s)?;
-        for (hash, name, path, lib) in updates {
-            st.execute(params![id, hash, name, path, lib]).map_err(e2s)?;
-        }
-    }
-    snapshot_touch(&tx, id)?;
-    tx.commit().map_err(e2s)?;
-    Ok(())
-}
-
-pub fn snapshot_remove_items(c: &Connection, id: i64, hashes: &[String]) -> Res<usize> {
-    let tx = c.unchecked_transaction().map_err(e2s)?;
-    let mut n = 0usize;
-    {
-        let mut st = tx
-            .prepare("DELETE FROM snapshot_items WHERE snapshot_id = ?1 AND hash = ?2")
-            .map_err(e2s)?;
-        for h in hashes {
-            n += st.execute(params![id, h]).map_err(e2s)?;
-        }
-    }
-    snapshot_touch(&tx, id)?;
-    tx.commit().map_err(e2s)?;
-    Ok(n)
-}
-
-pub fn snapshot_touch(c: &Connection, id: i64) -> Res<()> {
-    c.execute(
-        "UPDATE snapshots SET updated_at = ?2 WHERE id = ?1",
-        params![id, db::now_ts()],
-    )
-    .map_err(e2s)?;
-    Ok(())
-}
-
 /* ------------------------------------------------------------------ 分组 */
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CollRow {
     pub id: i64,
     pub name: String,
-    /// **原始成员数**（含已经被删掉 / 丢失的素材）。界面上的数字由 `App::coll_list`
+    /// **原始成员数**（含已经被删掉 / 丢失的素材）。界面上的数字由 `shelf_resolve::stats`
     /// 用真实存在的素材重算，不直接信这个 —— 见那里的注释。
     pub count: i64,
     pub created_at: i64,
-}
-
-pub fn collections(c: &Connection) -> Res<Vec<CollRow>> {
-    let mut st = c
-        .prepare(
-            "SELECT c.id, c.name, c.created_at,
-                    (SELECT COUNT(*) FROM collection_assets a WHERE a.collection_id = c.id)
-             FROM collections c
-             ORDER BY c.sort, c.created_at, c.id",
-        )
-        .map_err(e2s)?;
-    let rows = st
-        .query_map([], |r| {
-            Ok(CollRow { id: r.get(0)?, name: r.get(1)?, created_at: r.get(2)?, count: r.get(3)? })
-        })
-        .map_err(e2s)?;
-    Ok(rows.flatten().collect())
-}
-
-pub fn validate_coll_name(name: &str) -> Res<String> {
-    let n = name.trim();
-    if n.is_empty() {
-        return Err("分组名不能为空".into());
-    }
-    if n.chars().count() > 60 {
-        return Err("分组名太长了（最多 60 个字）".into());
-    }
-    Ok(n.to_string())
-}
-
-/// 新建分组。**同名直接返回已有的 id**（和快照同一个口径：点两次不该出两个一样的）。
-pub fn coll_create(c: &Connection, name: &str) -> Res<i64> {
-    let name = validate_coll_name(name)?;
-    c.query_row(
-        "INSERT INTO collections (name, created_at) VALUES (?1, ?2)
-         ON CONFLICT(name) DO UPDATE SET name = collections.name
-         RETURNING id",
-        params![name, db::now_ts()],
-        |r| r.get(0),
-    )
-    .map_err(e2s)
-}
-
-pub fn coll_rename(c: &Connection, id: i64, name: &str) -> Res<()> {
-    let name = validate_coll_name(name)?;
-    let taken: Option<i64> = c
-        .query_row(
-            "SELECT id FROM collections WHERE name = ?1 AND id <> ?2",
-            params![name, id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(e2s)?;
-    if taken.is_some() {
-        return Err(format!("已经有一个叫「{name}」的分组了"));
-    }
-    c.execute("UPDATE collections SET name = ?2 WHERE id = ?1", params![id, name])
-        .map_err(e2s)?;
-    Ok(())
-}
-
-/// 删分组：**只删这个分组和它的成员行，素材本身一个都不动**。
-pub fn coll_delete(c: &Connection, id: i64) -> Res<()> {
-    c.execute("DELETE FROM collection_assets WHERE collection_id = ?1", params![id])
-        .map_err(e2s)?;
-    c.execute("DELETE FROM collections WHERE id = ?1", params![id])
-        .map_err(e2s)?;
-    Ok(())
-}
-
-pub fn coll_add(c: &Connection, id: i64, gids: &[i64]) -> Res<usize> {
-    let mut n = 0usize;
-    let now = db::now_ts();
-    {
-        let mut st = c
-            .prepare(
-                "INSERT INTO collection_assets (collection_id, asset_gid, added_at)
-                 VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
-            )
-            .map_err(e2s)?;
-        for g in gids {
-            n += st.execute(params![id, g, now]).map_err(e2s)?;
-        }
-    }
-    Ok(n)
-}
-
-pub fn coll_remove(c: &Connection, id: i64, gids: &[i64]) -> Res<usize> {
-    let mut n = 0usize;
-    {
-        let mut st = c
-            .prepare("DELETE FROM collection_assets WHERE collection_id = ?1 AND asset_gid = ?2")
-            .map_err(e2s)?;
-        for g in gids {
-            n += st.execute(params![id, g]).map_err(e2s)?;
-        }
-    }
-    Ok(n)
-}
-
-pub fn coll_gids(c: &Connection, id: i64) -> Res<Vec<i64>> {
-    let mut st = c
-        .prepare("SELECT asset_gid FROM collection_assets WHERE collection_id = ?1 ORDER BY added_at, asset_gid")
-        .map_err(e2s)?;
-    let rows = st.query_map(params![id], |r| r.get(0)).map_err(e2s)?;
-    Ok(rows.flatten().collect())
-}
-
-/// 这张素材在哪些分组里（详情面板显示"[分组] 客户稿 ×"用）。
-pub fn coll_of(c: &Connection, gid: i64) -> Res<Vec<i64>> {
-    let mut st = c
-        .prepare("SELECT collection_id FROM collection_assets WHERE asset_gid = ?1")
-        .map_err(e2s)?;
-    let rows = st.query_map(params![gid], |r| r.get(0)).map_err(e2s)?;
-    Ok(rows.flatten().collect())
 }
 
 /* ------------------------------------------------------------------ 灵感板摆位 */
@@ -1529,6 +891,87 @@ pub fn board_link_del(c: &Connection, board: &str, lid: i64) -> Res<usize> {
     .map_err(e2s)
 }
 
+/* ------------------------------------------------- 库墓碑（0.8，施工图 §3.2 / 附录 A5） */
+
+/// `lib_tombstones` 的一行。
+///
+/// 字段名用 `lib_id`（而不是表里的 `id`）：这是给**上层**用的结构，
+/// 叫"库号"比叫"id"更能说明它是 `libs.id` 的旧值，也和 `App` 里其他地方的叫法一致。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tombstone {
+    pub lib_id: i64,
+    pub root: String,
+    pub name: String,
+    pub removed_at: i64,
+}
+
+/// 写一条墓碑：**同一个 `lib_id` 二次移除要更新时间**，不许报主键冲突。
+///
+/// 为什么用 `INSERT OR REPLACE` 而不是 `UPSERT DO UPDATE`：
+/// 前者在"主键冲突"和"`root` 唯一索引冲突"（`ux_tomb_root`）两种情况下都是
+/// "先删旧行再插新行"，正好等于这里的语义 —— 同一个根目录换了个 id 重新登记时，
+/// 旧的那条（已经指不到任何分类成员）本来就该消失，留着只会让占位卡说出错误的库号。
+///
+/// `name` 空串时按根目录名兜底（调用方偷懒只给 root 也能有一条能看的墓碑）。
+pub fn put_tombstone(c: &Connection, lib_id: i64, root: &str, name: &str, ts: i64) -> Res<()> {
+    let name = if name.trim().is_empty() {
+        std::path::Path::new(root)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    } else {
+        name.trim().to_string()
+    };
+    c.execute(
+        "INSERT OR REPLACE INTO lib_tombstones (id, root, name, removed_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![lib_id, root, name, ts],
+    )
+    .map_err(e2s)?;
+    Ok(())
+}
+
+/// 全部墓碑（按 `removed_at` 升序，最老的在前 —— 清理逻辑天然按这个顺序挑）。
+pub fn tombstones(c: &Connection) -> Res<Vec<Tombstone>> {
+    let mut st = c
+        .prepare(
+            "SELECT id, root, name, removed_at FROM lib_tombstones \
+              ORDER BY removed_at, id",
+        )
+        .map_err(e2s)?;
+    let rows = st
+        .query_map([], |r| {
+            Ok(Tombstone {
+                lib_id: r.get(0)?,
+                root: r.get(1)?,
+                name: r.get(2)?,
+                removed_at: r.get(3)?,
+            })
+        })
+        .map_err(e2s)?;
+    let mut out: Vec<Tombstone> = Vec::new();
+    for r in rows {
+        out.push(r.map_err(e2s)?);
+    }
+    Ok(out)
+}
+
+/// 某个库号"已经移除了多久"（秒）。
+///
+/// `None` = 没有墓碑（这个库没被移除过 / 是新库）—— **不能返回 0**：
+/// 0 在闸门判断里等价于"刚刚移除"，会把"库还好好的"当成"昨天刚删"。
+pub fn tombstone_age(c: &Connection, lib_id: i64, now: i64) -> Res<Option<i64>> {
+    let removed_at: Option<i64> = c
+        .query_row(
+            "SELECT removed_at FROM lib_tombstones WHERE id = ?1",
+            params![lib_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(e2s)?;
+    Ok(removed_at.map(|ts| (now - ts).max(0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1540,9 +983,14 @@ mod tests {
         d
     }
 
+    /// 库清单的往返 + 颜色白名单。
+    ///
+    /// 0.8 删掉了 `tags` / `tag_groups` / `snapshots` / `coll*` 这一整套（注册库不再有
+    /// 分类表），所以这条测试只剩"库清单"那一半；分类的往返由 `shelf.rs` /
+    /// `shelf_groups.rs` / `shelf_io.rs` 各自的单测覆盖。
     #[test]
-    fn libs_and_tags_roundtrip() {
-        let d = tmp("tags");
+    fn libs_roundtrip_and_color_whitelist() {
+        let d = tmp("libs");
         let c = open(&d.join("index.db")).unwrap();
 
         assert_eq!(lib_count(&c).unwrap(), 0);
@@ -1554,32 +1002,18 @@ mod tests {
         assert_eq!(a, a2);
         assert_eq!(lib_count(&c).unwrap(), 2);
         assert_eq!(lib_roots(&c).unwrap(), vec!["E:/lib-a", "E:/lib-b"]);
+        // `add_lib_at`（迁移路径）给的 id 要能原样落地
+        add_lib_at(&c, 7, "E:/lib-g", "libs/lib-7.db").unwrap();
+        assert!(libs(&c).unwrap().iter().any(|l| l.id == 7 && l.root == "E:/lib-g"));
 
-        // 标签：颜色白名单 + 分组 + 自动规则
-        let id = ensure_tag(&c, "客户稿").unwrap();
+        // 颜色：白名单之外一律拒（存任意字符串会让深浅主题都失控）
         assert!(validate_color(Some("neon")).is_err());
-        set_tag_color(&c, "客户稿", Some(" Blue ")).unwrap();
-        set_tag_group(&c, "客户稿", Some("客户")).unwrap();
-        let rule = AutoRule { ext: vec!["psd".into()], ..Default::default() };
-        set_tag_rule(&c, "客户稿", Some(&rule)).unwrap();
-
-        let meta = tags_meta(&c).unwrap();
-        assert_eq!(meta.len(), 1);
-        assert_eq!(meta[0].id, id);
-        assert_eq!(meta[0].color.as_deref(), Some("blue"));
-        assert_eq!(meta[0].group.as_deref(), Some("客户"));
-        assert!(parse_rule(meta[0].rule.as_deref().unwrap()).unwrap().ext == vec!["psd"]);
-
-        // 空规则 = 清掉（否则筛这个标签会永远 0 结果）
-        set_tag_rule(&c, "客户稿", Some(&AutoRule::default())).unwrap();
-        assert!(tags_meta(&c).unwrap()[0].rule.is_none());
-
-        assert!(validate_tag_name("fmt:jpg").is_err());
-        assert!(validate_tag_name("  ").is_err());
+        assert_eq!(validate_color(Some(" Blue ")).unwrap().as_deref(), Some("blue"));
+        assert_eq!(validate_color(None).unwrap(), None);
 
         // 删库行不碰别的库
         remove_lib_row(&c, "E:/lib-a").unwrap();
-        assert_eq!(lib_roots(&c).unwrap(), vec!["E:/lib-b"]);
+        assert_eq!(lib_roots(&c).unwrap(), vec!["E:/lib-b", "E:/lib-g"]);
 
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1965,6 +1399,64 @@ CREATE TABLE board_ann (
         assert_eq!(rows[0].a_t, Some(0.75));
         assert_eq!(rows[0].b_t, Some(0.1));
         assert_eq!(rows.len(), 1, "改挂不许新增行");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 库墓碑（附录 A5 的时间闸门靠它）：写入 → 读出 → **同一 lib_id 二次移除要更新时间**。
+    #[test]
+    fn tombstone_write_read_and_overwrite() {
+        let d = tmp("tomb");
+        let c = open(&d.join("index.db")).unwrap();
+
+        assert!(tombstones(&c).unwrap().is_empty(), "新库没有墓碑");
+        assert_eq!(
+            tombstone_age(&c, 7, 1_000).unwrap(),
+            None,
+            "没有墓碑必须是 None（不是 0：0 会被当成'刚刚移除'）"
+        );
+
+        // ① 写一条：name 空串时按根目录名兜底
+        put_tombstone(&c, 7, "D:\\素材\\2023", "", 1_000).unwrap();
+        let all = tombstones(&c).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].lib_id, 7);
+        assert_eq!(all[0].root, "D:\\素材\\2023");
+        assert_eq!(all[0].name, "2023", "空名字要兜底成根目录名");
+        assert_eq!(all[0].removed_at, 1_000);
+        assert_eq!(tombstone_age(&c, 7, 1_000 + 86_400).unwrap(), Some(86_400));
+
+        // ② 同一个 lib_id 再移除一次（把库加回来又删掉）→ 更新 removed_at，不许主键冲突
+        put_tombstone(&c, 7, "D:\\素材\\2023", "2023 客户稿", 5_000).unwrap();
+        let all = tombstones(&c).unwrap();
+        assert_eq!(all.len(), 1, "同一个库号只该有一条墓碑");
+        assert_eq!(all[0].removed_at, 5_000, "二次移除必须刷新时间");
+        assert_eq!(all[0].name, "2023 客户稿");
+        assert_eq!(
+            tombstone_age(&c, 7, 5_000 + 10).unwrap(),
+            Some(10),
+            "年龄按最新的 removed_at 算"
+        );
+
+        // ③ 另一个库号是独立一行，排序按 removed_at
+        put_tombstone(&c, 3, "E:\\备份", "备份", 2_000).unwrap();
+        let all = tombstones(&c).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].lib_id, 3, "老的在前");
+        assert_eq!(all[1].lib_id, 7);
+
+        // ④ 同一个根目录换个库号 → 唯一索引保证只有一条（旧的那条已被替换掉）
+        put_tombstone(&c, 9, "D:\\素材\\2023", "2023 客户稿", 6_000).unwrap();
+        let all = tombstones(&c).unwrap();
+        assert_eq!(all.len(), 2, "同一个 root 只留最新那条：{all:?}");
+        assert!(
+            all.iter().any(|t| t.lib_id == 9),
+            "最新登记的那个库号必须在：{all:?}"
+        );
+        assert!(
+            !all.iter().any(|t| t.lib_id == 7),
+            "同 root 的旧库号要被替换掉：{all:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&d);
     }

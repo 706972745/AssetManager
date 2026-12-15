@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { DataRootInfo, Source } from "../types";
+import { fmtCount } from "../types";
 import { Icon } from "./ui";
 import { useDialog } from "./Dialog";
 import { useT } from "../lib/i18n";
@@ -104,10 +105,10 @@ export function DataFolderCard({
             <div className="grow">
               <p>
                 {t("settings.probeImagesBefore")}
-                <b>{probe.images.toLocaleString()}</b>
+                <b>{fmtCount(probe.images)}</b>
                 {t("settings.probeImagesAfter")}
                 {probe.videos > 0
-                  ? t("settings.probeVideos", { count: probe.videos.toLocaleString() })
+                  ? t("settings.probeVideos", { count: fmtCount(probe.videos) })
                   : ""}
                 {t("settings.probeEnd")}
               </p>

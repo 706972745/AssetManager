@@ -61,8 +61,9 @@ pub struct DirNode {
 
 /// 列表查询。cursor 用 keyset 分页（mtime, id）。
 ///
-/// `default` 是必须的：前端只送它认识的字段，后端加的字段（color / tagIds …）
-/// 缺省时按 `Default` 补齐，而不是让整条命令反序列化失败。
+/// `default` 是必须的：前端只送它认识的字段，后端加的字段（color / nameCursor …）
+/// 缺省时按 `Default` 补齐，而不是让整条命令反序列化失败；多送的字段（旧前端还在传
+/// `tag` / `collection` / `snapshot`）由 serde 静默忽略 —— 反序列化不会失败。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AssetQuery {
@@ -75,39 +76,25 @@ pub struct AssetQuery {
     pub sort: Option<String>,
     pub cursor: Option<(i64, i64)>,
     pub limit: Option<i64>,
-    /// 标签筛选：手动标签（`素材` / `参考`）走 asset_tags；
-    /// 自动标签（`fmt:jpg`）按其维度翻译成列条件 —— 两者都在 SQL 里筛，不是取回来再过滤
-    pub tag: Option<String>,
+    /// **说明（0.8）**：这里原来还有 `tag` / `tag_ids` / `tag_rule` / `search_tag_ids`
+    /// 四个字段，随旧分类模型一起删掉了。分类（标签 / 分组 / 快照）现在是全局
+    /// `shelves`，成员在 `index.db` 的 `shelf_items` 里 —— 而本结构交给的是
+    /// **某个库文件**的 `list_assets`，跨库 JOIN 做不到。要"看某个分类"先把 gid
+    /// 取出来，用下面的 `ids`（按库拆好）传下来。
     /// 颜色筛选（T24）：色桶名（red / orange / …）。空 = 不筛
     pub color: Option<String>,
     /// **评分下限**（0.1.11）：Some(n) = 只列 n 星及以上。None = 不筛
     pub min_rating: Option<i32>,
-    /// **后端填的**：手工标签在注册库里的 id（拆库后 asset_tags 存的是 tag_id 不是名字）。
-    /// 前端不送 —— `tag` 里给的是名字，`App::list` 查一次注册库换成 id。
-    pub tag_ids: Option<Vec<i64>>,
-    /// **后端填的**：搜索词命中的标签 id（T28 拆库后不能跨文件 JOIN 注册库的 tags 表，
-    /// 名字 → id 的换算只能在 `App::list` 里做）
-    pub search_tag_ids: Option<Vec<i64>>,
-    /// **后端填的**：这个标签如果是"自动规则标签"（T34），这里是它的规则 JSON。
-    /// 规则标签不物化关联行，筛选时翻译成列条件。
-    pub tag_rule: Option<String>,
     /// **后端填的**：跨库合并分页时，`name_asc` 排序的游标（名字, 库内 id 或 ±调整值）。
     /// 前端不送 —— 它只知道 `(已取条数, 最后一行全局 id)`。
     pub name_cursor: Option<(String, i64)>,
-    /// 分组筛选（分组 id，注册库里的 `collections.id`）。None = 不筛。
-    /// 成员是全局 asset id，`App::list` 按库拆成库内 id 再交给各库查询。
-    pub collection: Option<i64>,
-    /// **快照筛选**（0.1.18）：快照 id。快照记的是内容哈希，`App::list` 先换算成全局 id
-    /// 再按库拆开（口径同 `collection`），所以跨库也能一次查对。
-    /// 换算结果按快照的 `updated_at` 缓存，翻页不会重算。
-    pub snapshot: Option<i64>,
-    /// **后端填的**：这一页只许出现这些库内 id（分组筛选时由 `App::list` 拆出来）。
+    /// **后端填的**：这一页只许出现这些库内 id（跨库成员集合由 `App::list` 按库拆出来）。
     /// 前端不送。
     pub ids: Option<Vec<i64>>,
     /// **后端填的**：这次查询允许扫哪些库（库号，不是库内 id）。
-    /// 前端不送 —— 它只知道"我点的是分组 X / 标签 Y"，不知道该查哪个库。
+    /// 前端不送 —— 它只知道"我点的是哪个分类"，不知道该查哪个库。
     /// 没给时按老口径只查当前库（0.4.5 的隔离），给空数组 = 明确查不到任何库
-    /// （分组所属库被移除时就是这种状态，不能退化成"列全库"）。
+    /// （分类成员的库被移除时就是这种状态，不能退化成"列全库"）。
     pub libs: Option<Vec<i64>>,
 }
 

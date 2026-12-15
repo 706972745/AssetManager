@@ -13,6 +13,7 @@
 //! 跨库的操作（列全部、标签计数、撤销选库）都在这里收口 —— 别让命令层自己拼。
 
 pub mod autotag;
+pub mod carry;
 pub mod clipimg;
 pub mod dataroot;
 pub mod db;
@@ -21,27 +22,39 @@ pub mod exif;
 pub mod file_kind;
 pub mod formats;
 pub mod fsops;
+pub mod hashes;
 pub mod ids;
 pub mod imageinfo;
 pub mod imgops;
 pub mod keywatch;
+pub mod lib_remove;
 pub mod libhome;
 pub mod libicon;
 pub mod libs_migrate;
+pub mod migrate_guard;
 pub mod model;
+pub mod pack;
 pub mod palette;
+pub mod paging;
 pub mod preview;
 pub mod refs;
 pub mod reg;
 pub mod scan;
 pub mod screen;
+pub mod shelf;
+pub mod shelf_detach;
+pub mod shelf_groups;
+pub mod shelf_io;
+pub mod shelf_recount;
+pub mod shelf_reset;
+pub mod shelf_resolve;
+pub mod shelf_rule;
 pub mod shellthumb;
-pub mod snapshot;
 pub mod thumb;
 pub mod trash;
 pub mod watch;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -73,11 +86,26 @@ pub fn default_data_dir() -> PathBuf {
     static CACHED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     CACHED
         .get_or_init(|| {
-            let beside_exe = exe_dir().join("data");
-            if writable(&beside_exe) {
-                return beside_exe;
+            /* 0.8 W4：优先级从"只看 exe 目录"扩成三档（owner：「非必须在 C 盘的数据都不放 C 盘」）：
+               ① `AM_DATA_DIR`（绝对路径、存在且可写 → 用它；测试隔离 / 便携部署）；
+               ② `<exe 所在目录>\data`（默认）；
+               ③ `%LOCALAPPDATA%\AssetManager`（exe 目录不可写才回退，并说清原因）。
+               仲裁那一段是纯函数（`dataroot::pick_default_dir`），便于单测钉死三条分支。 */
+            let env = std::env::var_os(dataroot::ENV_DATA_DIR).map(PathBuf::from);
+            let choice = dataroot::pick_default_dir(
+                env.as_deref(),
+                &exe_dir().join("data"),
+                &legacy_default_data_dir(),
+            );
+            if let Some(note) = &choice.note {
+                eprintln!("[AssetManager] {note}");
             }
-            legacy_default_data_dir()
+            eprintln!(
+                "[AssetManager] 数据目录 = {}（来源 {}）",
+                choice.dir.display(),
+                choice.source.as_str()
+            );
+            choice.dir
         })
         .clone()
 }
@@ -264,9 +292,6 @@ pub struct App {
     /// 当前"打开着"的那个库：侧栏的标签体系按它取（每个库一套标签）。
     /// 切库时由 `set_current_lib` 改；`None` 时退回第一个库。
     pub current: Option<i64>,
-    /// 快照 → 全局 id 的换算缓存：`快照 id → (updated_at, ids)`。
-    /// 列表按快照筛时每翻一页都要这批 id，重算哈希太贵；快照一改（updated_at 变）就作废。
-    snap_ids_cache: std::sync::Mutex<std::collections::HashMap<i64, (i64, Vec<i64>)>>,
     /// **内置库**（软件自己的截图目录）的根路径，由壳层在启动时注入。
     ///
     /// core 不该知道 exe 装在哪 —— 判定规则（同名 `screenshots` + 同级有 exe）
@@ -274,6 +299,44 @@ pub struct App {
     /// 用途只有一个：读标签 / 分组 / 快照时把内置库**合并**进当前库的视图
     /// （owner 2026-11-20：内置库的数据一直在，且与选择的库合并；素材不混）。
     pub builtin_roots: Vec<String>,
+}
+
+/// 0.8 分类数据的访问适配（**纯加法**：旧方法一个都没动）。
+///
+/// 为什么需要这几个方法：新的 `shelf*` 模块一律「连接由调用方借出」——
+/// 它们不自己 `Connection::open`（那样 `foreign_keys` 是**关**的，`ON DELETE CASCADE`
+/// 会静默失效）。所以由 `App` 统一把两处连接借出去：
+///
+/// - 分类本体在注册库 `index.db` → [`App::shelf_db`]（= `self.reg`）；
+/// - 素材在各自的库文件里 → [`App::lib_conn`] / [`App::lib_ids`] / `pub libs`。
+impl App {
+    /// 全局分类库（`index.db`）连接：`shelves` / `shelf_items` / `shelf_groups` 都在这儿。
+    pub fn shelf_db(&self) -> &rusqlite::Connection {
+        &self.reg
+    }
+
+    /// 可变版本（要开事务的写入路径用）。
+    pub fn shelf_db_mut(&mut self) -> &mut rusqlite::Connection {
+        &mut self.reg
+    }
+
+    /// 按库号取已打开的库连接（库被移除 / 没打开 → `None`）。
+    ///
+    /// `None` 正是 `LibGone` 占位的判定依据（施工图 §4.2.1 优先级第 1 条）。
+    pub fn lib_conn(&self, id: i64) -> Option<&rusqlite::Connection> {
+        self.libs.iter().find(|l| l.id == id).map(|l| &l.conn)
+    }
+
+    /// 当前打开着的库号列表（`shelf_resolve` 判断 `LibGone` 用）。
+    pub fn lib_ids(&self) -> Vec<i64> {
+        self.libs.iter().map(|l| l.id).collect()
+    }
+
+    /// 建 0.8 的分类表（幂等）。`App::open_with_cache` 里已经调过一次；
+    /// 单独暴露是为了让测试 / CLI 能在不重开库的前提下补建。
+    pub fn ensure_shelf_schema(&self) -> Result<(), String> {
+        crate::shelf::ensure_schema(&self.reg)
+    }
 }
 
 /// 缓存目录是否真的可写：建得出来、也写得进去才算。
@@ -317,6 +380,11 @@ impl App {
         // 手上这份如果是那种库，先原地拆成一堆库文件，再继续往下走。
         libs_migrate::maybe_migrate(&mut reg, &data_dir)?;
 
+        /* 0.8 的分类数据（`shelves` / `shelf_items` / `shelf_groups`）也住在 `index.db`。
+           这里只是**建表（幂等）**，与注册库里的旧表并存 —— 旧表的删除与切换是后续
+           批次的唯一一处切断点，本批一行旧代码都不动。 */
+        shelf::ensure_schema(&reg)?;
+
         let old_cache = data_dir.join("cache");
         let cache_dir = match cache {
             Some(c) if writable(&c) => c,
@@ -354,25 +422,24 @@ impl App {
             cache_dir,
             thumbs,
             current: None,
-            snap_ids_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             builtin_roots: Vec::new(),
         };
         /* 老库文件还在数据目录里飘着 → 搬到各自库根的 `.AssetManager/lib.db`。
            必须在 reload 之前做：搬完注册行里记的路径才是新位置。 */
         app.migrate_libs_into_home();
         app.reload_libs();
-        app.seed_tags_into_existing_libs();
         app.migrate_thumbs_into_libs();
-        app.migrate_snapshots_into_libs();
-        /* 分组从「注册库跨库一份」拆成「每库一份」（0.4.4）。必须排在 reload 之后：
-           拆的时候要知道库里有哪些库、每张素材归谁。 */
-        app.migrate_collections_into_libs();
+        /* 0.8 删掉了三条"把注册库的分类拆进各库"的迁移（`seed_tags_into_existing_libs` /
+           `migrate_snapshots_into_libs` / `migrate_collections_into_libs`）：
+           分类不再按库拆，只有 `index.db` 的 `shelves` 一份 —— 没有东西要搬，
+           而这三次迁移各自都要扫全表，启动路径上白花时间。 */
         app.current = app.libs.first().map(|l| l.id);
 
         /* 清掉历史遗留的空壳（0.4.7，owner 2026-11-20："空的分组/快照/标签就消失，
            当前这个库如果是 0 的，就应该删除"）。宽限 5 分钟：
            "新建分组 → 再拖图进去"是正常流程，建完就被清掉会让人以为没建成功。 */
-        let _ = app.prune_empty_shelves(EMPTY_SHELF_GRACE);
+        /* 0.8：启动时不再扫全库清空壳。清理是**显式动作**
+           （`am_shelf_prune_empty`，默认 dry-run），启动路径上不做破坏性遍历。 */
 
         /* 库文件夹图标：每次启动给所有已登记的库对齐一遍。
            系统清理（比如磁盘清理删了 desktop.ini）、换机、库搬家之后靠这一遍自愈。
@@ -416,6 +483,18 @@ impl App {
     }
 
     /// 按注册库里的清单把每个库文件打开（坏库留证后跳过，不让一个库拖垮启动）。
+    /// 把某个库**从内存里摘掉**（不删登记、不动磁盘）。
+    ///
+    /// 为什么需要它：`lib_remove` 第 ④ 步要把 `lib.db` 搬进回收站，而 Windows 上
+    /// 被自己打开着的文件句柄会让它搬不动（`lib_remove.rs` 头注释里点明的调用前提）。
+    /// 调用方顺序：`unload_lib` → `lib_remove` → `reload_libs`。
+    pub fn unload_lib(&mut self, id: i64) {
+        self.libs.retain(|l| l.id != id);
+        if self.current == Some(id) {
+            self.current = self.libs.first().map(|l| l.id);
+        }
+    }
+
     pub fn reload_libs(&mut self) {
         self.libs.clear();
         let rows = reg::libs(&self.reg).unwrap_or_default();
@@ -448,14 +527,6 @@ impl App {
         Ok(changed)
     }
 
-    /// 当前库（`current` 没设就退第一个）。一个库都没有时返回 None。
-    fn cur_lib(&self) -> Option<&Lib> {
-        self.libs
-            .iter()
-            .find(|l| Some(l.id) == self.current)
-            .or_else(|| self.libs.first())
-    }
-
     fn lib(&self, id: i64) -> Result<&Lib, String> {
         self.libs
             .iter()
@@ -468,44 +539,6 @@ impl App {
         self.builtin_roots = roots;
     }
 
-    fn is_builtin_lib(&self, root: &str) -> bool {
-        let r = norm_path(root);
-        self.builtin_roots.iter().any(|b| norm_path(b) == r)
-    }
-
-    /// **界面能看见的库** = 当前库 + 内置库。
-    ///
-    /// owner 2026-11-20 的口径：内置库（截图）的数据"一直都在"，并且和当前选择的库
-    /// **合并**显示；非内置库之间严格分开。注意这里只用于**元数据**
-    /// （标签 / 标签分组 / 分组 / 快照）—— 素材网格不合并：截图还是切到"截图"才看。
-    fn view_libs(&self) -> Vec<&Lib> {
-        let cur = self.cur_lib().map(|l| l.id);
-        let mut out: Vec<&Lib> = Vec::new();
-        for l in &self.libs {
-            if Some(l.id) == cur || self.is_builtin_lib(&l.root) {
-                out.push(l);
-            }
-        }
-        out
-    }
-
-    /// 读标签体系要扫的连接：**所有库**，当前库排第一。
-    ///
-    /// 为什么不再只扫「当前库 + 内置库」：标签的互通口径是"同名合并"（0.5.7），
-    /// 点开标签时列表会查所有库；计数如果只算两个库，三库场景下就会出现
-    /// "侧栏写 3、点开只有 1"的旧毛病。当前库排第一是为了同名标签的颜色 / 分组
-    /// 以当前库为准 —— 否则切库时标签颜色会跳。
-    /// 一个库都没有时才退注册库（老版本升级的中间态 / 单测里还没有库）。
-    /// bool = 这个连接是不是真实素材库（假的就没有使用数可算）。
-    fn tag_sources(&self) -> Vec<(&rusqlite::Connection, bool)> {
-        if self.libs.is_empty() {
-            return vec![(&self.reg, false)];
-        }
-        let cur = self.cur_lib().map(|l| l.id);
-        let mut libs: Vec<&Lib> = self.libs.iter().filter(|l| Some(l.id) == cur).collect();
-        libs.extend(self.libs.iter().filter(|l| Some(l.id) != cur));
-        libs.into_iter().map(|l| (&l.conn, true)).collect()
-    }
 
     /// 全局 id → 所在库的连接（写元数据 / 出缩略图都走这一句，
     /// 别让上层自己 `libs.iter().find(...)` —— 少一处就能少一处拿错库）
@@ -655,16 +688,8 @@ impl App {
             let _ = libhome::write_marker(&root, id, db::now_ts(), env!("CARGO_PKG_VERSION"));
         }
 
-        /* ⑤ 老版本的标签体系在注册库里 → 第一次接进这个库时复制一份，
-              之后各自独立（用户可以给不同库不同的标签体系）。 */
-        if existing.is_some() {
-            if let Some(l) = self.libs.last() {
-                seed_tags_from_registry(&self.reg, &l.conn);
-            }
-        } else if let Some(l) = self.libs.last() {
-            /* 新库：标记"种子已处理"，免得以后用户清空标签又被老库的标签灌回来 */
-            mark_tags_seeded(&l.conn);
-        }
+        /* ⑤ 0.8：分类只有一份（`index.db` 的 `shelves`），库文件里不再有标签表，
+              所以"把注册库的标签复制进这个库"这一步整段删掉了。 */
         /* 新库（或"移除后又加回来"的那个）：图标立刻生效 */
         self.touch_lib_icon(&root);
         Ok(id)
@@ -812,27 +837,6 @@ impl App {
         }
     }
 
-    /// 0.8.x～0.3.8 的标签体系是**全局一份**、住在注册库里。
-    /// 升级到「每库一套」时，要把那份复制进每个已有库 —— 否则库里的
-    /// `asset_tags.tag_id` 会指向一个不存在的标签（界面上就是"标签没了"）。
-    ///
-    /// 每个库只灌一次（`tags_seeded` 盖章），用户之后删空标签也不会被灌回来。
-    fn seed_tags_into_existing_libs(&mut self) {
-        let reg_has_tags = reg::tags_meta(&self.reg).map(|m| !m.is_empty()).unwrap_or(false);
-        for l in &self.libs {
-            if tags_seeded(&l.conn) {
-                continue;
-            }
-            let own: i64 = l
-                .conn
-                .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))
-                .unwrap_or(0);
-            if own == 0 && reg_has_tags {
-                let _ = copy_tag_rows(&self.reg, &l.conn);
-            }
-            mark_tags_seeded(&l.conn);
-        }
-    }
 
     /// 把所有还住在数据目录里的老库，搬进各自库根的 `.AssetManager/lib.db`。
     ///
@@ -1139,111 +1143,26 @@ impl App {
 
     pub fn list(&self, q: &model::AssetQuery) -> Result<Vec<model::Asset>, String> {
         let mut q = q.clone();
-        /* 标签名 → id 必须**按库**解析（0.3.9 起每个库有自己的 tags 表，
-           同一个名字在不同库里是不同的 id）。这里只留下名字，等下面遍历库时再换算。 */
-        let tag_name: Option<String> = q
-            .tag
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && autotag::parse_filter(s).is_none())
-            .map(|s| s.to_string());
-        /* 注意：`q.tag` 这个**名字**要留着 —— db 层靠它区分
-           「自动标签 / 规则标签 / 手工标签」三条路。只把调用方传进来的
-           id / 规则清掉（那些是注册库时代的全局 id，现在已经没意义了）。 */
-        q.tag_ids = None;
-        q.tag_rule = None;
+        /* 0.8：**这一层不再认识"标签 / 分组 / 快照"**。那三样现在都是 `index.db` 里的
+           `shelves`（同一个模型、同一个解析函数），点开分类要么走
+           `am_shelf_items_page`（分页 + 占位），要么先把 gid 取出来再用 `q.ids`
+           交到这里 —— 一条路，不是三条。所以这里不会再"按库把标签名换成 tag_id"，
+           也不可能出现"同名标签跨库合并"那种分支。
 
-        /* 点开某个「集合」（标签 / 分组 / 快照）= 换一个视图看东西，不是在当前目录上叠条件。
-           所以这三种筛选一旦出现，目录就不再参与查询 —— 否则「截图库的标签」会被
-           当前导入库的 dir_id 锁死，点开就是空的（owner 2026-11-23 报的）。 */
-        let tag_open = q
-            .tag
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        let collection_open = q.collection.is_some();
-        let snapshot_open = q.snapshot.is_some();
-        if tag_open || collection_open || snapshot_open {
+           仍然保留两个"后端填的"字段：
+           - `ids`：这一页只许出现这些库内 id（跨库成员集合按库拆出来的）；
+           - `libs`：这次允许扫哪些库。空数组 = 一个都不查（不许退化成全库）。 */
+        if q.ids.is_some() {
+            // 指定了成员集合 = 换一个视图看东西，目录不再参与查询
             q.dir_id = None;
         }
-
-        // 搜索词里的标签名，同理按库换算
-        let text = q.text.clone().unwrap_or_default();
-        let needle = text.trim().trim_start_matches('#').trim().to_string();
-        q.search_tag_ids = None;
-
-        /* 分组筛选（0.4.4：分组跟着库走）：传进来的是**全局**分组 id，
-           拆出库号直接查那个库 —— 不用再拼全局成员表。 */
-        let coll_ids: Option<std::collections::HashMap<i64, Vec<i64>>> = match q.collection {
-            Some(cid) => {
-                let (lib_id, local) = ungid(cid);
-                let mut m: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
-                match self.lib(lib_id) {
-                    Ok(l) => {
-                        let ids = db::coll_ids(&l.conn, local)?;
-                        if !ids.is_empty() {
-                            m.insert(lib_id, ids);
-                        }
-                    }
-                    /* 库刚被移除：空结果，不能把整库素材都列出来 */
-                    Err(_) => {}
-                }
-                Some(m)
-            }
-            None => None,
-        };
-
-        /* 快照筛选（0.1.18）：条目是**内容哈希**，先换算成全局 id（带缓存），
-           再走与分组完全相同的拆库路径 —— 跨库快照也能一次查对。 */
-        let snap_ids: Option<std::collections::HashMap<i64, Vec<i64>>> = match q.snapshot {
-            Some(sid) => {
-                /* 快照所属库被移除 / 快照刚被删：当"没有可显示的素材"处理。
-                   这里不能 `?`：界面可能还挂着一个失效的筛选，报错只会变成
-                   一串红条，用户真正需要的是空态（"所属库已被移除"）。 */
-                let gids = self.snapshot_gids(sid).unwrap_or_default();
-                let mut m: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
-                for g in gids {
-                    let (lib_id, local) = ungid(g);
-                    m.entry(lib_id).or_default().push(local);
-                }
-                Some(m)
-            }
-            None => None,
-        };
-        q.collection = None; // 往下只认 `ids`，别让 db 层再理解一次分组
-        q.snapshot = None;
-        /* 两个筛选同时给时不叠加（界面是单选），**快照优先** —— 它更"具体"。 */
-        let member_ids = snap_ids.or(coll_ids);
-
-        /* 这次允许扫哪些库：
-           ① 后端显式给了 `libs` → 听它的（分组成员 / 快照哈希的归属库会写进来）；
-           ② 点的是标签 → **所有库按名字合并**（同名标签在每个库各建一份，id 不同）；
-           ③ 都没有 → 只查当前库（0.4.5 的隔离，保住普通浏览的性能与直觉）。
-           空数组是有效值：它表示"这些库都不在了"，必须查 0 条，不能回落成当前库。 */
-        let allowed_libs: Option<Vec<i64>> = match q.libs.take() {
-            Some(ids) => Some(ids),
-            None => match &member_ids {
-                Some(m) => Some(m.keys().copied().collect()),
-                None if tag_open => Some(self.libs.iter().map(|l| l.id).collect()),
-                None => None,
-            },
-        };
+        let allowed_libs: Option<Vec<i64>> = q.libs.take();
 
         if let Some(g) = q.dir_id {
             let (lib_id, local) = ungid(g);
             let l = self.lib(lib_id)?;
             let mut q2 = q.clone();
             q2.dir_id = Some(local);
-            /* 标签 / 搜索词按**这个库**的标签体系换算成 id */
-            let (tids, trule) = lib_tag_lookup(&l.conn, tag_name.as_deref());
-            q2.tag_ids = tids;
-            q2.tag_rule = trule;
-            if !needle.is_empty() {
-                q2.search_tag_ids = Some(lib_tag_ids_matching(&l.conn, &needle));
-            }
-            if let Some(m) = &member_ids {
-                q2.ids = Some(m.get(&lib_id).cloned().unwrap_or_default());
-            }
             if let Some((k, id)) = q2.cursor {
                 q2.cursor = Some((k, ungid(id).1));
             }
@@ -1279,40 +1198,23 @@ impl App {
         };
 
         let mut all: Vec<model::Asset> = Vec::new();
-        /* 合并分页的扫描范围（0.5.7 修正）：
-           - 没有集合筛选 → **当前库**（0.4.5 owner："普通浏览全部都要隔离"）；
-           - 点开分组 → 分组所属库（哪怕当前选的是另一个库）；
-           - 点开标签 → 所有库按名字合并（owner 要的"互通"）；
-           - 点开快照 → 哈希命中的那些库（本来就是跨库数据）。
-           `allowed_libs` 为 Some 时严格按它过滤；`Some(vec![])` 表示一个库都不查。 */
+        /* 合并分页的扫描范围：
+           - 给了 `libs` → 严格按它过滤（跨库成员集合的归属库）；
+           - 否则只查**当前库**（0.4.5 owner："普通浏览全部都要隔离"）；
+           - 没有当前库（启动瞬间还没对齐）才退回全部库，避免列表空白。 */
         let targets: Vec<&Lib> = match &allowed_libs {
             Some(ids) => self.libs.iter().filter(|l| ids.contains(&l.id)).collect(),
             None => match self.current {
                 Some(id) => self.libs.iter().filter(|l| l.id == id).collect(),
-                /* 没有当前库（启动瞬间还没对齐）才退回全部库，避免列表空白。 */
                 None => self.libs.iter().collect(),
             },
         };
         for l in &targets {
             let mut q2 = q.clone();
             q2.dir_id = None;
-            let (tids, trule) = lib_tag_lookup(&l.conn, tag_name.as_deref());
-            q2.tag_ids = tids;
-            q2.tag_rule = trule;
-            if !needle.is_empty() {
-                q2.search_tag_ids = Some(lib_tag_ids_matching(&l.conn, &needle));
-            }
             q2.limit = Some(limit);
             q2.cursor = None;
             q2.name_cursor = None;
-            if let Some(m) = &member_ids {
-                let mine = m.get(&l.id).cloned().unwrap_or_default();
-                // 这个库一张都不在分组/快照里 → 跳过整个库（省一次全表查）
-                if mine.is_empty() {
-                    continue;
-                }
-                q2.ids = Some(mine);
-            }
             if cursor.is_some() {
                 if sort == "name_asc" {
                     if let Some((name, local)) = &name_cursor {
@@ -1525,328 +1427,6 @@ impl App {
 
     /* ---------------------------------------------------------------- 标签 */
 
-    /// 标签体系落在**当前库**自己的连接上（0.3.9 起每库一套）。
-    /// 一个库都没有时退回注册库：老版本升级的中间态 / 单测里还没有库，
-    /// 这时候至少还能把"以前建的标签"列出来，不会一片空白。
-    fn tag_conn(&self) -> &rusqlite::Connection {
-        self.cur_lib().map(|l| &l.conn).unwrap_or(&self.reg)
-    }
-
-    /// 手工标签 + 使用数（**所有库按名字合并**）。
-    ///
-    /// 同名标签在三个库里是三条独立记录（id 空间各自一套），这里按**名字**合计数 ——
-    /// 点开标签时 `App::list` 也是按名字跨库查的，两边口径必须一致（0.5.7）。
-    /// 颜色 / 分组以**当前库**为准（`tag_sources` 把它排第一）—— 否则切库时标签颜色会跳。
-    /// 规则标签（T34）的计数现场算：规则是"活"的，没有可数的关联行。
-    pub fn tags(&self) -> Result<Vec<model::TagCount>, String> {
-        let mut out: Vec<model::TagCount> = Vec::new();
-        let mut at: HashMap<String, usize> = HashMap::new();
-        for (c, real) in self.tag_sources() {
-            let meta = reg::tags_meta(c)?;
-            let mut counts: HashMap<i64, i64> = if real {
-                db::counts_by_tag(c)?.into_iter().collect()
-            } else {
-                HashMap::new()
-            };
-            /* 规则标签的计数**合并成一次扫表**（0.5.14）：原来每条规则一次全表
-               COUNT，条件又多在 size/width 这类无索引列上，10 条规则 = 10 次全扫。 */
-            let mut rules: Vec<(i64, reg::AutoRule)> = Vec::new();
-            for t in &meta {
-                if let Some(rule) = t.rule.as_deref().and_then(reg::parse_rule) {
-                    if real {
-                        rules.push((t.id, rule));
-                    }
-                }
-            }
-            let rule_counts = if rules.is_empty() {
-                HashMap::new()
-            } else {
-                db::count_rules(c, &rules)?
-            };
-            for t in &meta {
-                let has_rule = t.rule.as_deref().and_then(reg::parse_rule).is_some();
-                let n = if has_rule {
-                    rule_counts.get(&t.id).copied().unwrap_or(0)
-                } else {
-                    counts.remove(&t.id).unwrap_or(0)
-                };
-                match at.get(&t.name).copied() {
-                    Some(i) => out[i].count += n,
-                    None => {
-                        at.insert(t.name.clone(), out.len());
-                        out.push(model::TagCount {
-                            name: t.name.clone(),
-                            count: n,
-                            color: t.color.clone(),
-                            group: t.group.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        // 排序口径与 0.5.0 一致：先按分组（未分组最后），组内按命中数降序
-        // 只取「分组名 → 位置」，**不重跑 groups()**（那个会再算一遍 tags_meta + 计数聚合）。
-        let group_rank: HashMap<String, i64> = self.group_rank_map()?;
-        out.sort_by(|a, b| {
-            let ga = a.group.as_ref().and_then(|g| group_rank.get(g)).copied().unwrap_or(i64::MAX);
-            let gb = b.group.as_ref().and_then(|g| group_rank.get(g)).copied().unwrap_or(i64::MAX);
-            ga.cmp(&gb)
-                .then(a.group.cmp(&b.group))
-                .then(b.count.cmp(&a.count))
-                .then(a.name.cmp(&b.name))
-        });
-        Ok(out)
-    }
-
-    /// 「分组名 → 排序位」：只读分组表的名字与顺序，不聚合任何计数。
-    ///
-    /// 合并顺序与 [`Self::groups`] 完全一致（逐个 tag 源、同名取第一次出现的位次），
-    /// 只是不跑 `counts_by_tag` —— `tags()` 排序只需要位置。
-    fn group_rank_map(&self) -> Result<HashMap<String, i64>, String> {
-        let mut out: HashMap<String, i64> = HashMap::new();
-        for (c, _real) in self.tag_sources() {
-            for name in reg::group_names(c)? {
-                let next = out.len() as i64;
-                out.entry(name).or_insert(next);
-            }
-        }
-        Ok(out)
-    }
-
-    /// 自动标签 + 使用数（**所有库按名字合并**：自动标签是从素材列实时聚合的，
-    /// 点开某个自动标签同样跨库查，计数必须跟着列表走，不能只算当前库）。
-    pub fn auto_tags(&self) -> Result<Vec<model::TagCount>, String> {
-        let mut out: Vec<model::TagCount> = Vec::new();
-        let mut at: HashMap<String, usize> = HashMap::new();
-        for (c, real) in self.tag_sources() {
-            if !real {
-                continue;
-            }
-            for t in db::auto_tag_counts(c)? {
-                match at.get(&t.name).copied() {
-                    Some(i) => out[i].count += t.count,
-                    None => {
-                        at.insert(t.name.clone(), out.len());
-                        out.push(t);
-                    }
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// 标签分组（**所有库按分组名求和** —— 侧栏里的标签已经是合并视图，
-    /// 组头写的数字必须等于点开那一组能看到的张数）
-    pub fn groups(&self) -> Result<Vec<model::TagGroup>, String> {
-        let mut out: Vec<model::TagGroup> = Vec::new();
-        let mut at: HashMap<String, usize> = HashMap::new();
-        for (c, real) in self.tag_sources() {
-            let meta = reg::tags_meta(c)?;
-            let counts: HashMap<i64, i64> = if real {
-                db::counts_by_tag(c)?.into_iter().collect()
-            } else {
-                HashMap::new()
-            };
-            for g in reg::groups(c, &meta, &counts)? {
-                match at.get(&g.name).copied() {
-                    Some(i) => {
-                        out[i].count += g.count;
-                        out[i].tags += g.tags;
-                    }
-                    None => {
-                        at.insert(g.name.clone(), out.len());
-                        out.push(model::TagGroup {
-                            name: g.name,
-                            color: g.color,
-                            count: g.count,
-                            tags: g.tags,
-                        });
-                    }
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// 一批素材各自的标签名（`id` 是全局 id）。
-    /// **按每个 id 所属的库取名字**：不同库可以有同名标签，但 id 是各库自己的。
-    pub fn tags_for(&self, ids: &[i64]) -> Result<Vec<(i64, Vec<String>)>, String> {
-        let mut out: Vec<(i64, Vec<String>)> = Vec::new();
-        for (lib_id, locals) in ids::group_by_lib(ids) {
-            let l = self.lib(lib_id)?;
-            let name_of: HashMap<i64, String> =
-                reg::tags_meta(&l.conn)?.into_iter().map(|t| (t.id, t.name)).collect();
-            for (local, tids) in db::tag_ids_for_assets(&l.conn, &locals)? {
-                let names: Vec<String> =
-                    tids.iter().filter_map(|t| name_of.get(t).cloned()).collect();
-                out.push((gid(lib_id, local), names));
-            }
-        }
-        out.sort_by_key(|(id, _)| *id);
-        Ok(out)
-    }
-
-    pub fn tag_assets(&mut self, ids: &[i64], name: &str) -> Result<i64, String> {
-        let name = reg::validate_tag_name(name)?;
-        let mut n = 0;
-        for (lib_id, locals) in ids::group_by_lib(ids) {
-            let l = self.lib(lib_id)?;
-            // 同名标签在各自库里各建一份（标签体系跟着库走）
-            let tag_id = reg::ensure_tag(&l.conn, &name)?;
-            n += db::insert_asset_tags(&l.conn, &locals, tag_id)?;
-        }
-        Ok(n)
-    }
-
-    pub fn untag_assets(&mut self, ids: &[i64], name: &str) -> Result<i64, String> {
-        let mut n = 0;
-        for (lib_id, locals) in ids::group_by_lib(ids) {
-            let l = self.lib(lib_id)?;
-            let Some(tag_id) = reg::tag_id_by_name(&l.conn, name)? else { continue };
-            n += db::delete_asset_tags(&l.conn, &locals, tag_id)?;
-        }
-        Ok(n)
-    }
-
-    /// 详情面板保存：整组替换（按名字给，内部换算成 id）
-    pub fn set_asset_tags(&mut self, g: i64, names: &[String]) -> Result<(), String> {
-        let (lib_id, local) = ungid(g);
-        let l = self.lib(lib_id)?;
-        let mut ids = Vec::new();
-        for n in names {
-            let n = reg::validate_tag_name(n)?;
-            ids.push(reg::ensure_tag(&l.conn, &n)?);
-        }
-        ids.sort();
-        ids.dedup();
-        db::set_asset_tags(&l.conn, local, &ids)?;
-        self.gc_tags()
-    }
-
-    /// 建一个**空标签**（还没有素材挂着它也算数）。
-    ///
-    /// 侧栏「+ 标签」用它：用户的心智是"我先建一个标签，回头再往上挂素材"，
-    /// 而不是"必须先去素材上打一次"。`tags()` 是从 meta 表列出来的，count 可以是 0，
-    /// 所以插一行就能出现在侧栏里。
-    pub fn create_tag(&mut self, name: &str) -> Result<(), String> {
-        let n = reg::validate_tag_name(name)?;
-        reg::ensure_tag(self.tag_conn(), &n).map(|_| ())
-    }
-
-    pub fn set_tag_color(&mut self, name: &str, color: Option<&str>) -> Result<(), String> {
-        reg::set_tag_color(self.tag_conn(), name, color)
-    }
-
-    pub fn set_tag_group(&mut self, name: &str, group: Option<&str>) -> Result<(), String> {
-        reg::set_tag_group(self.tag_conn(), name, group)
-    }
-
-    /// 给标签设自动规则（T34）。**标签不存在就先建出来** —— 用户的心智是
-    /// 「我建一条规则叫『PS 源文件』」，不是「先去打个标签再来设规则」。
-    pub fn set_tag_rule(&mut self, name: &str, rule: Option<&reg::AutoRule>) -> Result<(), String> {
-        let n = reg::validate_tag_name(name)?;
-        let c = self.tag_conn();
-        reg::ensure_tag(c, &n)?;
-        reg::set_tag_rule(c, &n, rule)
-    }
-
-    pub fn tag_rule(&self, name: &str) -> Result<Option<reg::AutoRule>, String> {
-        Ok(reg::tags_meta(self.tag_conn())?
-            .into_iter()
-            .find(|t| t.name == name)
-            .and_then(|t| t.rule.as_deref().and_then(reg::parse_rule)))
-    }
-
-    /// 标签改名（当前库）；新名已存在时**合并**。
-    pub fn rename_tag(&mut self, old: &str, new: &str) -> Result<i64, String> {
-        let new = reg::validate_tag_name(new)?;
-        if old == new {
-            return Ok(0);
-        }
-        let merged = {
-            let c = self.tag_conn();
-            let Some(old_id) = reg::tag_id_by_name(c, old)? else {
-                return Err(format!("没有这个标签：{old}"));
-            };
-            match reg::tag_id_by_name(c, &new)? {
-                None => {
-                    c.execute(
-                        "UPDATE tags SET name = ?1 WHERE id = ?2",
-                        rusqlite::params![new, old_id],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    0
-                }
-                Some(new_id) => {
-                    let n = db::move_tag_refs(c, old_id, new_id)?;
-                    // 合并过去的标签如果自己还有规则，把规则也带过去（不为空才覆盖）
-                    let _ = c.execute(
-                        "UPDATE tags SET auto_rule = COALESCE(auto_rule, (SELECT auto_rule FROM tags WHERE id = ?1)) WHERE id = ?2",
-                        rusqlite::params![old_id, new_id],
-                    );
-                    c.execute("DELETE FROM tags WHERE id = ?1", rusqlite::params![old_id])
-                        .map_err(|e| e.to_string())?;
-                    n
-                }
-            }
-        };
-        self.gc_tags()?;
-        Ok(merged)
-    }
-
-    /// 从**所有库**的素材上移除某标签，返回影响条数（0.5.7）。
-    ///
-    /// 侧栏的标签是按名字合并显示的，删除也必须按名字落到每个库 —— 只删当前库
-    /// 会让用户点完"从所有素材上移除"后，那一行还挂在那里（别的库那份还在）。
-    /// 一个库都没有时退回注册库（老版本升级的中间态）。
-    pub fn delete_tag(&mut self, name: &str) -> Result<i64, String> {
-        if self.libs.is_empty() {
-            let c = &self.reg;
-            let Some(tag_id) = reg::tag_id_by_name(c, name)? else { return Ok(0) };
-            let n = db::delete_tag_refs(c, tag_id)?;
-            c.execute("DELETE FROM tags WHERE id = ?1", rusqlite::params![tag_id])
-                .map_err(|e| e.to_string())?;
-            return Ok(n);
-        }
-        let mut n = 0;
-        for l in &self.libs {
-            let Some(tag_id) = reg::tag_id_by_name(&l.conn, name)? else { continue };
-            n += db::delete_tag_refs(&l.conn, tag_id)?;
-            l.conn
-                .execute("DELETE FROM tags WHERE id = ?1", rusqlite::params![tag_id])
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(n)
-    }
-
-    /// 清掉"一个素材都没打"的标签行（只看当前库 —— 每个库的标签体系是独立的）。
-    /// 什么时候会有：用户把某标签从最后一个素材上摘掉；或者合并后旧标签空了。
-    fn gc_tags(&mut self) -> Result<(), String> {
-        let Some(id) = self.cur_lib().map(|l| l.id) else { return Ok(()) };
-        let l = self.lib(id)?;
-        let used: HashSet<i64> = db::used_tag_ids(&l.conn)?.into_iter().collect();
-        for t in reg::tags_meta(&l.conn)? {
-            if !used.contains(&t.id) && t.rule.is_none() {
-                l.conn
-                    .execute("DELETE FROM tags WHERE id = ?1", rusqlite::params![t.id])
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn group_new(&mut self, name: &str) -> Result<(), String> {
-        reg::group_new(self.tag_conn(), name)
-    }
-    pub fn group_rename(&mut self, old: &str, new: &str) -> Result<(), String> {
-        reg::group_rename(self.tag_conn(), old, new)
-    }
-    pub fn group_set_color(&mut self, name: &str, color: Option<&str>) -> Result<(), String> {
-        reg::group_set_color(self.tag_conn(), name, color)
-    }
-    pub fn group_delete(&mut self, name: &str) -> Result<i64, String> {
-        reg::group_delete(self.tag_conn(), name)
-    }
 
     /// 各色桶的素材数（跨库汇总）
     pub fn color_counts(&self) -> Result<Vec<(String, i64)>, String> {
@@ -1956,7 +1536,10 @@ impl App {
 
     /* ---------------------------------------------------------- 导出 / 复制 */
 
-    /// 用户数据导出（T13）：库根 + 每个素材的"用户层"字段（评分/备注/来源/标签）。
+    /// 用户数据导出（T13）：库根 + 每个素材的"用户层"字段（评分 / 备注 / 来源）。
+    ///
+    /// **0.8 起不含标签**：分类数据（含标签归属）走 `am_shelf_export`（schema 2），
+    /// 那是"一个分类一份清单"，与"整个库的批注"是两件事。
     ///
     /// `only`：**只导这一个库**（0.4.5，owner 2026-11-20："按库导"）。
     /// `None` 保留给命令行与测试（全部库合并一份，界面不再走这条路）。
@@ -1970,17 +1553,12 @@ impl App {
         };
         let mut items: Vec<serde_json::Value> = Vec::new();
         for l in &targets {
-            /* 标签 id 是**每个库自己**的（0.3.9），名字必须按这个库的表换算 */
-            let name_of: HashMap<i64, String> =
-                reg::tags_meta(&l.conn)?.into_iter().map(|t| (t.id, t.name)).collect();
-            let mut tagmap: HashMap<i64, Vec<String>> = HashMap::new();
-            for (aid, tids) in db::all_asset_tags(&l.conn)? {
-                let names: Vec<String> =
-                    tids.iter().filter_map(|t| name_of.get(t).cloned()).collect();
-                tagmap.insert(aid, names);
-            }
+            /* 0.8：用户数据导出**只覆盖"人写在素材上的"三样**（评分 / 备注 / 来源）。
+               标签归属现在是全局 `shelves(kind='tag')` + `index.db` 的 `shelf_items`，
+               与"某个库文件"不在同一个库里，导不出来（见 `export_json`：
+               分类的导出是另一条命令 `am_shelf_export`）。 */
             for row in db::user_rows(&l.conn)? {
-                let (id, dir, name, ext, size, mtime, rating, note, source) = row;
+                let (_id, dir, name, ext, size, mtime, rating, note, source) = row;
                 items.push(serde_json::json!({
                     "lib": l.root,
                     "dir": dir,
@@ -1991,7 +1569,6 @@ impl App {
                     "rating": rating,
                     "note": note,
                     "sourceUrl": source,
-                    "tags": tagmap.get(&id).cloned().unwrap_or_default(),
                 }));
             }
         }
@@ -2000,7 +1577,7 @@ impl App {
             "app": "AssetManager",
             "version": env!("CARGO_PKG_VERSION"),
             "exportedAt": db::now_ts(),
-            "note": "索引可重建；这份文件只保留用户层数据（库根 / 评分 / 备注 / 来源 / 标签）",
+            "note": "索引可重建；这份文件只保留用户层数据（库根 / 评分 / 备注 / 来源）",
             "libs": roots,
             "assets": items,
         });
@@ -2013,9 +1590,10 @@ impl App {
     /// - 库根：按规范化路径（斜杠统一、忽略大小写）比，已有的不动；**目录还在**才登记，
     ///   目录不在就跳过（不给库里塞一个永远打不开的死根）；
     /// - 素材：按「目录 + 文件名」在同一库里点查（`db::asset_id_by_path`，大小写不敏感）。
-    ///   找到就回填**非空**字段：评分（>0）、备注、来源 URL、标签（文件里有 tags 才动）；
+    ///   找到就回填**非空**字段：评分（>0）、备注、来源 URL；
     ///   找不到只计数，绝不新建行（索引归扫描管，导入不越权）；
-    /// - 备注/来源/标签用空串覆盖等于"擦掉用户现在写的东西"，所以空值一律不写。
+    /// - 备注/来源用空串覆盖等于"擦掉用户现在写的东西"，所以空值一律不写。
+    /// - **0.8 起不再还原标签**（文件里的 `tags` 字段能读、但不落库，见 §3.3 的模型变化）。
     ///
     /// 返回的计数给界面拼提示用：`libs_added` 新加了几个库、`assets_updated` 回填了几张、
     /// `assets_unknown` 有几条在索引里找不到（多半是重扫前的旧路径）。
@@ -2063,10 +1641,12 @@ impl App {
             .iter()
             .map(|l| (norm_path(&l.root), l.id))
             .collect();
-        /* 每个库一份「标签名 → tag_id」：标签本体在注册库，id 是库内 id */
-        let mut tag_ids_by_lib: HashMap<i64, HashMap<String, i64>> = HashMap::new();
-        /* lib_id → 待写补丁：(asset_id, rating, note, source, tag_ids) */
-        let mut patches: HashMap<i64, Vec<(i64, i32, String, String, Vec<i64>)>> = HashMap::new();
+        /* lib_id → 待写补丁：(asset_id, rating, note, source)
+           0.8 起这里**不再带标签**：标签是全局 `shelves(kind='tag')`，
+           成员在 `index.db` 的 `shelf_items`，不属于"某个库文件"。
+           备份文件里的 `tags` 字段仍然读得进来（不报错），但不再还原 ——
+           这是 0.8 的已知缺口（`ready.md` 的 not_run：旧标签数据不迁移）。 */
+        let mut patches: HashMap<i64, Vec<(i64, i32, String, String)>> = HashMap::new();
 
         for a in &assets {
             let dir = a.get("dir").and_then(|x| x.as_str()).unwrap_or("").trim();
@@ -2088,18 +1668,6 @@ impl App {
             let rating = a.get("rating").and_then(|x| x.as_i64()).unwrap_or(0).clamp(0, 5) as i32;
             let note = a.get("note").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
             let src = a.get("sourceUrl").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-            let tag_names: Vec<String> = a
-                .get("tags")
-                .and_then(|x| x.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|t| t.as_str())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-
             let aid = {
                 let l = self.lib(lib_id)?;
                 db::asset_id_by_path(&l.conn, &full)?
@@ -2109,29 +1677,10 @@ impl App {
                 continue;
             };
 
-            /* 标签名 → id：同库同名只建一次；非法名字跳过（别让一条脏数据废掉整份导入） */
-            let mut tag_ids: Vec<i64> = Vec::new();
-            {
-                let l = self.lib(lib_id)?;
-                let cache = tag_ids_by_lib.entry(lib_id).or_default();
-                for t in &tag_names {
-                    if let Some(&id) = cache.get(t) {
-                        tag_ids.push(id);
-                        continue;
-                    }
-                    let Ok(ok) = reg::validate_tag_name(t) else { continue };
-                    if let Ok(id) = reg::ensure_tag(&l.conn, &ok) {
-                        cache.insert(t.clone(), id);
-                        tag_ids.push(id);
-                    }
-                }
-            }
-            tag_ids.sort_unstable();
-            tag_ids.dedup();
-            patches.entry(lib_id).or_default().push((aid, rating, note, src, tag_ids));
+            patches.entry(lib_id).or_default().push((aid, rating, note, src));
         }
 
-        /* ③ 逐库一个事务写回：评分 / 备注 / 来源 / 标签（只补非空，空值不擦现有数据） */
+        /* ③ 逐库一个事务写回：评分 / 备注 / 来源（只补非空，空值不擦现有数据） */
         for (lib_id, rows) in patches {
             let l = self.lib(lib_id)?;
             report.assets_updated += db::apply_userdata_batch(&l.conn, &rows)?;
@@ -2175,6 +1724,25 @@ impl App {
         sources: &[PathBuf],
         dest_dir: &Path,
     ) -> Result<ImportFilesReport, String> {
+        let (lib_id, dest) = self.import_target(sources, dest_dir)?;
+        let outcome = fsops::copy_into(sources, dest_dir);
+        let added = self.index_imported(lib_id, &dest, &outcome)?;
+        Ok(ImportFilesReport {
+            copied: outcome.copied,
+            skipped: outcome.skipped,
+            added,
+            failed: outcome.failed,
+        })
+    }
+
+    /// 导入的**前置校验 + 目标定位**（两条导入路径共用，口径必须一模一样）。
+    ///
+    /// 返回 `(库号, 索引里那种写法的目标路径)`。
+    fn import_target(
+        &self,
+        sources: &[PathBuf],
+        dest_dir: &Path,
+    ) -> Result<(i64, String), String> {
         if sources.is_empty() {
             return Err("没有选中要导入的文件".into());
         }
@@ -2185,9 +1753,19 @@ impl App {
         if !dest_dir.is_dir() {
             return Err(format!("目标文件夹不存在：{}", dest_dir.display()));
         }
+        Ok((lib_id, dest))
+    }
 
-        let outcome = fsops::copy_into(sources, dest_dir);
-
+    /// 复制进来的东西**入库**（新建子目录 → 逐层扫描），返回新增素材数。
+    ///
+    /// 从 `import_files` 里原样拆出来（0.8 W4 要接"复制继承分类"，那条路需要同一套入库步骤）。
+    /// 拆的时候一个顺序都没动：先补新目录的索引（父在前），再扫目标 + 所有被写过的目录。
+    fn index_imported(
+        &mut self,
+        lib_id: i64,
+        dest: &str,
+        outcome: &fsops::CopyOutcome,
+    ) -> Result<usize, String> {
         /* 新建的子目录先进索引（父在前：copy_into 自上而下推），
            否则里面的文件会因为父目录没有行而挂不到树上 */
         for d in &outcome.new_dirs {
@@ -2203,7 +1781,7 @@ impl App {
         /* 扫描要用**索引里存的写法**（见 stored_dir_path）：
            调用方给的 `C:/x/y` 和库里的 `C:\x\y` 在 upsert_dir 眼里是两个路径，
            直接用调用方的字符串会多插一行、还挂成树根（侧栏上多一个孤儿目录）。 */
-        let mut scan_dirs: Vec<String> = vec![self.stored_dir_path(lib_id, &dest)?];
+        let mut scan_dirs: Vec<String> = vec![self.stored_dir_path(lib_id, dest)?];
         for d in &outcome.touched {
             let p = d.to_string_lossy().to_string();
             scan_dirs.push(self.stored_dir_path(lib_id, &p)?);
@@ -2221,12 +1799,76 @@ impl App {
         }
         let after = db::count_assets(&self.lib(lib_id)?.conn)?;
 
-        Ok(ImportFilesReport {
-            copied: outcome.copied,
-            skipped: outcome.skipped,
-            added: (after - before).max(0) as usize,
-            failed: outcome.failed,
-        })
+        // 为什么"新增数"用前后素材计数差、而不是扫描返回值：`scan_one_dir` 报的是
+        // 「写入行数（含更新）」，重导同一个文件会被算成新增，用户看到的数字就虚高。
+        Ok((after - before).max(0) as usize)
+    }
+
+    /// 导入一批文件，并**让副本继承源的分类归属**（施工图 §4.6.5，0.8 W4）。
+    ///
+    /// 与 [`Self::import_files`] 的差别只有两处：
+    /// 1. 复制走 [`fsops::copy_into_with_policy`]，开关从 `index.db` 的 `meta` 读
+    ///    （`ui.copy_inherits_classification`，**默认开**）；
+    /// 2. 入库之后按 `pairs` 调 [`carry::rebind_copy`] —— 只**新增**副本的归属行，
+    ///    源行一个字节都不动（复制不是移动）。
+    ///
+    /// 为什么不在 `import_files` 里直接改：那条路是 0.4.x 起就有的一号入口
+    /// （拖拽 / 右键 / 命令面板三条 UI 路径都走它），改动它的返回结构会连带
+    /// 动前端类型；而"复制继承"是本批新接的能力，接在新函数上、旧函数保持原样最稳。
+    pub fn import_files_inherit(
+        &mut self,
+        sources: &[PathBuf],
+        dest_dir: &Path,
+    ) -> Result<ImportFilesInherit, String> {
+        let (lib_id, dest) = self.import_target(sources, dest_dir)?;
+        // 抓快照必须在复制**之前**：复制不改源行，但重扫会把"刚复制出来的新行"混进来，
+        // 事后按旧 gid 再读一次纯属多跑一趟。
+        let src_gids = self.gids_of_paths(sources);
+        let carries = if src_gids.is_empty() {
+            Vec::new()
+        } else {
+            carry::capture(&self.reg, self, &src_gids)?
+        };
+        let policy = fsops::copy_policy_from_meta(&self.reg);
+        let ext = fsops::copy_into_with_policy(sources, dest_dir, policy);
+        let added = self.index_imported(lib_id, &dest, &ext.outcome)?;
+        let report = ImportFilesReport {
+            copied: ext.outcome.copied,
+            skipped: ext.outcome.skipped,
+            added,
+            failed: ext.outcome.failed.clone(),
+        };
+        /* 策略关掉 / 源里一张都没归属 → 跳过继承（副本是"白纸一张"，这是那个开关的本意）。 */
+        let inherit = if ext.should_inherit() && !carries.is_empty() {
+            carry::rebind_copy(&self.reg, self, &carries, &ext.outcome.pairs)?
+        } else {
+            carry::RebindReport {
+                carries: carries.len(),
+                ..Default::default()
+            }
+        };
+        Ok(ImportFilesInherit { report, inherit })
+    }
+
+    /// 这些路径里**已经在索引中**的那些素材的全局 id（认不出就跳过）。
+    ///
+    /// 用途只有"复制继承"：库外的文件（绝大多数导入）没有源 gid，因此也没有归属可继承；
+    /// 库内互拷（把一张图复制到另一个文件夹）才需要它。
+    fn gids_of_paths(&self, paths: &[PathBuf]) -> Vec<i64> {
+        let mut out: Vec<i64> = Vec::new();
+        for p in paths {
+            let s = p.to_string_lossy().to_string();
+            let Some(lib_id) = self.lib_for_path(&s) else {
+                continue;
+            };
+            let Some(lib) = self.libs.iter().find(|l| l.id == lib_id) else {
+                continue;
+            };
+            if let Ok(Some(local)) = db::asset_id_by_path(&lib.conn, &s) {
+                out.push(gid(lib_id, local));
+            }
+        }
+        out
     }
 
     /// 打一个资产包（`.F-AssetManager`，0.4.24 起；旧后缀 `.P`）：`manifest.json` + 整个库的原图。
@@ -2250,28 +1892,16 @@ impl App {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| l.root.clone());
 
-        /* 手工标签：自动标签是实时派生的，写进包里等于把"当时的口径"钉死 */
-        let name_of: HashMap<i64, String> = reg::tags_meta(&l.conn)?
-            .into_iter()
-            .map(|t| (t.id, t.name))
-            .collect();
-        let mut manual: HashMap<i64, Vec<String>> = HashMap::new();
-        for (aid, tids) in db::all_asset_tags(&l.conn)? {
-            let names: Vec<String> = tids
-                .iter()
-                .filter_map(|t| name_of.get(t).cloned())
-                .filter(|n| !autotag::is_auto_tag(n))
-                .collect();
-            if !names.is_empty() {
-                manual.insert(aid, names);
-            }
-        }
+        /* 0.8：资产包**不再带标签**。标签是全局 `shelves(kind='tag')`，成员在
+           `index.db` 的 `shelf_items`，与"这个库文件"不在同一个库里，导不出来。
+           清单里的 `tags` 字段仍然存在（`PackItem.tags`，`serde(default)`），
+           现在恒为空数组 —— 分类要带走请用 `am_shelf_export`（schema 2）。 */
 
         let root = norm_keep_case(&l.root);
-        let mut items: Vec<snapshot::PackItem> = Vec::new();
+        let mut items: Vec<pack::PackItem> = Vec::new();
         let mut files: Vec<(PathBuf, String)> = Vec::new();
         let mut skipped = 0usize;
-        for (id, dir, name, size, mtime, w, h, rating, note) in db::pack_rows(&l.conn)? {
+        for (_id, dir, name, size, mtime, w, h, rating, note) in db::pack_rows(&l.conn)? {
             let full = join_path(&dir, &name);
             let p = PathBuf::from(&full);
             if !p.is_file() {
@@ -2282,11 +1912,11 @@ impl App {
                 skipped += 1;
                 continue;
             };
-            items.push(snapshot::PackItem {
+            items.push(pack::PackItem {
                 rel: rel.clone(),
                 rating,
                 note,
-                tags: manual.remove(&id).unwrap_or_default(),
+                tags: Vec::new(),
                 size,
                 mtime,
                 w,
@@ -2297,11 +1927,11 @@ impl App {
         if files.is_empty() {
             return Err("这个素材库里没有能找到原图的素材（文件都不在原位）".into());
         }
-        let manifest = snapshot::PackManifest::new(&lib_name, items);
+        let manifest = pack::PackManifest::new(&lib_name, items);
         let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-        let mut z = snapshot::ZipWriter::create(zip_path)?;
+        let mut z = pack::ZipWriter::create(zip_path)?;
         /* 清单必须是第一个条目：读端只认顶层 manifest.json */
-        z.add_bytes(snapshot::PACK_MANIFEST, text.as_bytes())?;
+        z.add_bytes(pack::PACK_MANIFEST, text.as_bytes())?;
         let n = files.len();
         for (p, rel) in &files {
             z.add_file(p, rel)?;
@@ -2360,21 +1990,7 @@ impl App {
         }
 
         /* ---------- ① 清单：先收集，再决定分包（zip 头里不能回填总数） ---------- */
-        let name_of: HashMap<i64, String> = reg::tags_meta(&l.conn)?
-            .into_iter()
-            .map(|t| (t.id, t.name))
-            .collect();
-        let mut manual: HashMap<i64, Vec<String>> = HashMap::new();
-        for (aid, tids) in db::all_asset_tags(&l.conn)? {
-            let names: Vec<String> = tids
-                .iter()
-                .filter_map(|t| name_of.get(t).cloned())
-                .filter(|n| !autotag::is_auto_tag(n))
-                .collect();
-            if !names.is_empty() {
-                manual.insert(aid, names);
-            }
-        }
+        /* 0.8：整库 zip 的可读清单里也不再有标签（理由同 `export_package`）。 */
 
         struct Plan {
             path: PathBuf,
@@ -2388,7 +2004,7 @@ impl App {
         let mut detail: Vec<serde_json::Value> = Vec::new();
         let rows = db::pack_rows(&l.conn)?;
         let total_rows = rows.len();
-        for (id, dir, name, size, _mtime, w, h, rating, note) in rows {
+        for (_id, dir, name, size, _mtime, w, h, rating, note) in rows {
             let full = join_path(&dir, &name);
             let p = PathBuf::from(&full);
             /* 索引里的 size 可能是旧的，分包要按**磁盘上真实**的大小算，否则分片会悄悄超限 */
@@ -2413,7 +2029,7 @@ impl App {
                     "h": h,
                     "rating": rating,
                     "note": note,
-                    "tags": manual.remove(&id).unwrap_or_default(),
+                    "tags": Vec::<String>::new(),
                 }));
             }
             plan.push(Plan { path: p, rel, size: meta.len() });
@@ -2427,28 +2043,11 @@ impl App {
         } else {
             serde_json::Value::Null
         };
-        let tags_json: Vec<serde_json::Value> = reg::tags_meta(&l.conn)?
-            .into_iter()
-            .map(|t| {
-                serde_json::json!({
-                    "name": t.name,
-                    "color": t.color,
-                    "group": t.group,
-                    "autoRule": t.rule,
-                })
-            })
-            .collect();
-        let snaps_json: Vec<serde_json::Value> = reg::snapshots(&l.conn)?
-            .into_iter()
-            .map(|s| {
-                serde_json::json!({
-                    "name": s.name,
-                    "count": s.count,
-                    "createdAt": s.created_at,
-                    "updatedAt": s.updated_at,
-                })
-            })
-            .collect();
+        /* 0.8：清单里不再有 `tags` / `snapshots` 两段。
+           它们原来读的是"库文件里的 tags / snapshots"（每库一份的旧模型）；
+           分类现在全局一份、住在 `index.db` 的 `shelves`，所以这两段在这里拿不到，
+           也不该伪造。整库备份的权威副本本来就是 `_AssetManager/index.db`
+           （里面同时有 `shelves` 三张表），人可读清单只列素材与库级数字。 */
         let meta_dir = LIB_META_DIR;
         let has_db = index_db.map(|p| p.is_file()).unwrap_or(false);
         let manifest = serde_json::json!({
@@ -2458,12 +2057,10 @@ impl App {
             "exportedAt": db::now_ts(),
             "lib": { "name": lib_name, "root": l.root },
             "note": "原图按库内相对路径摆放；本目录是软件数据，不属于素材，删掉不影响图片。\
-                     完整元数据（评分/备注/标签/分组/快照）以 index.db 为准。",
+                     完整元数据（评分 / 备注 / 分类）以 index.db 为准。",
             "counts": { "files": plan.len(), "skipped": skipped, "oversized": oversized },
             "metaDir": meta_dir,
             "indexDb": if has_db { serde_json::json!(format!("{meta_dir}/index.db")) } else { serde_json::Value::Null },
-            "tags": tags_json,
-            "snapshots": snaps_json,
             /* null = 素材太多，明细不重复写一遍（index.db 里有全量） */
             "assets": assets_json,
         });
@@ -2490,7 +2087,7 @@ impl App {
             let part_no = parts.len() + 1;
             let name = format!("{stem}-part{part_no}.zip");
             let path = out_dir.join(&name);
-            let mut z = snapshot::ZipWriter::create(&path)?;
+            let mut z = pack::ZipWriter::create(&path)?;
             z.add_bytes(&manifest_name, manifest_text.as_bytes())?;
             if part_no == 1 {
                 if let Some(db) = index_db.filter(|p| p.is_file()) {
@@ -2552,7 +2149,7 @@ impl App {
         text: &str,
         dest_dir: &Path,
     ) -> Result<PackageRestore, String> {
-        let manifest = snapshot::PackManifest::parse(text)?;
+        let manifest = pack::PackManifest::parse(text)?;
         let dest = norm_keep_case(&dest_dir.to_string_lossy());
         let mut out = PackageRestore::default();
         for it in &manifest.items {
@@ -2581,28 +2178,10 @@ impl App {
             if !note.is_empty() && a.note.trim().is_empty() {
                 db::set_note(&l.conn, aid, note)?;
             }
-            if !it.tags.is_empty() {
-                let existing: Vec<i64> = db::tag_ids_for_assets(&l.conn, &[aid])?
-                    .into_iter()
-                    .flat_map(|(_, v)| v)
-                    .collect();
-                let mut ids = existing.clone();
-                for t in &it.tags {
-                    if let Ok(ok) = reg::validate_tag_name(t) {
-                        if let Ok(id) = reg::ensure_tag(&l.conn, &ok) {
-                            if !ids.contains(&id) {
-                                ids.push(id);
-                            }
-                        }
-                    }
-                }
-                if ids.len() != existing.len() {
-                    ids.sort_unstable();
-                    ids.dedup();
-                    db::set_asset_tags(&l.conn, aid, &ids)?;
-                    out.tagged += 1;
-                }
-            }
+            /* 包里的 `tags`：0.8 不再还原。
+               标签是全局 `shelves(kind='tag')`，成员在 `index.db` 的 `shelf_items`，
+               不在库文件里 —— 拿库内 `aid` 去写"标签关联"这张表已经不存在了。
+               字段保留在清单格式里（`PackItem.tags`，`serde(default)`），读到不报错。 */
         }
         Ok(out)
     }
@@ -3043,8 +2622,7 @@ pub struct ImportReport {
 /// 界面里「导入文件到当前文件夹」的结果。
 #[derive(Clone, Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ImportFilesReport {
-    /// 真正复制进来的文件数
+pub struct ImportFilesReport {    /// 真正复制进来的文件数
     pub copied: usize,
     /// 整条跳过的源（源就在目标里 / 源就是目标本身）
     pub skipped: usize,
@@ -3052,6 +2630,18 @@ pub struct ImportFilesReport {
     pub added: usize,
     /// 失败条目：`(源路径, 人话原因)`
     pub failed: Vec<(String, String)>,
+}
+
+/// 「导入 + 复制继承分类」的结果（[`App::import_files_inherit`]）。
+///
+/// 为什么不直接把 `inherit` 塞进 [`ImportFilesReport`]：那个结构是**前端 IPC 的合同**
+/// （`source.ts` 里按字段解构），加字段就要动前端类型；继承的报告只有后端日志要读，
+/// 所以包一层，命令层取 `report` 原样返回。
+#[derive(Clone, Debug, Default)]
+pub struct ImportFilesInherit {
+    pub report: ImportFilesReport,
+    /// 副本继承了几条归属（`policy` 关掉 / 源没有归属时全 0）
+    pub inherit: carry::RebindReport,
 }
 
 /// 资产包清单回填的结果（评分 / 标签各还原了几张）。
@@ -3062,84 +2652,6 @@ pub struct PackageRestore {
     pub tagged: usize,
 }
 
-/// 一个库的「素材 id → 标签名列表」。整库算一次，供移动搬运复用。
-fn all_tag_names(c: &rusqlite::Connection) -> Result<HashMap<i64, Vec<String>>, String> {
-    let name_of: HashMap<i64, String> =
-        reg::tags_meta(c)?.into_iter().map(|t| (t.id, t.name)).collect();
-    let mut m: HashMap<i64, Vec<String>> = HashMap::new();
-    for (aid, tids) in db::all_asset_tags(c)? {
-        m.insert(
-            aid,
-            tids.iter().filter_map(|t| name_of.get(t).cloned()).collect(),
-        );
-    }
-    Ok(m)
-}
-
-/// 一个库的「素材 id → 分组名列表」。
-fn all_coll_names(c: &rusqlite::Connection) -> Result<HashMap<i64, Vec<String>>, String> {
-    let mut m: HashMap<i64, Vec<String>> = HashMap::new();
-    let mut st = c
-        .prepare(
-            "SELECT ca.asset_id, c.name FROM collection_assets ca
-             JOIN collections c ON c.id = ca.collection_id",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = st
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-        .map_err(|e| e.to_string())?;
-    for row in rows.flatten() {
-        m.entry(row.0).or_default().push(row.1);
-    }
-    Ok(m)
-}
-
-/// 空壳清理的宽限（秒）：刚建出来的标签/分组/快照先留着。
-///
-/// 不做宽限的话，"新建分组 → 拖图进去"这个最正常的流程会在两步之间被清掉：
-/// 用户会看到分组刚出现又消失，结论必然是"这功能坏了"。
-pub const EMPTY_SHELF_GRACE: i64 = 300;
-
-/// 一次空壳清理的结果（启动时打日志用）。
-#[derive(Clone, Debug, Default, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PruneStat {
-    pub tags: usize,
-    pub colls: usize,
-    pub snaps: usize,
-}
-
-/// 移动一张素材时要带走的"人写的东西"（0.4.5，见 `App::capture_carry`）。
-///
-/// 存**名字**而不是 id：标签和分组跟着库走，跨库时对方的 id 空间完全是另一套，
-/// 只有名字能对应上。颜色/规则这类定义以目标库已有的为准（不搬"标签本身"）。
-#[derive(Clone, Debug, Default)]
-pub struct AssetCarry {
-    pub from: String,
-    /// 内容哈希（快照条目按它搬）
-    pub hash: Option<String>,
-    pub rating: i64,
-    pub note: String,
-    pub source_url: String,
-    pub tags: Vec<String>,
-    pub colls: Vec<String>,
-}
-
-/// 搬运结果：给界面 toast 说清"带走了多少东西"。
-#[derive(Clone, Debug, Default, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CarryStat {
-    /// 真正搬运成功的素材数
-    pub carried: usize,
-    /// 重建的标签关联条数
-    pub tags: usize,
-    /// 重建的分组成员条数
-    pub colls: usize,
-    /// 迁到目标库的快照条目数
-    pub snaps: usize,
-    /// 目标库没找到对应行（扫描还没跟上）而跳过的
-    pub skipped: usize,
-}
 
 /// 整库 zip 里放软件数据的那个目录名。
 ///
@@ -3200,41 +2712,9 @@ fn cmp_assets(a: &model::Asset, b: &model::Asset, sort: &str) -> std::cmp::Order
     }
 }
 
-/* ------------------------------------------------------------------ 快照
-   一个快照 = 一批图片的「内容指纹清单」。做法和坑都写在 snapshot.rs 头注释里，
-   这里只负责跨库的部分：算哈希、按哈希在三五个库里找回来、把结果对成全局 id。 */
-
-/// 加入快照的结果（界面要分别说清"新加了几张 / 本来就有几张 / 哪几张失败"）
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct SnapshotAdd {
-    pub added: usize,
-    pub total: usize,
-    pub already: usize,
-    pub failed: Vec<String>,
-}
-
-/// 对账后的一条：`gid` 为 None = 这次没找到（**不删条目**，用户可能只是没插硬盘）
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ResolvedItem {
-    pub hash: String,
-    pub name: String,
-    pub gid: Option<i64>,
-    /// 现在能找到的路径（找不到时是快照里记的最后一次路径）
-    pub path: String,
-    pub lib: String,
-    pub size: i64,
-    pub w: Option<i64>,
-    pub h: Option<i64>,
-    /// 用来给 `thumb://` 做缓存失效（文件一改 URL 就变）
-    pub mtime: i64,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct SnapshotResolve {
-    pub items: Vec<ResolvedItem>,
-    pub found: usize,
-    pub missing: usize,
-}
+/* ------------------------------------------------------------------ 灵感板
+   0.8 起板的 key 是 `shelf:<id>`（见施工图 §3.7）；这里只剩"摆位 / 便签 / 关联线"
+   这些**视图记忆**，与分类数据无关（读不到就按瀑布流重排，不报错）。 */
 
 impl App {
     /// 灵感板摆位（0.1.18）：`board` = `tag:<标签>` / `snap:<快照 id>`。
@@ -3362,1044 +2842,17 @@ impl App {
         reg::board_link_del(&self.reg, board, lid)
     }
 
-    /* ---------------- 分组（0.4.4 起每库一份） ----------------
-       分组 = 用户自己攒的「一撮素材」。以前住在注册库、成员是**全局** asset id
-       （一个分组能横跨几个库，切库时纹丝不动）；现在跟着库走，成员是本库 id。
-       与标签的分工：标签是属性（一张图可以有多个），分组是收纳（侧栏点名要看的那一批）。 */
+    /* ---------------- 移动时的归属搬运（0.8） ----------------
+       0.4.5 的 `AssetCarry`（搬"标签名 / 分组名"）已随旧分类模型删除：
+       分类全局一份之后归属就是 `shelf_items` 的一行，搬的是 **gid**，不搬名字。
+       实现在 `carry` 模块（`capture` / `rebind_moved` / `rebind_copy`），由命令层调用；
+       本文件不再有自己的搬运逻辑。 */
 
-    /// 分组清单 + **真实计数**（当前库 + 内置库合并；id 一律换成全局 id 给前端）。
-    ///
-    /// 计数按"素材现在还在不在"重算：库里留着 `missing=1` 的行，
-    /// 直接拿行数当数字，侧栏会显示 12 项、点进去只有 9 张（用户只会说"分组坏了"）。
-    pub fn coll_list(&self) -> Result<Vec<reg::CollRow>, String> {
-        let mut out: Vec<reg::CollRow> = Vec::new();
-        for l in self.view_libs() {
-            for r in db::coll_list(&l.conn)? {
-                let ids = db::coll_ids(&l.conn, r.id)?;
-                let count = self.count_local(&l.conn, &ids)? as i64;
-                out.push(reg::CollRow {
-                    id: gid(l.id, r.id),
-                    name: r.name,
-                    created_at: r.created_at,
-                    count,
-                });
-            }
-        }
-        /* 与单库内部同一口径：建得早的在前 */
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-        Ok(out)
-    }
 
-    /// 一批**库内 id** 里真正还在的素材数
-    fn count_local(&self, c: &rusqlite::Connection, ids: &[i64]) -> Result<usize, String> {
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        let ph = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("SELECT COUNT(*) FROM assets WHERE missing = 0 AND id IN ({ph})");
-        let mut st = c.prepare(&sql).map_err(|e| e.to_string())?;
-        let n: i64 = st
-            .query_row(rusqlite::params_from_iter(ids.iter()), |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        Ok(n as usize)
-    }
-
-    /// 分组 id → (库, 库内 id)。对外一律用全局 id。
-    fn coll_split(&self, id: i64) -> Result<(&Lib, i64), String> {
-        let (lib_id, local) = ungid(id);
-        let l = self.lib(lib_id)?;
-        Ok((l, local))
-    }
-
-    pub fn coll_create(&mut self, name: &str) -> Result<i64, String> {
-        let l = self.cur_lib().ok_or_else(|| "还没有素材库".to_string())?;
-        let local = db::coll_create(&l.conn, name)?;
-        Ok(gid(l.id, local))
-    }
-
-    pub fn coll_rename(&mut self, id: i64, name: &str) -> Result<(), String> {
-        let (l, local) = self.coll_split(id)?;
-        db::coll_rename(&l.conn, local, name)
-    }
-
-    pub fn coll_delete(&mut self, id: i64) -> Result<(), String> {
-        let (l, local) = self.coll_split(id)?;
-        db::coll_delete(&l.conn, local)
-    }
-
-    /// 某个标签下的全部全局 id。
-    ///
-    /// 「把整个标签加进分组 / 加进快照」这类操作要的是**一整批**，不是一屏；
-    /// 分页口径必须和列表一致（keyset + mtime_desc），否则加进去的和看到的不一样。
-    /// 上限 20 万：再大一屏操作本来也不该由界面一次性完成，防止把向量撑到几十兆。
-    pub fn ids_by_tag(&self, tag: &str) -> Result<Vec<i64>, String> {
-        let mut out: Vec<i64> = Vec::new();
-        let mut cursor: Option<(i64, i64)> = None;
-        loop {
-            let q = model::AssetQuery {
-                tag: Some(tag.to_string()),
-                limit: Some(1000),
-                cursor,
-                sort: Some("mtime_desc".into()),
-                ..Default::default()
-            };
-            let rows = self.list(&q)?;
-            if rows.is_empty() {
-                break;
-            }
-            out.extend(rows.iter().map(|r| r.id));
-            if out.len() >= 200_000 {
-                break;
-            }
-            match rows.last() {
-                Some(last) => cursor = Some((last.mtime, last.id)),
-                None => break,
-            }
-        }
-        Ok(out)
-    }
-
-    /// 往分组里放素材。**只接受这个分组所属库的素材** —— 别的库的 id 直接忽略：
-    /// 分组跟着库走之后，"当前库的分组"不该再装进另一库的图（那正是这轮要消掉的混乱）。
-    /// 返回真正新增的条数，界面按它报「加了 N 张」。
-    pub fn coll_add(&mut self, id: i64, ids: &[i64]) -> Result<usize, String> {
-        let (lib_id, coll) = ungid(id);
-        let l = self.lib(lib_id)?;
-        let locals: Vec<i64> = ids
-            .iter()
-            .filter_map(|g| {
-                let (lb, local) = ungid(*g);
-                (lb == lib_id).then_some(local)
-            })
-            .collect();
-        if locals.is_empty() {
-            return Ok(0);
-        }
-        db::coll_add(&l.conn, coll, &locals)
-    }
-
-    pub fn coll_remove(&mut self, id: i64, ids: &[i64]) -> Result<usize, String> {
-        let (lib_id, coll) = ungid(id);
-        let l = self.lib(lib_id)?;
-        let locals: Vec<i64> = ids
-            .iter()
-            .filter_map(|g| {
-                let (lb, local) = ungid(*g);
-                (lb == lib_id).then_some(local)
-            })
-            .collect();
-        if locals.is_empty() {
-            return Ok(0);
-        }
-        db::coll_remove(&l.conn, coll, &locals)
-    }
-
-    /// 这张素材在哪些分组里（详情面板 / 右键菜单用）—— 返回**全局分组 id**
-    pub fn coll_of(&self, asset: i64) -> Result<Vec<i64>, String> {
-        let (lib_id, local) = ungid(asset);
-        let l = self.lib(lib_id)?;
-        Ok(db::coll_of(&l.conn, local)?.into_iter().map(|c| gid(lib_id, c)).collect())
-    }
-
-    /// 清掉**空壳**：没有任何素材关联的标签 / 分组 / 快照（0.4.7）。
-    ///
-    /// owner 2026-11-20："空的分组/快照/标签就消失，不需要显示出来…
-    /// 而当前这个库如果没有的是 0 的，就应该删除。"
-    ///
-    /// 三条边界，都是"不删会出事 / 删错更出事"的地方：
-    /// - **只动当前库自己那份**：别的库有同名条目时互不影响，切过去照样看得到
-    ///   （这正是 owner 说的"换到其他库再显示出来"）；
-    /// - **规则标签不删**：`auto_rule` 是用户配的自动规则，命中数本来就可能是 0，
-    ///   删掉等于把配置弄丢；
-    /// - **宽限内的不删**：新建分组/快照后还没来得及往里放东西时，先留着。
-    pub fn prune_empty_shelves(&self, grace_secs: i64) -> Result<PruneStat, String> {
-        let cutoff = db::now_ts() - grace_secs;
-        let mut st = PruneStat::default();
-        for l in &self.libs {
-            /* ① 标签：没有 asset_tags 关联就是空壳。规则标签不在此列 */
-            let n = l
-                .conn
-                .execute(
-                    "DELETE FROM tags
-                     WHERE created_at < ?1
-                       AND (auto_rule IS NULL OR TRIM(auto_rule) = '')
-                       AND id NOT IN (SELECT tag_id FROM asset_tags)",
-                    rusqlite::params![cutoff],
-                )
-                .map_err(|e| e.to_string())?;
-            st.tags += n;
-
-            /* ② 分组：成员行有 `ON DELETE CASCADE`，素材一删成员行就没了，
-                   所以 `count == 0` 就是真空，不用再判"素材还在不在" */
-            for row in db::coll_list(&l.conn)? {
-                if row.count == 0 && row.created_at < cutoff && db::coll_delete(&l.conn, row.id).is_ok()
-                {
-                    st.colls += 1;
-                }
-            }
-
-            /* ③ 快照：条目数 0 才算空。有条目但图找不到的**不删** ——
-                   那是"书签还在、原图搬走了"，属于用户还要的东西 */
-            for snap in reg::snapshots(&l.conn)? {
-                if snap.count == 0
-                    && snap.created_at < cutoff
-                    && reg::snapshot_delete(&l.conn, snap.id).is_ok()
-                {
-                    st.snaps += 1;
-                }
-            }
-        }
-        Ok(st)
-    }
-
-    /* ---------------- 移动时的用户数据搬运（0.4.5） ----------------
-       为什么必须有这一段：`db::sync_dir` 对"磁盘上不存在的行"是**直接 DELETE**，
-       而 asset_tags 靠外键级联、分组成员也在同一个库的 collection_assets 里。
-       所以文件一换目录（哪怕只是同库换子目录），那条记录带着标签/评分/备注/分组一起消失，
-       目标目录新建出来的行是一张白纸。跨库时更糟：源库删行、目标库建行，两边都不认账。
-
-       做法照"搬运行李"：移动**之前**把要带走的东西抓成 AssetCarry（此时行还在），
-       移动 + 重扫**之后**再按目标路径写回去。抓/写分开是硬约束 ——
-       重扫发生在中间，先抓后写才不会抓到已被删掉的行。
-
-       快照条目按**内容哈希**搬：条目本来就是 hash 身份，不依赖库内 id，
-       所以从源库快照删掉、在目标库同名快照里插一条就能"跟着走"，不会留下找不到的死条目。 */
-
-    /// 移动前抓下来的"人写的东西"（结构体定义在模块级 `AssetCarry`）。
-    ///
-    /// 支持两种入口：**单个文件**，或**整个目录**（拖文件夹跨库时 `FsOps` 的 `pairs`
-    /// 只记顶层目录，里面的图得靠 `db::assets_under` 展开，否则全丢）。
-    pub fn capture_carry(&self, paths: &[String]) -> Result<Vec<AssetCarry>, String> {
-        let mut out = Vec::new();
-        /* 每个库只算一次「素材 → 标签名 / 分组名」：
-           拖 200 张时逐张扫全库标签表就是 200 次全表查询 */
-        let mut tag_cache: HashMap<i64, HashMap<i64, Vec<String>>> = HashMap::new();
-        let mut coll_cache: HashMap<i64, HashMap<i64, Vec<String>>> = HashMap::new();
-
-        for p in paths {
-            let Some(lib_id) = self.lib_for_path(p) else {
-                continue;
-            };
-            let Ok(l) = self.lib(lib_id) else { continue };
-            if !tag_cache.contains_key(&lib_id) {
-                tag_cache.insert(lib_id, all_tag_names(&l.conn)?);
-                coll_cache.insert(lib_id, all_coll_names(&l.conn)?);
-            }
-            let tags = &tag_cache[&lib_id];
-            let colls = &coll_cache[&lib_id];
-
-            /* 目录：整棵子树都要抓 */
-            if Path::new(p).is_dir() {
-                for (aid, full, rating, note, source_url, hash) in db::assets_under(&l.conn, p)? {
-                    out.push(AssetCarry {
-                        from: full,
-                        /* 库里存的是 16 字节原始哈希；快照条目是 32 位十六进制，转一道 */
-                        hash: hash.map(|h| snapshot::hex(&h)),
-                        rating,
-                        note,
-                        source_url,
-                        tags: tags.get(&aid).cloned().unwrap_or_default(),
-                        colls: colls.get(&aid).cloned().unwrap_or_default(),
-                    });
-                }
-                continue;
-            }
-
-            /* 文件：按「目录 + 文件名」点查，和扫描用的键一致（大小写不敏感） */
-            let Some(aid) = db::asset_id_by_path(&l.conn, p)? else {
-                continue;
-            };
-            let Some(a) = db::asset_by_id(&l.conn, aid)? else {
-                continue;
-            };
-            out.push(AssetCarry {
-                from: p.clone(),
-                hash: db::asset_hash(&l.conn, aid)?.map(|h| snapshot::hex(&h)),
-                rating: a.rating as i64,
-                note: a.note,
-                source_url: a.source_url,
-                tags: tags.get(&aid).cloned().unwrap_or_default(),
-                colls: colls.get(&aid).cloned().unwrap_or_default(),
-            });
-        }
-        Ok(out)
-    }
-
-    /// 移动 + 重扫之后：把抓到的数据写进**文件现在所属的库**。
-    ///
-    /// `pairs` 是 `(源绝对路径, 目标绝对路径)`，来自 `FsOps::mv_*` 的真实结果。
-    /// 一个 pair 可能是**文件**，也可能是**目录** —— 后者按前缀 + 相对路径映射到新位置
-    /// （同名改名后的新名字也在 pairs 里，所以按新路径点查一定找得到重扫出来的行）。
-    pub fn apply_carry(
-        &self,
-        carries: &[AssetCarry],
-        pairs: &[(String, String)],
-    ) -> Result<CarryStat, String> {
-        let mut st = CarryStat::default();
-        for (from, to) in pairs {
-            let from_n = norm_path(from);
-            for c in carries {
-                /* 这条 carry 属于这个 pair 吗：同一个文件，或在被移动的目录底下 */
-                let c_n = norm_path(&c.from);
-                let rel = if c_n == from_n {
-                    String::new()
-                } else if c_n.starts_with(&format!("{from_n}\\")) {
-                    c_n[from_n.len()..].to_string()
-                } else {
-                    continue;
-                };
-                let dst_path = format!("{}{}", to.trim_end_matches(['\\', '/']), rel);
-
-                let (Some(src_id), Some(dst_id)) =
-                    (self.lib_for_path(from), self.lib_for_path(&dst_path))
-                else {
-                    continue;
-                };
-                let Ok(dst) = self.lib(dst_id) else { continue };
-                let Some(new_id) = db::asset_id_by_path(&dst.conn, &dst_path)? else {
-                    /* 目标库还没扫到这一行（例如文件刚落地、扫描被跳过）：如实计数，
-                       不硬塞 —— 索引归扫描管，和导入用户数据同一条纪律 */
-                    st.skipped += 1;
-                    continue;
-                };
-
-                /* ① 用户字段：**源里有值才写**。空值不覆盖目标已有内容，
-                      和 `import_userdata` 的口径一致（擦掉用户现在写的东西比漏搬更糟） */
-                if c.rating > 0 {
-                    db::set_rating(&dst.conn, &[new_id], c.rating as i32)?;
-                }
-                if !c.note.is_empty() {
-                    db::set_note(&dst.conn, new_id, &c.note)?;
-                }
-                if !c.source_url.is_empty() {
-                    db::set_source_url(&dst.conn, new_id, &c.source_url)?;
-                }
-
-                /* ② 标签：按名字在目标库重建（同名标签在本库不存在就建一份） */
-                for name in &c.tags {
-                    let tid = reg::ensure_tag(&dst.conn, name)?;
-                    st.tags += db::insert_asset_tags(&dst.conn, &[new_id], tid)? as usize;
-                }
-
-                /* ③ 分组：按名字找，没有就建 —— 用户看到的是"我那张图还在交付组里"。
-                      `coll_create` 同名直接返回已有 id，所以这里不用先查一遍。 */
-                for name in &c.colls {
-                    let cid = db::coll_create(&dst.conn, name)?;
-                    st.colls += db::coll_add(&dst.conn, cid, &[new_id])?;
-                }
-
-                /* ④ 快照条目：按 hash 跟着走 */
-                if let Some(h) = c.hash.as_deref().filter(|h| !h.is_empty()) {
-                    st.snaps += self.carry_snap_items(src_id, dst_id, h, &dst_path)?;
-                }
-                st.carried += 1;
-            }
-        }
-        /* 图搬走之后，源库那些标签/分组/快照可能就空了 —— 顺手清掉，
-           别让用户下次切回来看到一堆 0（owner 2026-11-20 的要求）。 */
-        let _ = self.prune_empty_shelves(EMPTY_SHELF_GRACE);
-        Ok(st)
-    }
-
-    /// 把一个哈希的条目从源库各快照搬到目标库同名快照。
-    ///
-    /// 同库换目录时条目本来就在同一个快照里，只更新"最后见到的位置"，不删不建。
-    fn carry_snap_items(
-        &self,
-        src_id: i64,
-        dst_id: i64,
-        hash: &str,
-        new_path: &str,
-    ) -> Result<usize, String> {
-        let src = self.lib(src_id)?;
-        let dst = self.lib(dst_id)?;
-        let name = Path::new(new_path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let mut n = 0usize;
-
-        for snap in reg::snapshots(&src.conn)? {
-            let items = reg::snapshot_items(&src.conn, snap.id)?;
-            let Some(it) = items.iter().find(|i| i.hash == hash) else {
-                continue;
-            };
-            if src_id == dst_id {
-                reg::snapshot_touch_item(&src.conn, snap.id, hash, &name, new_path, &dst.root)?;
-                n += 1;
-                continue;
-            }
-            /* 跨库：目标库同名快照（没有就建），插一条指向新位置 */
-            let mut moved = it.clone();
-            moved.name = name.clone();
-            moved.path = new_path.to_string();
-            moved.lib = dst.root.clone();
-            let snap_id = reg::snapshot_create(&dst.conn, &snap.name)?;
-            n += reg::snapshot_insert_items(&dst.conn, snap_id, &[moved])?;
-            /* 源库这条要下架：图已经不属于这个库了，留着就会显示"找不到" */
-            reg::snapshot_remove_items(&src.conn, snap.id, &[hash.to_string()])?;
-        }
-        Ok(n)
-    }
-
-    /// 快照 id → (库, 库内 id)。对外一律用**全局 id**（库号 + 库内 id）。
-    fn snap_split(&self, snap: i64) -> Result<(&Lib, i64), String> {
-        let (lib_id, local) = ungid(snap);
-        let l = self.lib(lib_id)?;
-        Ok((l, local))
-    }
-
-    /// 快照清单（**当前库 + 内置库**）。id 换成全局 id，名称冲突不合并 ——
-    /// 两个库可以各自有一份「交付稿」，它们是两个东西。
-    ///
-    /// 0.4.4 起不再"所有库汇总"：非内置库之间严格分开（owner 2026-11-20），
-    /// 否则切库时快照列表纹丝不动，看起来就像数据都混在一起。
-    pub fn snapshot_list(&self) -> Result<Vec<reg::SnapshotRow>, String> {
-        let mut out = Vec::new();
-        for l in self.view_libs() {
-            for mut r in reg::snapshots(&l.conn)? {
-                r.id = gid(l.id, r.id);
-                out.push(r);
-            }
-        }
-        /* 与单库内部同一口径：新建的在前 */
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
-        Ok(out)
-    }
-
-    pub fn snapshot_get(&self, id: i64) -> Result<Option<reg::SnapshotRow>, String> {
-        let (l, local) = self.snap_split(id)?;
-        Ok(reg::snapshot(&l.conn, local)?.map(|mut r| {
-            r.id = id;
-            r
-        }))
-    }
-
-    /// 新建快照：落在**当前库**（侧栏在哪个库，快照就属于哪个库）
-    pub fn snapshot_create(&mut self, name: &str) -> Result<i64, String> {
-        let id = self.cur_lib().map(|l| l.id).ok_or("还没有素材库")?;
-        let l = self.lib(id)?;
-        Ok(gid(id, reg::snapshot_create(&l.conn, name)?))
-    }
-
-    pub fn snapshot_rename(&mut self, id: i64, name: &str) -> Result<(), String> {
-        let (l, local) = self.snap_split(id)?;
-        reg::snapshot_rename(&l.conn, local, name)
-    }
-
-    pub fn snapshot_delete(&mut self, id: i64) -> Result<(), String> {
-        let (l, local) = self.snap_split(id)?;
-        reg::snapshot_delete(&l.conn, local)?;
-        self.snap_ids_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-        Ok(())
-    }
-
-    pub fn snapshot_items(&self, id: i64) -> Result<Vec<snapshot::SnapItem>, String> {
-        let (l, local) = self.snap_split(id)?;
-        reg::snapshot_items(&l.conn, local)
-    }
-
-    /// 快照 → 库里那批素材的**全局 id**（主列表按快照筛选用）。
-    ///
-    /// 换算走 `match_by_hash`（哈希命中优先，没有哈希的同体积候选现算），
-    /// 结果按快照的 `updated_at` 缓存：同一个快照翻页只算一次，
-    /// 快照被改了（加入/删除/对账）`updated_at` 自变，缓存自然作废。
-    pub fn snapshot_gids(&self, snap: i64) -> Result<Vec<i64>, String> {
-        let (l, local) = self.snap_split(snap)?;
-        let row = reg::snapshot(&l.conn, local)?.ok_or_else(|| "这个快照已经不在了".to_string())?;
-        {
-            let g = self.snap_ids_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((ts, ids)) = g.get(&snap) {
-                if *ts == row.updated_at {
-                    return Ok(ids.clone());
-                }
-            }
-        }
-        let mut out: Vec<i64> = Vec::new();
-        for it in reg::snapshot_items(&l.conn, local)? {
-            let Some(hash) = snapshot::unhex(&it.hash) else { continue };
-            if let Some((g, _, _)) = self.match_by_hash(&hash, it.size)? {
-                out.push(g);
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        self.snap_ids_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(snap, (row.updated_at, out.clone()));
-        Ok(out)
-    }
-
-    /// 快照的「记了多少条 / 现在找得回几张」（0.5.7）。
-    ///
-    /// 侧栏的快照行显示的是**记下来的条数**（条目不会因为移动硬盘没插就消失），
-    /// 而点开列表只能显示找得到的素材。两者不等时界面必须明说「有 N 张找不到」，
-    /// 否则用户只会认为"快照坏了"。换算走 `snapshot_gids` 的缓存，打开过快照时零成本。
-    pub fn snapshot_stats(&self, snap: i64) -> Result<model::SnapshotStats, String> {
-        let row = self
-            .snapshot_get(snap)?
-            .ok_or_else(|| "这个快照已经不在了".to_string())?;
-        let found = self.snapshot_gids(snap)?.len() as i64;
-        Ok(model::SnapshotStats {
-            total: row.count,
-            found,
-            missing: (row.count - found).max(0),
-        })
-    }
-
-    /// 合并 / 差集（P2.9）：把 `ids` 里的快照按 `mode` 合成**一份新快照**，原件一条不动。
-    ///
-    /// - `union`（默认）：并集，按哈希去重；
-    /// - `diff`：差集，第一份减去其余各份。
-    ///
-    /// 新快照落在**第一个快照所在的库**（用户是从那个库里点的合并）。
-    /// 返回 `(新快照 id, 条数, 其中新写入的行数)`。重名自动加 ` (2)`，不静默覆盖。
-    pub fn snapshot_combine(
-        &mut self,
-        ids: &[i64],
-        name: &str,
-        mode: &str,
-    ) -> Result<(i64, usize, usize), String> {
-        if ids.is_empty() {
-            return Err("先选一份快照".into());
-        }
-        let (home_lib, _) = self.snap_split(ids[0])?;
-        let home_id = home_lib.id;
-
-        let mut merged: Vec<snapshot::SnapItem> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        if mode == "diff" {
-            let mut drop: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for &other in &ids[1..] {
-                for it in self.snapshot_items(other)? {
-                    drop.insert(it.hash);
-                }
-            }
-            for it in self.snapshot_items(ids[0])? {
-                if !drop.contains(&it.hash) && seen.insert(it.hash.clone()) {
-                    merged.push(it);
-                }
-            }
-        } else {
-            for &id in ids {
-                for it in self.snapshot_items(id)? {
-                    if seen.insert(it.hash.clone()) {
-                        merged.push(it);
-                    }
-                }
-            }
-        }
-        let total = merged.len();
-        /* 重名不覆盖：与导入同一口径，追加 ` (2)`、` (3)`…（只在目标库内判重） */
-        let base = name.trim();
-        let base = if base.is_empty() {
-            if mode == "diff" {
-                "快照差集"
-            } else {
-                "合并快照"
-            }
-        } else {
-            base
-        };
-        let mut final_name = base.to_string();
-        let mut n = 2;
-        while self
-            .snapshot_list()?
-            .iter()
-            .any(|s| lib_of(s.id) == home_id && s.name.eq_ignore_ascii_case(&final_name))
-        {
-            final_name = format!("{base} ({n})");
-            n += 1;
-        }
-        let l = self.lib(home_id)?;
-        let local = reg::snapshot_create(&l.conn, &final_name)?;
-        let added = reg::snapshot_insert_items(&l.conn, local, &merged)?;
-        Ok((gid(home_id, local), total, added))
-    }
-
-    pub fn snapshot_remove(&mut self, id: i64, hashes: &[String]) -> Result<usize, String> {
-        let (l, local) = self.snap_split(id)?;
-        let n = reg::snapshot_remove_items(&l.conn, local, hashes)?;
-        self.snap_ids_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-        Ok(n)
-    }
-
-    /// 按**素材 gid** 从快照里移除（灵感板的 Delete 用）。
-    ///
-    /// 为什么不复用 `snapshot_remove`：它要的是内容哈希，而板上手里只有 gid。
-    /// 让前端先 `snapshot_resolve` 一遍再反查哈希，等于为了删一张图把整份快照
-    /// （几千条）全算一遍 —— 换算放这里，成本只有"这几张"。
-    ///
-    /// 哈希缺失时**现算并写回**，和 `snapshot_add_assets` 同一条路：新入库的行
-    /// `hash_x` 还是 NULL，不现算就匹配不上快照里那条（表现为"删了又回来了"）。
-    /// 哈希算不出来（文件被移走）就跳过 —— 删不掉比删错好。
-    pub fn snapshot_remove_assets(&mut self, id: i64, ids: &[i64]) -> Result<usize, String> {
-        let (home, home_local) = self.snap_split(id)?;
-        let home_id = home.id;
-        if reg::snapshot(&home.conn, home_local)?.is_none() {
-            return Err("这个快照已经不在了".to_string());
-        }
-        let mut hashes: Vec<String> = Vec::with_capacity(ids.len());
-        for &g in ids {
-            let (lib_id, local) = ungid(g);
-            let Some(l) = self.libs.iter().find(|l| l.id == lib_id) else {
-                continue;
-            };
-            let Some(a) = db::asset_by_id(&l.conn, local)? else {
-                continue;
-            };
-            let h = match db::asset_hash(&l.conn, local)? {
-                Some(h) if !h.is_empty() => h,
-                _ => match snapshot::hash_path(Path::new(&a.path)) {
-                    Ok(h) => {
-                        let _ = db::set_hash_only(&l.conn, local, &h);
-                        h
-                    }
-                    Err(_) => continue,
-                },
-            };
-            hashes.push(snapshot::hex(&h));
-        }
-        if hashes.is_empty() {
-            return Ok(0);
-        }
-        let l = self.lib(home_id)?;
-        let n = reg::snapshot_remove_items(&l.conn, home_local, &hashes)?;
-        self.snap_ids_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-        Ok(n)
-    }
-
-    /// 把一批素材加进快照。**身份是文件内容哈希**：算过的直接用，没算过的现算并写回
-    /// `assets.hash_x`（顺手，下次查重也省事）。
-    pub fn snapshot_add_assets(&mut self, snap: i64, ids: &[i64]) -> Result<SnapshotAdd, String> {
-        let (home, home_local) = self.snap_split(snap)?;
-        let home_id = home.id;
-        reg::snapshot(&home.conn, home_local)?
-            .ok_or_else(|| "这个快照已经不在了".to_string())?;
-        let mut items: Vec<snapshot::SnapItem> = Vec::with_capacity(ids.len());
-        let mut failed: Vec<String> = Vec::new();
-
-        for &g in ids {
-            let (lib_id, local) = ungid(g);
-            let Some(l) = self.libs.iter().find(|l| l.id == lib_id) else {
-                failed.push(format!("#{g} 已经不属于任何库了"));
-                continue;
-            };
-            let lib_root = l.root.clone();
-            let a = match db::asset_by_id(&l.conn, local)? {
-                Some(a) => a,
-                None => {
-                    failed.push(format!("#{g} 已经不在了"));
-                    continue;
-                }
-            };
-            let hash = match db::asset_hash(&l.conn, local)? {
-                Some(h) if !h.is_empty() => h,
-                _ => match snapshot::hash_path(Path::new(&a.path)) {
-                    Ok(h) => {
-                        let _ = db::set_hash_only(&l.conn, local, &h);
-                        h
-                    }
-                    Err(e) => {
-                        failed.push(e);
-                        continue;
-                    }
-                },
-            };
-            items.push(snapshot::SnapItem {
-                hash: snapshot::hex(&hash),
-                name: a.name,
-                size: a.size,
-                w: a.width,
-                h: a.height,
-                path: a.path,
-                lib: lib_root,
-            });
-        }
-
-        let total = items.len();
-        let l = self.lib(home_id)?;
-        let added = reg::snapshot_insert_items(&l.conn, home_local, &items)?;
-        /* updated_at 只到秒：同一秒内连加两次时缓存会认成"没变"，所以显式作废 */
-        self.snap_ids_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&snap);
-        Ok(SnapshotAdd { added, total, already: total - added, failed })
-    }
-
-    /// 把某个标签下的**全部**素材加进快照。不移动任何文件，语义等价于"给这批图打书签"。
-    /// 只取**快照所属那个库**的素材 —— 快照是库内资产，不该被别的库的素材灌进来。
-    pub fn snapshot_add_tag(&mut self, snap: i64, tag: &str) -> Result<SnapshotAdd, String> {
-        let tag = tag.trim().to_string();
-        if tag.is_empty() {
-            return Err("没有指定标签".into());
-        }
-        let (home, _) = self.snap_split(snap)?;
-        let home_id = home.id;
-        let mut ids: Vec<i64> = Vec::new();
-        let mut cursor: Option<(i64, i64)> = None;
-        loop {
-            let q = model::AssetQuery {
-                tag: Some(tag.clone()),
-                limit: Some(1000),
-                cursor,
-                sort: Some("mtime_desc".into()),
-                ..Default::default()
-            };
-            let rows = self.list(&q)?;
-            if rows.is_empty() {
-                break;
-            }
-            for r in &rows {
-                if lib_of(r.id) == home_id {
-                    ids.push(r.id);
-                }
-            }
-            match rows.last() {
-                Some(last) => cursor = Some((last.mtime, last.id)),
-                None => break,
-            }
-            if ids.len() > 500_000 {
-                break; // 保险：真到这个量级，用户该改用整库快照了
-            }
-        }
-        self.snapshot_add_assets(snap, &ids)
-    }
-
-    /// 对账：把快照里的每一条**按内容哈希**在库里找回来。
-    ///
-    /// 三条路，按代价从低到高：① 哈希命中（走索引，一条 SQL）；② 同体积候选逐个现算哈希
-    /// （改名 / 新入库的行 `hash_x` 还是 NULL，只能这样）；③ 都不中 = 记为找不到。
-    /// 找到之后**顺手把条目里的路径/名字更新成现在这份**（显示用，不动身份）。
-    pub fn snapshot_resolve(&self, snap: i64) -> Result<SnapshotResolve, String> {
-        let (l, local) = self.snap_split(snap)?;
-        let stored = reg::snapshot_items(&l.conn, local)?;
-        let mut items = Vec::with_capacity(stored.len());
-        let mut found = 0usize;
-        /* 位置刷新的待写队列：几千条快照逐条 UPDATE = 几千次提交，攒到循环末尾一个事务写完。 */
-        let mut touches: Vec<(String, String, String, String)> = Vec::new();
-
-        for it in stored {
-            let Some(hash) = snapshot::unhex(&it.hash) else {
-                items.push(ResolvedItem {
-                    hash: it.hash,
-                    name: it.name,
-                    gid: None,
-                    path: it.path,
-                    lib: it.lib,
-                    size: it.size,
-                    w: it.w,
-                    h: it.h,
-                    mtime: 0,
-                });
-                continue;
-            };
-            match self.match_by_hash(&hash, it.size)? {
-                Some((g, a, lib_root)) => {
-                    found += 1;
-                    // 位置变了就更新（改名 / 换库 / 换目录都走这条）：先攒着，循环末尾一批写
-                    touches.push((it.hash.clone(), a.name.clone(), a.path.clone(), lib_root.clone()));
-                    items.push(ResolvedItem {
-                        hash: it.hash,
-                        name: a.name,
-                        gid: Some(g),
-                        path: a.path,
-                        lib: lib_root,
-                        size: a.size,
-                        w: a.width,
-                        h: a.height,
-                        mtime: a.mtime,
-                    });
-                }
-                None => items.push(ResolvedItem {
-                    hash: it.hash,
-                    name: it.name,
-                    gid: None,
-                    path: it.path,
-                    lib: it.lib,
-                    size: it.size,
-                    w: it.w,
-                    h: it.h,
-                    mtime: 0,
-                }),
-            }
-        }
-
-        /* 位置刷新一个事务写完；失败不影响对账（和原来一样是"尽力更新"）。 */
-        if !touches.is_empty() {
-            let _ = reg::snapshot_touch_items(&l.conn, local, &touches);
-        }
-
-        let missing = items.len() - found;
-        Ok(SnapshotResolve { items, found, missing })
-    }
-
-    /// 按内容哈希在**所有库**里找一张图。命中返回 `(全局 id, 素材, 库根)`。
-    ///
-    /// **刻意保持全局**（0.3.10 起的行为，单测 `snapshot_survives_rename_and_library_move` 守着）：
-    /// 用户把一张图从 A 库挪到 B 库之后，A 库那份快照里那条**还得认得出来**
-    /// —— 哈希身份的意义就在这。它只影响"这一条书签指向谁"，不会把 B 库的
-    /// 标签/分组/快照列进 A 库的侧栏（那三样已经按库分开了）。
-    fn match_by_hash(
-        &self,
-        hash: &[u8],
-        size: i64,
-    ) -> Result<Option<(i64, model::Asset, String)>, String> {
-        // ① 哈希已经在库里（查重算过，或本功能算过）
-        for l in &self.libs {
-            if let Some(&local) = db::ids_by_hash(&l.conn, hash)?.first() {
-                if let Some(mut a) = db::asset_by_id(&l.conn, local)? {
-                    a.dir_id = gid(l.id, a.dir_id);
-                    a.id = gid(l.id, local);
-                    return Ok(Some((a.id, a, l.root.clone())));
-                }
-            }
-        }
-        // ② 刚改名 / 刚入库的行没有哈希：按体积捞候选，真读字节算一遍再比。体积相同的文件很少，
-        //    候选只取 50 个，代价可控。
-        if size <= 0 {
-            return Ok(None);
-        }
-        for l in &self.libs {
-            for (local, known) in db::ids_by_size(&l.conn, size, 50)? {
-                let same = match known {
-                    Some(bytes) => bytes == hash,
-                    None => {
-                        let Some(a) = db::asset_by_id(&l.conn, local)? else { continue };
-                        match snapshot::hash_path(Path::new(&a.path)) {
-                            Ok(bytes) => {
-                                // 顺便补进库：下次快照/查重就不用再算一遍
-                                let _ = db::set_hash_only(&l.conn, local, &bytes);
-                                bytes == hash
-                            }
-                            Err(_) => false,
-                        }
-                    }
-                };
-                if same {
-                    if let Some(mut a) = db::asset_by_id(&l.conn, local)? {
-                        a.dir_id = gid(l.id, a.dir_id);
-                        a.id = gid(l.id, local);
-                        return Ok(Some((a.id, a, l.root.clone())));
-                    }
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// 导出用：把快照记成一份可读的清单（**只有哈希和元数据，不含任何图片字节**）
-    pub fn snapshot_export(&self, id: i64) -> Result<snapshot::SnapFile, String> {
-        let (l, local) = self.snap_split(id)?;
-        let row = reg::snapshot(&l.conn, local)?
-            .ok_or_else(|| "这个快照已经不在了".to_string())?;
-        let items = reg::snapshot_items(&l.conn, local)?;
-        Ok(snapshot::SnapFile::new(&row.name, items))
-    }
-
-    /// 导入：落在**当前库**；重名自动加 ` (2)`，**一条都不丢**
-    /// （解析不了的那条会被跳过并计入跳过量）
-    pub fn snapshot_import(&mut self, text: &str) -> Result<(i64, String, usize, usize), String> {
-        let file = snapshot::SnapFile::parse(text)?;
-        let home = self.cur_lib().map(|l| l.id).ok_or("还没有素材库")?;
-        let mut name = file.name.trim().to_string();
-        let mut n = 2;
-        while self
-            .snapshot_list()?
-            .iter()
-            .any(|s| lib_of(s.id) == home && s.name.eq_ignore_ascii_case(&name))
-        {
-            name = format!("{} ({n})", file.name.trim());
-            n += 1;
-            if n > 999 {
-                return Err("同名快照太多了".into());
-            }
-        }
-        let mut clean: Vec<snapshot::SnapItem> = Vec::new();
-        let total = file.items.len();
-        for mut it in file.items {
-            // 只认 32 位十六进制的哈希；别的一律当坏数据丢掉（宁少不错）
-            it.hash = it.hash.trim().to_ascii_lowercase();
-            if snapshot::unhex(&it.hash).is_none() {
-                continue;
-            }
-            clean.push(it);
-        }
-        let skipped = total - clean.len();
-        let l = self.lib(home)?;
-        let local = reg::snapshot_create(&l.conn, &name)?;
-        let added = reg::snapshot_insert_items(&l.conn, local, &clean)?;
-        Ok((gid(home, local), name, added, skipped))
-    }
-
-    /// 老版本：快照住在注册库、跨库存在。升级时按条目**归属的库**拆成每库一份。
-    ///
-    /// 归属判断：条目里记着 `lib`（当时的库根路径）→ 认这个库；路径对不上
-    /// （库搬过/改名）就用内容哈希在现有库里找；再找不到就留在第一个库
-    /// （宁可挂错位置，也不能把用户记下的书签丢掉）。
-    fn migrate_snapshots_into_libs(&mut self) {
-        let done: Option<String> = self
-            .reg
-            .query_row("SELECT v FROM meta WHERE k='snapshots_split'", [], |r| r.get(0))
-            .ok();
-        if done.as_deref() == Some("1") {
-            return;
-        }
-        if self.libs.is_empty() {
-            return;
-        }
-        let rows = reg::snapshots(&self.reg).unwrap_or_default();
-        for row in rows {
-            let items = reg::snapshot_items(&self.reg, row.id).unwrap_or_default();
-            /* 按库分桶 */
-            let mut buckets: std::collections::BTreeMap<i64, Vec<snapshot::SnapItem>> =
-                std::collections::BTreeMap::new();
-            for it in items {
-                let lib_id = self
-                    .lib_for_path(&it.lib)
-                    .or_else(|| {
-                        snapshot::unhex(&it.hash).and_then(|h| {
-                            self.libs.iter().find_map(|l| {
-                                db::ids_by_hash(&l.conn, &h)
-                                    .ok()
-                                    .filter(|v| !v.is_empty())
-                                    .map(|_| l.id)
-                            })
-                        })
-                    })
-                    .unwrap_or(self.libs[0].id);
-                buckets.entry(lib_id).or_default().push(it);
-            }
-            /* 空快照（建了还没往里加图）：条目分不出库，落到第一个库，
-               不能因为"没有条目"就把它弄丢 */
-            if buckets.is_empty() {
-                buckets.insert(self.libs[0].id, Vec::new());
-            }
-            let mut landed: Vec<i64> = Vec::new();
-            for (lib_id, items) in buckets {
-                let Ok(l) = self.lib(lib_id) else { continue };
-                /* 同名已存在就合并进去（拆库后可能出现两个同名快照） */
-                let local = match reg::snapshot_create(&l.conn, &row.name) {
-                    Ok(id) => id,
-                    Err(_) => continue,
-                };
-                let _ = reg::snapshot_insert_items(&l.conn, local, &items);
-                landed.push(gid(lib_id, local));
-            }
-            /* 看板摆位（`snap:<旧 id>`）只在"整份都落到一个库"时能搬过去 */
-            if landed.len() == 1 {
-                let _ = self.reg.execute(
-                    "UPDATE board_items SET board = ?1 WHERE board = ?2",
-                    rusqlite::params![format!("snap:{}", landed[0]), format!("snap:{}", row.id)],
-                );
-                /* 若将来把这段（或任何一处 `UPDATE ... SET board`）用于**板改名**，
-                   `board_links` 的 `board` 也必须一起改 —— 否则这块板上的关联线
-                   全部失联（线还在库里，但按新板名查不到）。 */
-            }
-        }
-        let _ = self.reg.execute(
-            "INSERT INTO meta (k,v) VALUES ('snapshots_split','1') ON CONFLICT(k) DO UPDATE SET v='1'",
-            [],
-        );
-    }
-
-    /// 0.4.4：分组从「注册库一份、成员是全局 id」拆成「每库一份、成员是本库 id」。
-    ///
-    /// 旧数据里一个分组可能横跨几个库（A 库的图 + B 库的图混在同一组里）。拆法：
-    /// **按成员的库号分桶，每个有成员的库各得一个同名分组**，只装属于自己那一桶的图。
-    /// 一个图都不会丢（只是同名的组会变成两三个），而且切库之后各看各的 —— 这正是
-    /// owner 2026-11-20 要的"整个有关这个库的数据全部切换掉"。
-    ///
-    /// 空分组（建了还没放图）分不出库：落到当前库，不能因为"没有成员"就弄丢。
-    /// 注册库那张老表**原样留着**不删 —— 万一要回退，数据还在。
-    ///
-    /// **每个分组单独盖章**（`coll_split_<id>`），不是一个全局开关：
-    /// 老版本（0.4.3）还在往注册库写分组，用户降级回去新建的那些，下次启动也要能搬过来。
-    /// 全局开关只能搬一次，降级期间新建的会永远丢在注册库里。
-    fn migrate_collections_into_libs(&mut self) {
-        if self.libs.is_empty() {
-            return;
-        }
-        let fallback = self.cur_lib().map(|l| l.id).unwrap_or(self.libs[0].id);
-        let rows = reg::collections(&self.reg).unwrap_or_default();
-        for row in rows {
-            let stamp = format!("coll_split_{}", row.id);
-            let done: Option<String> = self
-                .reg
-                .query_row("SELECT v FROM meta WHERE k=?1", rusqlite::params![&stamp], |r| r.get(0))
-                .ok();
-            if done.as_deref() == Some("1") {
-                continue;
-            }
-            let gids = reg::coll_gids(&self.reg, row.id).unwrap_or_default();
-            let mut buckets: std::collections::BTreeMap<i64, Vec<i64>> =
-                std::collections::BTreeMap::new();
-            for g in gids {
-                let (lib_id, local) = ungid(g);
-                if self.libs.iter().any(|l| l.id == lib_id) {
-                    buckets.entry(lib_id).or_default().push(local);
-                }
-            }
-            if buckets.is_empty() {
-                buckets.insert(fallback, Vec::new());
-            }
-            for (lib_id, locals) in buckets {
-                let Ok(l) = self.lib(lib_id) else { continue };
-                /* 同名已存在就用它（拆库后可能出现两个同名分组，合并成一份） */
-                let Ok(cid) = db::coll_create(&l.conn, &row.name) else { continue };
-                let _ = db::coll_add(&l.conn, cid, &locals);
-            }
-            let _ = self.reg.execute(
-                "INSERT INTO meta (k,v) VALUES (?1,'1') ON CONFLICT(k) DO UPDATE SET v='1'",
-                rusqlite::params![&stamp],
-            );
-        }
-    }
 }
 
 /* ------------------------------------------------------------ 标签：按库解析 */
 
-/// 标签名 → (本库的 tag id 列表, 规则 JSON)。
-///
-/// **库里没有这个标签时必须给 `Some(vec![])`**（= 空结果），不能给 `None` ——
-/// 在 db 层 `None` 表示"根本不过滤"，那样会把整个库的素材都列出来。
-fn lib_tag_lookup(
-    conn: &rusqlite::Connection,
-    name: Option<&str>,
-) -> (Option<Vec<i64>>, Option<String>) {
-    let Some(name) = name else { return (None, None) };
-    match reg::tags_meta(conn) {
-        Ok(meta) => match meta.iter().find(|t| t.name == name) {
-            Some(t) => (Some(vec![t.id]), t.rule.clone()),
-            None => (Some(Vec::new()), None),
-        },
-        Err(_) => (Some(Vec::new()), None),
-    }
-}
-
-/// 搜索词里的标签名模糊匹配 → 本库的 tag id 列表（标签就一屏，内存里 contains 足够）
-fn lib_tag_ids_matching(conn: &rusqlite::Connection, needle: &str) -> Vec<i64> {
-    let n = needle.to_lowercase();
-    reg::tags_meta(conn)
-        .map(|m| {
-            m.iter()
-                .filter(|t| t.name.to_lowercase().contains(&n))
-                .map(|t| t.id)
-                .collect()
-        })
-        .unwrap_or_default()
-}
 
 /* ---------------------------------------------------------------- 库文件搬运 */
 
@@ -4419,72 +2872,6 @@ fn copy_db(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 老版本的标签体系住在注册库里。第一次把一个**已存在**的库接进来时，
-/// 把那份标签/分组复制进库内（id 原样保留 —— `asset_tags.tag_id` 指着它们）。
-///
-/// 只做一次：复制完就在库的 `meta` 里盖个章。否则用户把标签删空之后，
-/// 下次打开又被老数据灌回来（"我删了它怎么又出现了"）。
-fn seed_tags_from_registry(reg: &rusqlite::Connection, lib: &rusqlite::Connection) {
-    if tags_seeded(lib) {
-        return;
-    }
-    let has_own: i64 = lib
-        .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))
-        .unwrap_or(0);
-    if has_own == 0 {
-        let _ = copy_tag_rows(reg, lib);
-    }
-    mark_tags_seeded(lib);
-}
-
-fn copy_tag_rows(from: &rusqlite::Connection, to: &rusqlite::Connection) -> Result<(), String> {
-    let e = |x: rusqlite::Error| x.to_string();
-    let mut st = from
-        .prepare("SELECT id, name, color, sort, created_at FROM tag_groups")
-        .map_err(e)?;
-    let groups: Vec<(i64, String, Option<String>, i64, i64)> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-        .map_err(e)?
-        .flatten()
-        .collect();
-    for (id, name, color, sort, created) in groups {
-        to.execute(
-            "INSERT OR IGNORE INTO tag_groups (id, name, color, sort, created_at) VALUES (?1,?2,?3,?4,?5)",
-            rusqlite::params![id, name, color, sort, created],
-        )
-        .map_err(e)?;
-    }
-    let mut st = from
-        .prepare("SELECT id, name, created_at, color, group_id, auto_rule FROM tags")
-        .map_err(e)?;
-    let tags: Vec<(i64, String, i64, Option<String>, Option<i64>, Option<String>)> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
-        .map_err(e)?
-        .flatten()
-        .collect();
-    for (id, name, created, color, group_id, rule) in tags {
-        to.execute(
-            "INSERT OR IGNORE INTO tags (id, name, created_at, color, group_id, auto_rule)
-             VALUES (?1,?2,?3,?4,?5,?6)",
-            rusqlite::params![id, name, created, color, group_id, rule],
-        )
-        .map_err(e)?;
-    }
-    Ok(())
-}
-
-fn tags_seeded(lib: &rusqlite::Connection) -> bool {
-    lib.query_row("SELECT v FROM meta WHERE k='tags_seeded'", [], |r| r.get::<_, String>(0))
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-}
-
-fn mark_tags_seeded(lib: &rusqlite::Connection) {
-    let _ = lib.execute(
-        "INSERT INTO meta (k,v) VALUES ('tags_seeded','1') ON CONFLICT(k) DO UPDATE SET v='1'",
-        [],
-    );
-}
 
 #[cfg(test)]
 mod tests {
@@ -4617,6 +3004,137 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// **多库 + 筛选 + 排序的一致性**（owner 2026-12-07「各个功能都测一遍」）。
+    ///
+    /// 盯的是三件容易各写一套的事：
+    /// · 四种排序（含 `rating_desc` —— 上面那条跨库分页测试漏了它）在**两个库合并**后
+    ///   翻页完整、不重不漏；
+    /// · 评分下限 / 颜色这两个筛选在多库下不会"只筛到当前库"；
+    /// · 分组 / 标签筛选跨库时只返回它自己那份成员。
+    #[test]
+    fn filters_and_sorts_hold_across_libs() {
+        let d = tmp("multi-filter");
+        let la = d.join("lib-a");
+        let lb = d.join("lib-b");
+        for i in 0..4u8 {
+            img_at(&la.join(format!("a{i}.png")), 12, 12, [200, 10, 10]);
+            img_at(&lb.join(format!("b{i}.png")), 12, 12, [10, 10, 200]);
+        }
+        let mut app = App::open(&d).unwrap();
+        app.scan(&la.to_string_lossy(), |_| {}).unwrap();
+        app.scan(&lb.to_string_lossy(), |_| {}).unwrap();
+        let all = app
+            .list(&model::AssetQuery { limit: Some(50), ..Default::default() })
+            .unwrap();
+        assert_eq!(all.len(), 8, "两个库各 4 张");
+        let a_ids: Vec<i64> = all
+            .iter()
+            .filter(|x| x.path.contains("lib-a"))
+            .map(|x| x.id)
+            .collect();
+        let b_ids: Vec<i64> = all
+            .iter()
+            .filter(|x| x.path.contains("lib-b"))
+            .map(|x| x.id)
+            .collect();
+        assert_eq!((a_ids.len(), b_ids.len()), (4, 4), "两个库的归属不能串");
+
+        /* 评分：a 库全 5 星、b 库全 1 星 */
+        app.set_rating(&a_ids, 5).unwrap();
+        app.set_rating(&b_ids, 1).unwrap();
+        let a_set: std::collections::HashSet<i64> = a_ids.iter().copied().collect();
+
+        /* ① rating_desc 跨库分页：8 条一条不少，且 5 星那批排在前面 */
+        let mut got: Vec<i64> = Vec::new();
+        let mut cursor: Option<(i64, i64)> = None;
+        for _ in 0..10 {
+            let rows = app
+                .list(&model::AssetQuery {
+                    sort: Some("rating_desc".into()),
+                    cursor,
+                    limit: Some(3),
+                    ..Default::default()
+                })
+                .unwrap();
+            if rows.is_empty() {
+                break;
+            }
+            let last = rows.last().unwrap();
+            cursor = Some((last.rating as i64, last.id));
+            got.extend(rows.into_iter().map(|r| r.id));
+        }
+        assert_eq!(got.len(), 8, "rating_desc 翻页必须正好 8 条，实际 {}", got.len());
+        let mut uniq = got.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 8, "rating_desc 不许有重复条目");
+        assert!(
+            got[..4].iter().all(|id| a_set.contains(id)),
+            "5 星的 4 张必须排在最前，实际前四条：{:?}",
+            &got[..4]
+        );
+
+        /* ② 评分下限：只要 5 星 → 正好 a 库那 4 张 */
+        let five = app
+            .list(&model::AssetQuery {
+                min_rating: Some(5),
+                limit: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(five.len(), 4, "5 星筛选必须正好 4 张");
+        assert!(five.iter().all(|x| a_set.contains(&x.id)), "5 星筛选串库了");
+
+        /* ③ 颜色筛选：a 库标 red、b 库标 blue */
+        for id in &a_ids {
+            app.set_palette(*id, "", "red").unwrap();
+        }
+        for id in &b_ids {
+            app.set_palette(*id, "", "blue").unwrap();
+        }
+        let red = app
+            .list(&model::AssetQuery {
+                color: Some("red".into()),
+                limit: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(red.len(), 4, "红色筛选必须正好 4 张");
+        assert!(red.iter().all(|x| a_set.contains(&x.id)), "颜色筛选串库了");
+
+        /* ④ 成员集合筛选（0.8：分组 / 快照 / 标签都是 shelf，走同一条 `ids` 路）：
+           在 a 库放 2 张进一个分类，只能出这 2 张，且不许串到 b 库。 */
+        let sh = crate::shelf::ShelfStore::create(
+            app.shelf_db(),
+            crate::shelf::ShelfKind::Group,
+            "详情页",
+            &crate::shelf::ShelfOpts::default(),
+        )
+        .unwrap();
+        crate::shelf::ShelfStore::add_items(app.shelf_db(), sh, &a_ids[..2]).unwrap();
+        // 界面拿到的是"分类成员按库拆好的 ids + 只许扫这些库"
+        let in_shelf = app
+            .list(&model::AssetQuery {
+                ids: Some(a_ids[..2].iter().map(|g| ungid(*g).1).collect()),
+                libs: Some(vec![lib_of(a_ids[0])]),
+                limit: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(in_shelf.len(), 2, "成员集合筛选必须正好 2 张");
+        assert!(
+            in_shelf.iter().all(|x| a_set.contains(&x.id)),
+            "成员集合筛选串到别的库了"
+        );
+        assert_eq!(
+            crate::shelf::ShelfStore::item_count(app.shelf_db(), sh).unwrap(),
+            2,
+            "成员行数必须与 item_cnt 一致（AC-D07）"
+        );
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// 新建的空文件夹必须立刻出现在目录树里（owner 2026-11-19：建完看不见）。
     #[test]
     fn new_empty_folder_shows_in_tree() {
@@ -4708,84 +3226,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 标签体系**每库一份**（0.3.9）：id / 颜色 / 关联行都是各库自己的。
-    ///
-    /// 0.5.7 起**显示与筛选按名字合并**（owner 2026-11-23："标签要互通"）：
-    /// 侧栏一行、计数是各库之和；点开查所有库。删标签也按名字落到每个库
-    /// （对话框写的就是"从所有素材上移除"，只删当前库会让那一行阴魂不散）。
-    #[test]
-    fn tags_are_stored_per_lib_but_merged_for_view() {
-        let d = tmp("libtag");
-        let a = d.join("lib-a");
-        let b = d.join("lib-b");
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        std::fs::write(a.join("x.png"), b"x").unwrap();
-        std::fs::write(b.join("w.png"), b"w").unwrap();
-
-        let mut app = App::open(&d).unwrap();
-        app.scan(&a.to_string_lossy(), |_| {}).unwrap();
-        app.scan(&b.to_string_lossy(), |_| {}).unwrap();
-        app.set_current_lib(&a.to_string_lossy()).unwrap();
-
-        let all: Vec<model::Asset> = app
-            .list(&model::AssetQuery { recursive: true, limit: Some(10), ..Default::default() })
-            .unwrap();
-        assert_eq!(all.len(), 1, "普通浏览只看当前库");
-        let ia = all.iter().find(|a| a.name == "x.png").unwrap().id;
-        let b_rows = {
-            let l = app.lib(b_id_for(&app, &b)).unwrap();
-            db::list_assets(&l.conn, &model::AssetQuery { limit: Some(10), ..Default::default() })
-                .unwrap()
-        };
-        let ib = gid(b_id_for(&app, &b), b_rows[0].id);
-
-        // 两个库各打一次同名标签（内部各建一份，互不影响）
-        app.tag_assets(&[ia], "跨库标签").unwrap();
-        app.tag_assets(&[ib], "跨库标签").unwrap();
-        app.set_tag_color("跨库标签", Some("teal")).unwrap(); // 落在当前库 A
-
-        // ① 侧栏一行，计数是两库之和；颜色取当前库那份
-        let tags = app.tags().unwrap();
-        assert_eq!(tags.len(), 1);
-        assert_eq!(tags[0].count, 2, "同名标签跨两库合并计数");
-        assert_eq!(tags[0].color.as_deref(), Some("teal"));
-
-        // ② 切到 B 库：计数仍是合并值，颜色跟当前库（B 没设过 = None）
-        let root_b = b.to_string_lossy().to_string();
-        assert!(app.set_current_lib(&root_b).unwrap(), "切库必须报告变化");
-        let tags_b = app.tags().unwrap();
-        assert_eq!(tags_b.len(), 1);
-        assert_eq!(tags_b[0].count, 2);
-        assert_eq!(tags_b[0].color, None, "B 库的标签不该继承 A 库的颜色");
-
-        // ③ 按标签名筛选：**跨所有库合并**（0.5.7，owner 2026-11-23："互通"）
-        let q = model::AssetQuery {
-            recursive: true,
-            tag: Some("跨库标签".into()),
-            limit: Some(10),
-            ..Default::default()
-        };
-        let hit = app.list(&q).unwrap();
-        assert_eq!(hit.len(), 2, "两库同名标签的素材都要出现");
-        assert_eq!(hit.len(), app.tags().unwrap()[0].count as usize, "计数与列表一致");
-
-        // ④ 每素材的标签名（id 要换成全局 id）
-        let per = app.tags_for(&[ia, ib]).unwrap();
-        assert_eq!(per.len(), 2);
-        assert_eq!(per[0].1, vec!["跨库标签".to_string()]);
-
-        // ⑤ 删标签按名字落到所有库：删完那一行才真的消失
-        app.delete_tag("跨库标签").unwrap();
-        assert!(app.tags().unwrap().is_empty(), "两库都删掉了");
-        assert!(app
-            .tags_for(&[ia])
-            .unwrap()
-            .iter()
-            .all(|(_, names)| names.is_empty()));
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
 
     fn b_id_for(app: &App, root: &std::path::Path) -> i64 {
         let want = root.to_string_lossy().to_string();
@@ -4901,44 +3341,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 0.8.x～0.3.8 的标签住在注册库里：升级后要**复制进每个库**，
-    /// 否则 `asset_tags.tag_id` 指向不存在的标签 —— 界面上就是"标签全没了"。
-    #[test]
-    fn global_tags_are_seeded_into_the_library() {
-        let d = tmp("seedtag");
-        let root = d.join("lib");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("a.png"), b"x").unwrap();
-
-        /* 先正常用一次，造出一个带标签的库 */
-        let (lib_id, g) = {
-            let mut app = App::open(&d).unwrap();
-            app.scan(&root.to_string_lossy(), |_| {}).unwrap();
-            let g = app.list(&model::AssetQuery { recursive: true, ..Default::default() }).unwrap()[0].id;
-            app.tag_assets(&[g], "老标签").unwrap();
-            (app.libs[0].id, g)
-        };
-
-        /* 手造"老版本状态"：标签搬回注册库，库里的 tags 表清空 + 去掉已灌标记 */
-        {
-            let conn = crate::db::open(&crate::libhome::db_for(&root.to_string_lossy())).unwrap();
-            conn.execute("DELETE FROM tags", []).unwrap();
-            conn.execute("DELETE FROM meta WHERE k='tags_seeded'", []).unwrap();
-            let reg = crate::reg::open(&d.join("index.db")).unwrap();
-            crate::reg::ensure_tag(&reg, "老标签").unwrap();
-        }
-
-        /* 再打开：必须自动灌回库里，标签名和关联行都对得上 */
-        let app = App::open(&d).unwrap();
-        assert_eq!(app.libs[0].id, lib_id);
-        let tags = app.tags().unwrap();
-        assert_eq!(tags.len(), 1, "老标签必须被灌回库内");
-        assert_eq!(tags[0].name, "老标签");
-        assert_eq!(tags[0].count, 1, "关联行还要能对上（tag_id 必须一致）");
-        assert_eq!(app.tags_for(&[g]).unwrap()[0].1, vec!["老标签".to_string()]);
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
 
     /// 老版本把库文件放在 `<数据目录>/libs/lib-<id>.db`：
     /// 升级后要**自动搬进库目录**，而且一条素材都不许丢。
@@ -4979,184 +3381,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 移除库 → 重新导入同一个文件夹：标签 / 评分 必须还在（这是以前真丢过数据的路径）。
-    #[test]
-    fn reimport_keeps_tags_and_rating() {
-        let d = tmp("reimport");
-        let root = d.join("lib");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("a.png"), b"x").unwrap();
-        let root_s = root.to_string_lossy().to_string();
-
-        let (lib_id, gid) = {
-            let mut app = App::open(&d).unwrap();
-            app.scan(&root_s, |_| {}).unwrap();
-            let g = app.list(&model::AssetQuery { recursive: true, ..Default::default() }).unwrap()[0].id;
-            app.tag_assets(&[g], "客户终稿").unwrap();
-            app.set_rating(&[g], 5).unwrap();
-            app.set_note(g, "改过的第三版").unwrap();
-            let id = app.libs[0].id;
-            /* 用户点了「从素材库移除」 */
-            app.remove_lib(&root_s).unwrap();
-            assert_eq!(app.libs.len(), 0);
-            (id, g)
-        };
-
-        /* 移除只是摘注册：库里的元数据必须原样留着 */
-        assert!(crate::libhome::db_for(&root_s).is_file());
-
-        /* 重新导入同一个文件夹 */
-        let mut app = App::open(&d).unwrap();
-        app.scan(&root_s, |_| {}).unwrap();
-        assert_eq!(app.libs.len(), 1);
-        assert_eq!(app.libs[0].id, lib_id, "重新导入要认回原来的库 id");
-
-        let a = app.list(&model::AssetQuery { recursive: true, ..Default::default() }).unwrap();
-        assert_eq!(a.len(), 1);
-        let g = gid; // 同一张图，id 由库 id + 库内 id 决定，应当完全一样
-        assert_eq!(a[0].id, g, "重新导入后素材的全局 id 不能变（快照/分组靠它）");
-        assert_eq!(a[0].rating, 5, "评分丢了");
-        assert_eq!(a[0].note, "改过的第三版", "备注丢了");
-        assert_eq!(
-            app.tags_for(&[g]).unwrap(),
-            vec![(g, vec!["客户终稿".to_string()])],
-            "标签丢了"
-        );
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// T34：规则标签按"现场翻译成 SQL"来筛，不需要物化关联行。
-    #[test]
-    fn rule_tag_filters_by_dir_and_ext() {
-        let d = tmp("rule");
-        let lib = d.join("lib");
-        std::fs::create_dir_all(lib.join("ref")).unwrap();
-        std::fs::write(lib.join("a.psd"), b"x").unwrap();
-        std::fs::write(lib.join("b.png"), b"y").unwrap();
-        std::fs::write(lib.join("ref/c.psd"), b"z").unwrap();
-
-        let mut app = App::open(&d).unwrap();
-        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
-
-        // 建规则：扩展名 psd
-        let rule = reg::AutoRule { ext: vec!["psd".into()], ..Default::default() };
-        app.set_tag_rule("PS 源文件", Some(&rule)).unwrap();
-        let q = model::AssetQuery {
-            recursive: true,
-            tag: Some("PS 源文件".into()),
-            limit: Some(10),
-            ..Default::default()
-        };
-        assert_eq!(app.list(&q).unwrap().len(), 2);
-        let tags = app.tags().unwrap();
-        assert_eq!(tags[0].count, 2, "规则标签的计数要现算出来");
-
-        // 再加目录条件：只命中 ref 下的那个
-        let rule = reg::AutoRule {
-            ext: vec!["psd".into()],
-            dir: lib.join("ref").to_string_lossy().to_string(),
-            ..Default::default()
-        };
-        app.set_tag_rule("只 ref", Some(&rule)).unwrap();
-        let q = model::AssetQuery {
-            recursive: true,
-            tag: Some("只 ref".into()),
-            limit: Some(10),
-            ..Default::default()
-        };
-        let rows = app.list(&q).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].name, "c.psd");
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// 灵感板粘贴那条链（0.11.0）：
-    /// 图片落进**截图目录** → 扫描入库 → 按**绝对路径**点查素材 id → 打上这块板的标签 → 按标签能查回来。
-    /// 这条链断哪一环，用户看到的现象都是「粘进去了，下次开板那张图不在」，所以值得单测钉住。
-    #[test]
-    fn pasted_file_is_lookupable_by_path_and_tagged() {
-        let d = tmp("paste");
-        let shots = d.join("screenshots");
-        std::fs::create_dir_all(&shots).unwrap();
-        // 真的写一张能解码的 PNG（不是几个随便的字节）：扫描要读文件头拿宽高
-        let f = shots.join("粘贴 2026-11-17 12-00-00.png");
-        image::RgbaImage::from_pixel(4, 3, image::Rgba([200, 30, 30, 255]))
-            .save(&f)
-            .unwrap();
-
-        let mut app = App::open(d.join("data")).unwrap();
-        app.scan(&shots.to_string_lossy(), |_| {}).unwrap();
-
-        let path = f.to_string_lossy().to_string();
-        let lib = app.lib_for_path(&path).expect("截图目录扫描后应当就是库根");
-        let local = db::asset_id_by_path(app.conn_for_path(&path).unwrap(), &path)
-            .unwrap()
-            .expect("按绝对路径必须能点查到刚入库的那张");
-        let g = gid(lib, local);
-        app.tag_assets(&[g], "灵感板·参考").unwrap();
-
-        let q = model::AssetQuery {
-            tag: Some("灵感板·参考".into()),
-            limit: Some(10),
-            ..Default::default()
-        };
-        let rows = app.list(&q).unwrap();
-        assert_eq!(rows.len(), 1, "粘贴后打上的标签必须能把它筛出来");
-        assert_eq!(rows[0].id, g);
-        assert_eq!((rows[0].width, rows[0].height), (Some(4), Some(3)));
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
 
     /* ---------------- 快照（0.12.0） ----------------
        这几条守的是**用户唯一的硬要求**：改名 / 换库之后，快照里的图还必须认得出来。
        身份是内容哈希，所以下面每一步都不看文件名、不看 id、不看路径。 */
 
-    /// 「把整个标签加进分组」：标签下有几张就进去几张，而且只是建关联 ——
-    /// 原文件一个不动、素材行也不复制（owner 2026-11-19 的验收点）。
-    #[test]
-    fn tag_batch_lands_in_collection() {
-        let d = tmp("tagcoll");
-        let lib = d.join("lib");
-        for i in 0..3u8 {
-            img_at(&lib.join(format!("a{i}.png")), 20, 20, [i * 40, 100, 200]);
-        }
-        let mut app = App::open(d.join("data")).unwrap();
-        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
-        let all = app
-            .list(&model::AssetQuery {
-                limit: Some(10),
-                ..Default::default()
-            })
-            .unwrap();
-        let picked: Vec<i64> = all.iter().take(2).map(|a| a.id).collect();
-        app.tag_assets(&picked, "参考").unwrap();
 
-        let ids = app.ids_by_tag("参考").unwrap();
-        assert_eq!(ids.len(), 2, "标签下有几张就该取回几张");
-
-        let coll = app.coll_create("待选").unwrap();
-        assert_eq!(app.coll_add(coll, &ids).unwrap(), 2);
-        let in_coll = app
-            .list(&model::AssetQuery {
-                collection: Some(coll),
-                limit: Some(10),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(in_coll.len(), 2, "加进分组的那两张要能在分组筛里看到");
-        assert_eq!(
-            app.list(&model::AssetQuery { limit: Some(10), ..Default::default() })
-                .unwrap()
-                .len(),
-            3,
-            "不许复制素材行：库里仍然只有 3 张"
-        );
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
 
     fn img_at(path: &std::path::Path, w: u32, h: u32, rgb: [u8; 3]) {
         if let Some(d) = path.parent() {
@@ -5170,346 +3400,14 @@ mod tests {
         img_at(path, 6, 4, [r, g, b]);
     }
 
-    #[test]
-    fn snapshot_survives_rename_and_library_move() {
-        let d = tmp("snap-move");
-        let lib_a = d.join("lib-a");
-        let f = lib_a.join("原图.png");
-        png_at(&f, 10, 20, 30);
 
-        let mut app = App::open(d.join("data")).unwrap();
-        app.scan(&lib_a.to_string_lossy(), |_| {}).unwrap();
-        let snap = app.snapshot_create("参考板").unwrap();
-        let ids: Vec<i64> = app
-            .list(&model::AssetQuery { limit: Some(50), ..Default::default() })
-            .unwrap()
-            .iter()
-            .map(|a| a.id)
-            .collect();
-        assert_eq!(app.snapshot_add_assets(snap, &ids).unwrap().added, 1);
 
-        let r = app.snapshot_resolve(snap).unwrap();
-        assert_eq!((r.found, r.missing), (1, 0), "刚加进去就该找得到");
-
-        // ① 改名（内容不变）：重扫之后老行 missing、新行 hash_x 还是 NULL
-        let renamed = lib_a.join("改了名字.png");
-        std::fs::rename(&f, &renamed).unwrap();
-        app.scan(&lib_a.to_string_lossy(), |_| {}).unwrap();
-        let r = app.snapshot_resolve(snap).unwrap();
-        assert_eq!((r.found, r.missing), (1, 0), "改名之后必须还认得出（靠内容，不靠文件名）");
-        assert_eq!(r.items[0].name, "改了名字.png", "条目里记的位置要跟着更新");
-
-        // ② 把图**挪**到另一个库（A 里那份删掉）：靠内容仍要认得出来，
-        //    并把条目里的位置更新成现在这份。
-        //    注意（0.3.10 起）：快照跟着库走 —— 把库整个移除后它那份快照也跟着
-        //    "下架"（数据在库目录里，重新导入就回来），所以这里用
-        //    "同库删文件 + 另一库放进来"来模拟真正的搬迁。
-        let lib_b = d.join("lib-b");
-        std::fs::create_dir_all(&lib_b).unwrap();
-        std::fs::copy(&renamed, lib_b.join("全新的名字.png")).unwrap();
-        std::fs::remove_file(&renamed).unwrap();
-        app.scan(&lib_a.to_string_lossy(), |_| {}).unwrap();
-        app.scan(&lib_b.to_string_lossy(), |_| {}).unwrap();
-        let r = app.snapshot_resolve(snap).unwrap();
-        assert_eq!((r.found, r.missing), (1, 0), "换到另一个素材库之后必须还找得到");
-        assert_eq!(r.items[0].name, "全新的名字.png");
-        assert_eq!(r.items[0].lib, lib_b.to_string_lossy().to_string());
-
-        // ③ 内容真的不是同一张图 → 才算找不到（同名也不行）
-        std::fs::remove_file(lib_b.join("全新的名字.png")).unwrap();
-        img_at(&lib_b.join("全新的名字.png"), 9, 7, [200, 10, 10]);
-        app.scan(&lib_b.to_string_lossy(), |_| {}).unwrap();
-        let r = app.snapshot_resolve(snap).unwrap();
-        assert_eq!((r.found, r.missing), (0, 1), "同名的另一张图不许被当成同一张");
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn snapshot_export_import_roundtrip_keeps_identity() {
-        let d = tmp("snap-io");
-        let lib = d.join("lib");
-        png_at(&lib.join("a.png"), 1, 2, 3);
-        png_at(&lib.join("b.png"), 4, 5, 6);
-
-        let mut app = App::open(d.join("data")).unwrap();
-        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
-        let snap = app.snapshot_create("导出板").unwrap();
-        let ids: Vec<i64> = app
-            .list(&model::AssetQuery { limit: Some(50), ..Default::default() })
-            .unwrap()
-            .iter()
-            .map(|a| a.id)
-            .collect();
-        assert_eq!(app.snapshot_add_assets(snap, &ids).unwrap().added, 2);
-
-        let file = app.snapshot_export(snap).unwrap();
-        assert_eq!(file.items.len(), 2);
-        assert_eq!(file.kind, "snapshot");
-        let text = serde_json::to_string_pretty(&file).unwrap();
-        // 导出的是**编号**，不是图片字节
-        assert!(!text.contains("iVBORw0KGgo"), "快照文件里不许出现图片数据");
-
-        // 导回来：重名自动加后缀，条目一条不丢，还能对上现在库里的图
-        let (id2, name, added, skipped) = app.snapshot_import(&text).unwrap();
-        assert_eq!((added, skipped), (2, 0));
-        assert_eq!(name, "导出板 (2)", "重名要自动区分，不能覆盖原来那块");
-        let r = app.snapshot_resolve(id2).unwrap();
-        assert_eq!((r.found, r.missing), (2, 0));
-
-        // 坏条目跳过而不是整份失败
-        let bad = r#"{"app":"AssetManager","kind":"snapshot","version":1,"name":"半坏",
-            "items":[{"hash":"not-a-hash","name":"x.png"},{"hash":"00112233445566778899aabbccddeeff","name":"y.png"}]}"#;
-        let (_, _, added, skipped) = app.snapshot_import(bad).unwrap();
-        assert_eq!((added, skipped), (1, 1));
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn snapshot_add_tag_takes_every_asset_under_it() {
-        let d = tmp("snap-tag");
-        let lib = d.join("lib");
-        png_at(&lib.join("a.png"), 9, 9, 9);
-        png_at(&lib.join("b.png"), 8, 8, 8);
-        png_at(&lib.join("c.jpg"), 7, 7, 7);
-
-        let mut app = App::open(d.join("data")).unwrap();
-        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
-        let ids: Vec<i64> = app
-            .list(&model::AssetQuery { limit: Some(50), ..Default::default() })
-            .unwrap()
-            .iter()
-            .map(|a| a.id)
-            .collect();
-        app.tag_assets(&ids, "场景参考").unwrap();
-
-        let snap = app.snapshot_create("场景板").unwrap();
-        let res = app.snapshot_add_tag(snap, "场景参考").unwrap();
-        assert_eq!((res.added, res.total), (3, 3), "标签下有几张就进几张");
-        // 幂等：再点一次不重复
-        let again = app.snapshot_add_tag(snap, "场景参考").unwrap();
-        assert_eq!(again.added, 0);
-        assert_eq!(again.already, 3);
-
-        // 文件一个都没动
-        assert!(lib.join("a.png").is_file() && lib.join("c.jpg").is_file());
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
 
     /* ---------------- 快照筛选 / 合并（0.1.18，P2.9） ---------------- */
 
-    /// 灵感板 Delete 的底层：**按素材 gid 从快照里摘一张**。
-    ///
-    /// 这条测试盯的是"换算"这一步：快照条目的身份是内容哈希，板上只有 gid，
-    /// `snapshot_remove_assets` 负责拿 gid 反查哈希再删。算错的表现用户看得见 ——
-    /// 板上按了 Delete，重开板那张又回来了。
-    #[test]
-    fn snapshot_remove_assets_takes_one_by_gid() {
-        let d = tmp("snap-remove-gid");
-        let lib = d.join("lib");
-        png_at(&lib.join("a.png"), 3, 3, 3);
-        png_at(&lib.join("b.png"), 6, 6, 6);
 
-        let mut app = App::open(d.join("data")).unwrap();
-        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
-        let ids: Vec<i64> = app
-            .list(&model::AssetQuery { limit: Some(50), ..Default::default() })
-            .unwrap()
-            .iter()
-            .map(|a| a.id)
-            .collect();
-        app.tag_assets(&ids, "参考").unwrap();
 
-        let snap = app.snapshot_create("板").unwrap();
-        assert_eq!(app.snapshot_add_tag(snap, "参考").unwrap().added, 2);
 
-        // 摘一张：只少这一条，另一条还在，文件一个都没动
-        assert_eq!(app.snapshot_remove_assets(snap, &[ids[0]]).unwrap(), 1);
-        let left: Vec<i64> = app.snapshot_gids(snap).unwrap();
-        assert_eq!(left, vec![ids[1]]);
-        assert!(lib.join("a.png").is_file() && lib.join("b.png").is_file(),
-                "摘快照条目不等于删文件");
-
-        // 不在快照里的 id：什么都不发生（也不能报错 —— 板上连按两下 Delete 就是这条路）
-        assert_eq!(app.snapshot_remove_assets(snap, &[ids[0]]).unwrap(), 0);
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// 主列表按快照筛：只列快照里那几张，且**跨库**也对（哈希换算 + 拆库查询）。
-    #[test]
-    fn snapshot_filter_lists_only_its_members() {
-        let d = tmp("snap-filter");
-        let lib_a = d.join("lib-a");
-        let lib_b = d.join("lib-b");
-        png_at(&lib_a.join("a1.png"), 1, 2, 3);
-        png_at(&lib_a.join("a2.png"), 4, 5, 6);
-        png_at(&lib_b.join("b1.png"), 7, 8, 9);
-
-        let mut app = App::open(d.join("data")).unwrap();
-        app.scan(&lib_a.to_string_lossy(), |_| {}).unwrap();
-        app.scan(&lib_b.to_string_lossy(), |_| {}).unwrap();
-        let all = app
-            .list(&model::AssetQuery { limit: Some(50), ..Default::default() })
-            .unwrap();
-        assert_eq!(all.len(), 3, "两个库各扫一遍后应当是 3 张");
-
-        // 从**两个库各取一张**放进快照：这样同时验证"跨库"这件事
-        let mut picked: Vec<i64> = Vec::new();
-        for root in [lib_a.to_string_lossy().to_string(), lib_b.to_string_lossy().to_string()] {
-            if let Some(a) = all.iter().find(|a| a.path.starts_with(&root)) {
-                picked.push(a.id);
-            }
-        }
-        assert_eq!(picked.len(), 2);
-        let snap = app.snapshot_create("筛选板").unwrap();
-        app.snapshot_add_assets(snap, &picked).unwrap();
-
-        let rows = app
-            .list(&model::AssetQuery { snapshot: Some(snap), limit: Some(50), ..Default::default() })
-            .unwrap();
-        let mut got: Vec<i64> = rows.iter().map(|a| a.id).collect();
-        got.sort_unstable();
-        let mut want = picked.clone();
-        want.sort_unstable();
-        assert_eq!(got, want, "按快照筛必须把两个库里的那两张都列出来，且一张不多");
-
-        // 第二页（游标）不能因为换了条路就漏 / 重
-        let p1 = app
-            .list(&model::AssetQuery {
-                snapshot: Some(snap),
-                limit: Some(1),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(p1.len(), 1);
-        let last = &p1[0];
-        let p2 = app
-            .list(&model::AssetQuery {
-                snapshot: Some(snap),
-                limit: Some(1),
-                cursor: Some((last.mtime, last.id)),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(p2.len(), 1);
-        assert_ne!(p2[0].id, last.id, "翻页不能把同一张再给一次");
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// 快照按库拆（0.3.10）：清单只列本库的；移除库 = 快照跟着下架，
-    /// 重新导入这个库 = 快照原样回来（数据在 `.AssetManager/lib.db` 里）。
-    #[test]
-    fn snapshots_follow_the_library() {
-        let d = tmp("snap-lib");
-        let lib_a = d.join("lib-a");
-        let lib_b = d.join("lib-b");
-        png_at(&lib_a.join("a.png"), 10, 10, 10);
-        png_at(&lib_b.join("b.png"), 20, 20, 20);
-
-        let mut app = App::open(d.join("data")).unwrap();
-        app.scan(&lib_a.to_string_lossy(), |_| {}).unwrap();
-        app.scan(&lib_b.to_string_lossy(), |_| {}).unwrap();
-
-        /* 两个库各建一个**同名**快照：拆库之后它们是两份独立的东西 */
-        for root in [&lib_a, &lib_b] {
-            app.set_current_lib(&root.to_string_lossy()).unwrap();
-            let snap = app.snapshot_create("交付稿").unwrap();
-            assert_eq!(lib_of(snap), app.lib_for_path(&root.to_string_lossy()).unwrap());
-            let ids: Vec<i64> = app
-                .list(&model::AssetQuery { limit: Some(50), ..Default::default() })
-                .unwrap()
-                .iter()
-                .filter(|a| lib_of(a.id) == lib_of(snap))
-                .map(|a| a.id)
-                .collect();
-            assert_eq!(ids.len(), 1);
-            assert_eq!(app.snapshot_add_assets(snap, &ids).unwrap().added, 1);
-        }
-        /* 0.4.4 起快照列表**按库过滤**：每个库只看得到自己那一份
-           （以前是所有库汇总，切库时列表纹丝不动 —— owner 说那就是"数据混在一起"） */
-        app.set_current_lib(&lib_a.to_string_lossy()).unwrap();
-        let only_a = app.snapshot_list().unwrap();
-        assert_eq!(only_a.len(), 1, "A 只看得到自己那份");
-        let snap_a = only_a[0].id;
-        app.set_current_lib(&lib_b.to_string_lossy()).unwrap();
-        assert_eq!(app.snapshot_list().unwrap().len(), 1, "B 只看得到自己那份");
-
-        /* 移除 A：它的快照跟着下架（B 那条还在） */
-        app.remove_lib(&lib_a.to_string_lossy()).unwrap();
-        app.set_current_lib(&lib_b.to_string_lossy()).unwrap();
-        assert_eq!(app.snapshot_list().unwrap().len(), 1, "移除库后只剩 B 的快照");
-        assert!(app.snapshot_get(snap_a).is_err() || app.snapshot_get(snap_a).unwrap().is_none());
-
-        /* 重新导入 A：快照回来，条目也还在 */
-        app.scan(&lib_a.to_string_lossy(), |_| {}).unwrap();
-        app.set_current_lib(&lib_a.to_string_lossy()).unwrap();
-        let back = app.snapshot_list().unwrap();
-        assert_eq!(back.len(), 1, "重新导入 A 后它那份快照回来了");
-        assert_eq!(app.snapshot_items(back[0].id).unwrap().len(), 1, "快照条目不能丢");
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// 合并 / 差集：结果落到**新快照**，原件一条不动。
-    #[test]
-    fn snapshot_combine_union_and_diff() {
-        let d = tmp("snap-combine");
-        let lib = d.join("lib");
-        png_at(&lib.join("a.png"), 10, 10, 10);
-        png_at(&lib.join("b.png"), 20, 20, 20);
-        png_at(&lib.join("c.png"), 30, 30, 30);
-
-        let mut app = App::open(d.join("data")).unwrap();
-        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
-        let ids: Vec<i64> = app
-            .list(&model::AssetQuery { limit: Some(50), ..Default::default() })
-            .unwrap()
-            .iter()
-            .map(|a| a.id)
-            .collect();
-        assert_eq!(ids.len(), 3);
-
-        let a = app.snapshot_create("A").unwrap();
-        app.snapshot_add_assets(a, &ids[0..2]).unwrap(); // a + b
-        let b = app.snapshot_create("B").unwrap();
-        app.snapshot_add_assets(b, &ids[1..3]).unwrap(); // b + c
-
-        // 并集：3 条（b 只算一次）
-        let (u, total, added) = app.snapshot_combine(&[a, b], "A∪B", "union").unwrap();
-        assert_eq!((total, added), (3, 3));
-        assert_eq!(app.snapshot_get(u).unwrap().unwrap().name, "A∪B");
-
-        // 差集：A − B 应当正好是「A 有、B 没有」的那一张
-        let names_of = |app: &App, id: i64| -> std::collections::BTreeSet<String> {
-            app.snapshot_items(id).unwrap().into_iter().map(|i| i.name).collect()
-        };
-        let (an, bn) = (names_of(&app, a), names_of(&app, b));
-        let expect: Vec<String> = an.difference(&bn).cloned().collect();
-        assert_eq!(expect.len(), 1);
-        let (df, total, _) = app.snapshot_combine(&[a, b], "A−B", "diff").unwrap();
-        assert_eq!(total, 1);
-        let items = app.snapshot_items(df).unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].name, expect[0], "差集只能留下 A 独有的那一张");
-
-        // 原件没被改
-        assert_eq!(app.snapshot_items(a).unwrap().len(), 2);
-        assert_eq!(app.snapshot_items(b).unwrap().len(), 2);
-
-        // 重名不覆盖
-        let (_u2, _, _) = app.snapshot_combine(&[a, b], "A∪B", "union").unwrap();
-        assert!(app
-            .snapshot_list()
-            .unwrap()
-            .iter()
-            .any(|s| s.name == "A∪B (2)"));
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
 
     /// 导入用户数据（双击 `.L-AssetManager`）：**只合并不删**。
     ///
@@ -5666,73 +3564,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 资产包往返：评分 / 备注 / 手工标签在解到新库之后能还原。
-    #[test]
-    fn export_package_roundtrip_keeps_tags_and_rating() {
-        let d = tmp("pkg-roundtrip");
-        let lib = d.join("lib");
-        std::fs::create_dir_all(lib.join("色彩")).unwrap();
-        std::fs::write(lib.join("a.png"), b"aaa").unwrap();
-        std::fs::write(lib.join("色彩").join("b.jpg"), b"bbb").unwrap();
-        let mut app = App::open(&d).unwrap();
-        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
-
-        let rows = app
-            .list(&model::AssetQuery {
-                recursive: true,
-                limit: Some(10),
-                ..Default::default()
-            })
-            .unwrap();
-        let a_id = rows.iter().find(|r| r.name == "a.png").unwrap().id;
-        app.set_rating(&[a_id], 4).unwrap();
-        app.set_note(a_id, "客户 A 的那一版").unwrap();
-        app.set_asset_tags(a_id, &["主视觉".to_string()]).unwrap();
-
-        let zip = d.join("lib.F-AssetManager");
-        let (ok, skipped) = app
-            .export_package(&lib.to_string_lossy(), &zip)
-            .unwrap();
-        assert_eq!((ok, skipped), (2, 0), "两张图都在原位");
-
-        /* 解到一个全新目录，用一套新索引入库（模拟换机） */
-        let dest = d.join("restored");
-        let (files, manifest) = snapshot::unzip_package(&zip, &dest).unwrap();
-        assert_eq!(files, 2);
-        assert!(manifest.is_some(), "资产包必须带清单");
-        assert!(!dest.join("manifest.json").exists(), "清单不许落盘");
-
-        let mut app2 = App::open(d.join("data2")).unwrap();
-        app2.scan(&dest.to_string_lossy(), |_| {}).unwrap();
-        let rows2 = app2
-            .list(&model::AssetQuery {
-                recursive: true,
-                limit: Some(10),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(rows2.len(), 2);
-        let a2 = rows2.iter().find(|r| r.name == "a.png").unwrap().id;
-
-        let rep = app2
-            .import_package_manifest(manifest.as_deref().unwrap(), &dest)
-            .unwrap();
-        assert_eq!(rep.rated, 1);
-        assert_eq!(rep.tagged, 1);
-
-        let back = app2.asset(a2).unwrap().unwrap();
-        assert_eq!(back.rating, 4);
-        assert_eq!(back.note, "客户 A 的那一版");
-        let names: Vec<String> = app2
-            .tags_for(&[a2])
-            .unwrap()
-            .into_iter()
-            .flat_map(|(_, v)| v)
-            .collect();
-        assert!(names.iter().any(|n| n == "主视觉"), "手工标签要还原：{names:?}");
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
 
     /// 包里的 `manifest.json` 不能变成素材（否则用户库里会多一个 json 条目）。
     #[test]
@@ -5747,7 +3578,7 @@ mod tests {
         let zip = d.join("one.F-AssetManager");
         app.export_package(&lib.to_string_lossy(), &zip).unwrap();
         let dest = d.join("restored");
-        let (files, _manifest) = snapshot::unzip_package(&zip, &dest).unwrap();
+        let (files, _manifest) = pack::unzip_package(&zip, &dest).unwrap();
         assert_eq!(files, 1);
         assert!(!dest.join("manifest.json").exists());
 
@@ -5815,7 +3646,7 @@ mod tests {
         let mut seen = 0usize;
         for (n, part) in out.parts.iter().enumerate() {
             let dest = d.join(format!("unzip-{n}"));
-            let files = snapshot::unzip_stored(std::path::Path::new(&part.path), &dest).unwrap();
+            let files = pack::unzip_stored(std::path::Path::new(&part.path), &dest).unwrap();
             assert!(
                 dest.join(LIB_META_DIR).join("manifest.json").is_file(),
                 "第 {} 片必须带清单",
@@ -5875,299 +3706,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 0.4.4：分组跟着库走。
-    /// ① 老数据（注册库里一份、成员跨库）升级时按成员的库号拆，一个图都不丢；
-    /// ② 切库后只看得到本库的分组；③ 别的库的素材塞不进来。
-    #[test]
-    fn collections_are_split_per_lib_on_migrate() {
-        let d = tmp("coll-split");
-        let a = d.join("lib-a");
-        let b = d.join("lib-b");
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        std::fs::write(a.join("a1.png"), b"a1").unwrap();
-        std::fs::write(b.join("b1.png"), b"b1").unwrap();
 
-        let mut app = App::open(&d).unwrap();
-        app.scan(&a.to_string_lossy(), |_| {}).unwrap();
-        app.scan(&b.to_string_lossy(), |_| {}).unwrap();
-
-        let rows = app
-            .list(&model::AssetQuery {
-                recursive: true,
-                limit: Some(10),
-                ..Default::default()
-            })
-            .unwrap();
-        let a_id = rows.iter().find(|r| r.name == "a1.png").unwrap().id;
-        let b_id = rows.iter().find(|r| r.name == "b1.png").unwrap().id;
-
-        /* 造一份「老口径」的跨库分组：住在注册库，成员是全局 id */
-        let cid: i64 = app
-            .reg
-            .query_row(
-                "INSERT INTO collections (name, created_at) VALUES ('混装', 1) RETURNING id",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        for g in [a_id, b_id] {
-            app.reg
-                .execute(
-                    "INSERT INTO collection_assets (collection_id, asset_gid, added_at) VALUES (?1, ?2, 0)",
-                    rusqlite::params![cid, g],
-                )
-                .unwrap();
-        }
-        /* 去掉盖章再重开：模拟"从老版本升上来"那一刻（每分组一个章，见迁移函数注释） */
-        app.reg
-            .execute("DELETE FROM meta WHERE k LIKE 'coll_split_%'", [])
-            .unwrap();
-        drop(app);
-
-        let mut app = App::open(&d).unwrap();
-        assert_eq!(app.libs.len(), 2);
-        for l in &app.libs {
-            let groups: i64 = l
-                .conn
-                .query_row("SELECT COUNT(*) FROM collections WHERE name='混装'", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(groups, 1, "每个有成员的库都该拿到一份同名分组");
-            let members: i64 = l
-                .conn
-                .query_row("SELECT COUNT(*) FROM collection_assets", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(members, 1, "每份只装自己那一桶的图，一张都不许丢");
-        }
-
-        /* 切到 A：只看得见 A 的「混装」（B 那份不出现） */
-        app.set_current_lib(&a.to_string_lossy()).unwrap();
-        let list = app.coll_list().unwrap();
-        assert_eq!(list.len(), 1, "非内置库之间必须分开");
-        assert_eq!(list[0].name, "混装");
-        assert_eq!(list[0].count, 1);
-
-        /* 把 B 的图塞进 A 的分组：必须被拒（返回 0，成员数不变） */
-        let added = app.coll_add(list[0].id, &[b_id]).unwrap();
-        assert_eq!(added, 0, "别的库的素材不许进这个分组");
-        assert_eq!(app.coll_list().unwrap()[0].count, 1);
-
-        /* 切到 B：换成 B 那一份，计数同样只有 1 */
-        app.set_current_lib(&b.to_string_lossy()).unwrap();
-        let list_b = app.coll_list().unwrap();
-        assert_eq!(list_b.len(), 1);
-        assert_eq!(list_b[0].count, 1);
-        assert_ne!(list_b[0].id, list[0].id, "两个库的分组是两条独立记录");
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// 0.4.4：内置库（截图）的**元数据**合并进当前库视图 —— 标签按名字合计数、
-    /// 分组/快照都看得见它那份；但素材列表不混（截图只在切到截图库时才进网格）。
-    #[test]
-    fn builtin_lib_merges_metadata_but_not_assets() {
-        let d = tmp("builtin-merge");
-        let a = d.join("lib-a");
-        let b = d.join("lib-b");
-        let shots = d.join("screenshots");
-        for p in [&a, &b, &shots] {
-            std::fs::create_dir_all(p).unwrap();
-        }
-        std::fs::write(a.join("a1.png"), b"a1").unwrap();
-        std::fs::write(b.join("b1.png"), b"b1").unwrap();
-        std::fs::write(shots.join("shot1.png"), b"s1").unwrap();
-
-        let mut app = App::open(&d).unwrap();
-        app.scan(&a.to_string_lossy(), |_| {}).unwrap();
-        app.scan(&b.to_string_lossy(), |_| {}).unwrap();
-        app.scan(&shots.to_string_lossy(), |_| {}).unwrap();
-        app.set_builtin_roots(vec![shots.to_string_lossy().to_string()]);
-
-        let rows = app
-            .list(&model::AssetQuery {
-                recursive: true,
-                limit: Some(20),
-                ..Default::default()
-            })
-            .unwrap();
-        let a_id = rows.iter().find(|r| r.name == "a1.png").unwrap().id;
-        let shot_id = rows.iter().find(|r| r.name == "shot1.png").unwrap().id;
-
-        /* 两个库各打一个同名标签，各自一张图 */
-        app.set_asset_tags(a_id, &["主视觉".to_string()]).unwrap();
-        app.set_asset_tags(shot_id, &["主视觉".to_string()]).unwrap();
-
-        /* 两个库各建一个同名分组（内置库那个也建一份） */
-        app.set_current_lib(&a.to_string_lossy()).unwrap();
-        let coll_a = app.coll_create("交付").unwrap();
-        app.coll_add(coll_a, &[a_id]).unwrap();
-        app.set_current_lib(&shots.to_string_lossy()).unwrap();
-        let coll_s = app.coll_create("交付").unwrap();
-        app.coll_add(coll_s, &[shot_id]).unwrap();
-        /* B 库也有一个同名分组：切到 A 时**不许**出现 */
-        app.set_current_lib(&b.to_string_lossy()).unwrap();
-        app.coll_create("交付").unwrap();
-
-        /* 回到 A：标签合并计数（2），分组只合并内置库那一个（B 的不出现） */
-        app.set_current_lib(&a.to_string_lossy()).unwrap();
-        let tags = app.tags().unwrap();
-        let t = tags.iter().find(|t| t.name == "主视觉").expect("标签该在");
-        assert_eq!(t.count, 2, "当前库 1 张 + 内置库 1 张，按名字合并计数");
-
-        let colls = app.coll_list().unwrap();
-        assert_eq!(colls.len(), 2, "A 的和内置库的都在，B 的不该出现");
-        assert_eq!(colls.iter().map(|c| c.count).sum::<i64>(), 2);
-
-        /* 素材不混：界面是按**目录**取列表的（切库 = 选中那个库根），
-           所以这里照着界面的查法来 —— 选中 A 的根目录递归查，不该出现截图的图 */
-        let root_a = app
-            .roots()
-            .unwrap()
-            .into_iter()
-            .find(|r| r.name == "lib-a")
-            .expect("A 的根目录该在");
-        let a_rows = app
-            .list(&model::AssetQuery {
-                dir_id: Some(root_a.id),
-                recursive: true,
-                limit: Some(20),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(a_rows.len(), 1, "选了 A 的根目录就只看到 A 的图");
-        assert!(
-            a_rows.iter().all(|r| r.name != "shot1.png"),
-            "截图不该混进当前库的网格（owner 口径：素材不混）"
-        );
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// 0.4.4：快照清单只列「当前库 + 内置库」，不再所有库汇总
-    #[test]
-    fn snapshot_list_is_scoped_to_current_and_builtin() {
-        let d = tmp("snap-scope");
-        let a = d.join("lib-a");
-        let b = d.join("lib-b");
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        std::fs::write(a.join("a1.png"), b"a1").unwrap();
-        std::fs::write(b.join("b1.png"), b"b1").unwrap();
-
-        let mut app = App::open(&d).unwrap();
-        app.scan(&a.to_string_lossy(), |_| {}).unwrap();
-        app.scan(&b.to_string_lossy(), |_| {}).unwrap();
-
-        app.set_current_lib(&a.to_string_lossy()).unwrap();
-        let s_a = app.snapshot_create("A 的快照").unwrap();
-        assert!(s_a > 0);
-        app.set_current_lib(&b.to_string_lossy()).unwrap();
-        let s_b = app.snapshot_create("B 的快照").unwrap();
-        assert!(s_b > 0);
-
-        app.set_current_lib(&a.to_string_lossy()).unwrap();
-        let list = app.snapshot_list().unwrap();
-        assert_eq!(list.len(), 1, "只有当前库那一份");
-        assert_eq!(list[0].name, "A 的快照");
-
-        app.set_current_lib(&b.to_string_lossy()).unwrap();
-        let list_b = app.snapshot_list().unwrap();
-        assert_eq!(list_b.len(), 1);
-        assert_eq!(list_b[0].name, "B 的快照");
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// 0.4.5：跨库移动 = 数据跟着文件走。
-    /// owner 2026-11-20 的原话："移动哪个文件，哪个库的相关数据就移到那个库里，
-    /// 这样就不会出现找不到的情况 —— 包括分组、标签。"
-    #[test]
-    fn moving_between_libraries_carries_user_data() {
-        let d = tmp("carry");
-        let a = d.join("库A");
-        let b = d.join("库B");
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        std::fs::write(a.join("图.png"), b"AAA").unwrap();
-        std::fs::write(b.join("占位.png"), b"BBB").unwrap();
-
-        let mut app = App::open(d.join("data")).unwrap();
-        app.scan(&a.to_string_lossy(), |_| {}).unwrap();
-        app.scan(&b.to_string_lossy(), |_| {}).unwrap();
-        let a_id = app.lib_for_path(&a.to_string_lossy()).unwrap();
-        let b_id = app.lib_for_path(&b.to_string_lossy()).unwrap();
-
-        app.set_current_lib(&a.to_string_lossy()).unwrap();
-        let row = app
-            .list(&model::AssetQuery { limit: Some(10), ..Default::default() })
-            .unwrap()
-            .into_iter()
-            .find(|r| r.name == "图.png")
-            .expect("扫描后应该有一张图.png");
-        let gid = row.id;
-        app.set_rating(&[gid], 5).unwrap();
-        app.set_note(gid, "这张要留").unwrap();
-        app.tag_assets(&[gid], "参考").unwrap();
-        let coll = app.coll_create("交付").unwrap();
-        app.coll_add(coll, &[gid]).unwrap();
-        let snap = app.snapshot_create("交付稿").unwrap();
-        app.snapshot_add_assets(snap, &[gid]).unwrap();
-
-        let from = a.join("图.png").to_string_lossy().to_string();
-        let to = b.join("图.png").to_string_lossy().to_string();
-
-        /* 顺序必须与 am_move 一致：抓（移动前）→ 搬 → 重扫 → 写回 */
-        let carries = app.capture_carry(&[from.clone()]).unwrap();
-        assert_eq!(carries.len(), 1, "移动前要能抓到这张的评分/标签");
-        std::fs::rename(&from, &to).unwrap();
-        for (id, dir) in [(a_id, &a), (b_id, &b)] {
-            let l = app.libs.iter_mut().find(|l| l.id == id).unwrap();
-            crate::scan::scan_one_dir(&mut l.conn, &dir.to_string_lossy()).unwrap();
-        }
-        let st = app.apply_carry(&carries, &[(from.clone(), to.clone())]).unwrap();
-        assert_eq!(st.carried, 1);
-        assert!(st.tags >= 1, "标签要跟过去");
-        assert!(st.colls >= 1, "分组要跟过去");
-        assert!(st.snaps >= 1, "快照条目要跟过去");
-
-        /* 目标库：评分/备注/标签/分组/快照全都有 */
-        app.set_current_lib(&b.to_string_lossy()).unwrap();
-        let moved = app
-            .list(&model::AssetQuery { limit: Some(10), ..Default::default() })
-            .unwrap()
-            .into_iter()
-            .find(|r| r.name == "图.png")
-            .expect("目标库里应该有这张图");
-        assert_eq!(moved.rating, 5);
-        assert_eq!(moved.note, "这张要留");
-        let tags = app.tags().unwrap();
-        assert!(tags.iter().any(|t| t.name == "参考" && t.count == 1), "{tags:?}");
-        let colls = app.coll_list().unwrap();
-        assert!(colls.iter().any(|c| c.name == "交付" && c.count >= 1), "{colls:?}");
-        let snaps = app.snapshot_list().unwrap();
-        let s = snaps
-            .iter()
-            .find(|s| s.name == "交付稿")
-            .expect("同名快照要出现在目标库");
-        assert_eq!(app.snapshot_items(s.id).unwrap().len(), 1, "条目也要跟过来");
-
-        /* 源库：本库的标签关联已经清空。
-           注意 `tags()` 现在是**跨库合并视图**（0.5.7），它仍会显示目标库那份的计数；
-           要验证"源库不再数到这张"，得看源库自己的关联行。 */
-        app.set_current_lib(&a.to_string_lossy()).unwrap();
-        let src_counts: Vec<i64> = {
-            let l = app.lib(a_id).unwrap();
-            db::counts_by_tag(&l.conn).unwrap().into_iter().map(|(_, n)| n).collect()
-        };
-        assert!(src_counts.iter().all(|n| *n == 0), "源库不该再有关联行：{src_counts:?}");
-        let src_snaps = app.snapshot_list().unwrap();
-        assert!(
-            src_snaps.iter().all(|s| s.count == 0),
-            "源库快照里不该再挂着它（否则就是『找不到』）：{src_snaps:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
 
     /// 0.4.24：**归属判定对 `..` 失败关闭**——含 `..` 段的路径一律不算库内，
     /// norm_path 也要把 `..` 折叠掉，防止 `E:\库\..\..\Users\x` 骗过前缀比对。
@@ -6242,137 +3781,5 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 0.4.5：拖**整个文件夹**跨库时，里面的图一个都不能丢数据。
-    /// `FsOps` 的 pairs 只记顶层目录，所以 capture 必须按子树展开（`db::assets_under`）。
-    #[test]
-    fn moving_a_folder_carries_data_of_everything_inside() {
-        let d = tmp("carry-dir");
-        let a = d.join("库A");
-        let b = d.join("库B");
-        std::fs::create_dir_all(a.join("子目录").join("深层")).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        std::fs::write(a.join("根.png"), b"root").unwrap();
-        std::fs::write(a.join("子目录").join("一.png"), b"one").unwrap();
-        std::fs::write(a.join("子目录").join("深层").join("二.png"), b"two").unwrap();
 
-        let mut app = App::open(d.join("data")).unwrap();
-        app.scan(&a.to_string_lossy(), |_| {}).unwrap();
-        app.scan(&b.to_string_lossy(), |_| {}).unwrap();
-        app.set_current_lib(&a.to_string_lossy()).unwrap();
-        let a_id = app.lib_for_path(&a.to_string_lossy()).unwrap();
-        let b_id = app.lib_for_path(&b.to_string_lossy()).unwrap();
-
-        let rows = app
-            .list(&model::AssetQuery { recursive: true, limit: Some(10), ..Default::default() })
-            .unwrap();
-        let one = rows.iter().find(|r| r.name == "一.png").unwrap().id;
-        let two = rows.iter().find(|r| r.name == "二.png").unwrap().id;
-        app.set_rating(&[one], 3).unwrap();
-        app.set_rating(&[two], 4).unwrap();
-        app.tag_assets(&[one], "甲").unwrap();
-        app.tag_assets(&[two], "乙").unwrap();
-
-        let from = a.join("子目录").to_string_lossy().to_string();
-        let to = b.join("子目录").to_string_lossy().to_string();
-
-        let carries = app.capture_carry(&[from.clone()]).unwrap();
-        assert_eq!(carries.len(), 2, "子树里两张都要抓（根.png 不在这个文件夹里，不该抓）");
-
-        std::fs::rename(&from, &to).unwrap();
-        /* 模拟 am_move 的收尾：源子树整棵清掉（目录已不存在），目标子树递归索引 */
-        {
-            let la = app.libs.iter().find(|l| l.id == a_id).unwrap();
-            crate::db::purge_subtree(&la.conn, &from).unwrap();
-            let lb = app.libs.iter_mut().find(|l| l.id == b_id).unwrap();
-            let cancel = std::sync::atomic::AtomicBool::new(false);
-            crate::scan::scan_root(
-                &mut lb.conn,
-                &to,
-                &crate::scan::ScanOptions::default(),
-                &cancel,
-                |_| {},
-            )
-            .unwrap();
-        }
-        let st = app.apply_carry(&carries, &[(from.clone(), to.clone())]).unwrap();
-        assert_eq!(st.carried, 2, "两张都要写回目标库");
-        assert!(st.tags >= 2, "两个标签都要跟过去");
-
-        app.set_current_lib(&b.to_string_lossy()).unwrap();
-        let moved = app
-            .list(&model::AssetQuery { recursive: true, limit: Some(10), ..Default::default() })
-            .unwrap();
-        let m1 = moved.iter().find(|r| r.name == "一.png").expect("一.png 要在 B 库");
-        let m2 = moved.iter().find(|r| r.name == "二.png").expect("二.png 要在 B 库");
-        assert_eq!(m1.rating, 3);
-        assert_eq!(m2.rating, 4);
-        let tags = app.tags().unwrap();
-        assert!(tags.iter().any(|t| t.name == "甲" && t.count == 1), "{tags:?}");
-        assert!(tags.iter().any(|t| t.name == "乙" && t.count == 1), "{tags:?}");
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// 0.4.7：空壳清理 —— 0 的标签/分组/快照要删掉，但**刚建的和别的库的不许动**。
-    #[test]
-    fn empty_shelves_are_pruned_but_fresh_ones_survive() {
-        let d = tmp("prune");
-        let a = d.join("库A");
-        let b = d.join("库B");
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        std::fs::write(a.join("x.png"), b"x").unwrap();
-        std::fs::write(b.join("y.png"), b"y").unwrap();
-
-        let mut app = App::open(d.join("data")).unwrap();
-        app.scan(&a.to_string_lossy(), |_| {}).unwrap();
-        app.scan(&b.to_string_lossy(), |_| {}).unwrap();
-        let a_id = app.lib_for_path(&a.to_string_lossy()).unwrap();
-        let b_id = app.lib_for_path(&b.to_string_lossy()).unwrap();
-
-        /* 两边各建一套空的分组/快照；标签直接插（没有"建了但不关联"的公开 API） */
-        app.set_current_lib(&a.to_string_lossy()).unwrap();
-        app.coll_create("空分组").unwrap();
-        app.snapshot_create("空快照").unwrap();
-        app.set_current_lib(&b.to_string_lossy()).unwrap();
-        app.coll_create("空分组").unwrap();
-        app.snapshot_create("空快照").unwrap();
-        for (id, name) in [(a_id, "空标签"), (b_id, "空标签")] {
-            let l = app.libs.iter().find(|l| l.id == id).unwrap();
-            l.conn
-                .execute(
-                    "INSERT INTO tags (name, created_at) VALUES (?1, ?2)",
-                    rusqlite::params![name, db::now_ts()],
-                )
-                .unwrap();
-        }
-
-        /* ① 宽限内：全是刚建的，一个都不许删 */
-        app.prune_empty_shelves(EMPTY_SHELF_GRACE).unwrap();
-        assert!(app.tags().unwrap().iter().any(|t| t.name == "空标签"), "刚建的标签不能被清");
-        assert!(app.coll_list().unwrap().iter().any(|c| c.name == "空分组"));
-
-        /* ② 把它们改成"很久以前建的"，这次就该清掉了 */
-        let old = db::now_ts() - 10_000;
-        for l in &app.libs {
-            l.conn
-                .execute("UPDATE tags SET created_at=?1", rusqlite::params![old])
-                .unwrap();
-            l.conn
-                .execute("UPDATE collections SET created_at=?1", rusqlite::params![old])
-                .unwrap();
-            l.conn
-                .execute("UPDATE snapshots SET created_at=?1", rusqlite::params![old])
-                .unwrap();
-        }
-        let st = app.prune_empty_shelves(EMPTY_SHELF_GRACE).unwrap();
-        assert_eq!(st.tags, 2, "两个库各一个空标签");
-        assert_eq!(st.colls, 2);
-        assert_eq!(st.snaps, 2);
-        assert!(app.tags().unwrap().iter().all(|t| t.name != "空标签"));
-        assert!(app.coll_list().unwrap().is_empty());
-        assert!(app.snapshot_list().unwrap().is_empty());
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
 }

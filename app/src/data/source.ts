@@ -1,14 +1,14 @@
 import type {
+  AssetShelves,
   Asset,
   AutoRule,
-  AutoTag,
+  BackupEntry,
   BoardAnnRow,
   BoardItemDto,
   BoardLink,
   BoardMounted,
   BoardNote,
   BoardPastedItem,
-  CollRow,
   DataRootInfo,
   DeliverTargets,
   DirNode,
@@ -18,27 +18,38 @@ import type {
   ImportFilesReport,
   ImportReport,
   ItemStat,
+  LibRemovePlan,
+  LibRemovePreview,
   LibraryZipOut,
   MoveOutcome,
   MovePlan,
   MovePolicy,
   PackageOut,
+  PaletteData,
+  PruneOpts,
+  PrunePreview,
+  PruneStat,
   Query,
+  RecountProgress,
   RefItem,
   RenameItem,
   RenameResult,
+  RepairReport,
+  ResetPlan,
+  ResetScope,
   ResizeOut,
+  RestoreReport,
   ScanProgress,
   ScanResult,
+  ShelfAddReport,
+  ShelfGroupRow,
+  ShelfKind,
+  ShelfPage,
+  ShelfRow,
+  ShelfStats,
+  ShelfTagTree,
   SimilarPair,
-  SnapshotAdd,
-  SnapshotResolve,
-  SnapshotRow,
-  SnapshotStats,
-  SnapshotZip,
   Source,
-  TagCount,
-  TagGroup,
   TrashEntry,
   UpdateInfo,
   WarmProgress,
@@ -116,22 +127,93 @@ export const tauriSource: Source = {
   setNote: (id: number, note: string) => invoke!<void>("am_set_note", { id, note }),
   setSource: (id: number, url: string) => invoke!<void>("am_set_source", { id, url }),
   openUrl: (url: string) => invoke!<void>("am_open_url", { url }),
-  tags: () => invoke!<TagCount[]>("am_tags"),
-  autoTags: () => invoke!<TagCount[]>("am_auto_tags"),
-  autoTagsFor: (a, manual) => invoke!<AutoTag[]>("am_auto_tags_for", { asset: a, manual }),
-  assetTags: (ids) => invoke!<[number, string[]][]>("am_asset_tags", { ids }),
-  tagCreate: (name) => invoke!<void>("am_tag_create", { name }),
-  tagAssets: (ids, tag) => invoke!<number>("am_tag_assets", { ids, tag }),
-  untagAssets: (ids, tag) => invoke!<number>("am_untag_assets", { ids, tag }),
-  deleteTag: (tag) => invoke!<number>("am_delete_tag", { tag }),
-  tagGroups: () => invoke!<TagGroup[]>("am_tag_groups"),
-  setTagColor: (tag, color) => invoke!<void>("am_tag_set_color", { tag, color }),
-  setTagGroup: (tag, group) => invoke!<void>("am_tag_set_group", { tag, group }),
-  renameTag: (oldName, newName) => invoke!<number>("am_tag_rename", { old: oldName, new: newName }),
-  newGroup: (name) => invoke!<void>("am_group_new", { name }),
-  renameGroup: (oldName, newName) => invoke!<void>("am_group_rename", { old: oldName, new: newName }),
-  setGroupColor: (name, color) => invoke!<void>("am_group_set_color", { name, color }),
-  deleteGroup: (name) => invoke!<number>("am_group_delete", { name }),
+  /* ---------------- 分类（0.8：shelves 一套） ----------------
+     参数名一律照 `src-tauri/src/main.rs` 的 `am_shelf_*` 函数签名写；
+     可空参数显式 `?? null`（undefined 在 IPC 序列化里会被整条丢掉）。 */
+  shelfList: (kind) => invoke!<ShelfRow[]>("am_shelf_list", { kind: kind ?? null }),
+  shelfCreate: (kind, name, color, grp, rule) =>
+    invoke!<number>("am_shelf_create", {
+      kind,
+      name,
+      color: color ?? null,
+      grp: grp ?? null,
+      rule: rule ?? null,
+    }),
+  shelfRename: (id, name) => invoke!<void>("am_shelf_rename", { id, name }),
+  shelfDelete: (id, backup = true) => invoke!<void>("am_shelf_delete", { id, backup }),
+  shelfSetColor: (id, color) => invoke!<void>("am_shelf_set_color", { id, color: color ?? null }),
+  shelfSetGroup: (id, grp) => invoke!<void>("am_shelf_set_group", { id, grp: grp ?? null }),
+  shelfGetRule: (id) => invoke!<AutoRule | null>("am_shelf_get_rule", { id }),
+  shelfSetRule: (id, rule) => invoke!<void>("am_shelf_set_rule", { id, rule }),
+  shelfCopy: (src, dstKind, name) =>
+    invoke!<ShelfRow>("am_shelf_copy", { src, dstKind, name }),
+  shelfStats: (id) => invoke!<ShelfStats>("am_shelf_stats", { id }),
+  shelfTagTree: () => invoke!<ShelfTagTree>("am_shelf_tag_tree"),
+  shelfGroupList: () => invoke!<ShelfGroupRow[]>("am_shelf_group_list"),
+  shelfGroupNew: (name) => invoke!<number>("am_shelf_group_new", { name }),
+  shelfGroupRename: (id, name) => invoke!<void>("am_shelf_group_rename", { id, name }),
+  shelfGroupSetColor: (id, color) =>
+    invoke!<void>("am_shelf_group_set_color", { id, color: color ?? null }),
+  shelfGroupDelete: (id) => invoke!<void>("am_shelf_group_delete", { id }),
+  shelfItemsPage: (id, cursor, limit) =>
+    invoke!<ShelfPage>("am_shelf_items_page", {
+      id,
+      cursor: cursor ?? null,
+      limit: limit ?? 200,
+    }),
+  shelfRulePage: (id, cursor, limit) =>
+    invoke!<ShelfPage>("am_shelf_rule_page", {
+      id,
+      cursor: cursor ?? null,
+      limit: limit ?? 200,
+    }),
+  shelfItemsAdd: (id, gids) => invoke!<ShelfAddReport>("am_shelf_items_add", { id, gids }),
+  shelfItemsAddFromShelf: (dst, src, cap) =>
+    invoke!<ShelfAddReport>("am_shelf_items_add_from_shelf", {
+      dst,
+      src,
+      cap: cap ?? null,
+    }),
+  shelfItemsAddFromRule: (dst, ruleShelf, cap) =>
+    invoke!<ShelfAddReport>("am_shelf_items_add_from_rule", {
+      dst,
+      ruleShelf,
+      cap: cap ?? null,
+    }),
+  shelfItemsRemove: (id, gids) => invoke!<number>("am_shelf_items_remove", { id, gids }),
+  shelvesOfAsset: (gid) => invoke!<ShelfRow[]>("am_shelves_of_asset", { gid }),
+  shelvesOfAssets: (gids) => invoke!<AssetShelves[]>("am_shelves_of_assets", { gids }),
+  shelfRulesFor: (gid) => invoke!<string[]>("am_shelf_rules_for", { gid }),
+  shelfOpen: (id) => invoke!<number>("am_shelf_open", { id }),
+  shelfPaste: (id) => invoke!<BoardPastedItem>("am_shelf_paste", { id }),
+  shelfRecount: (id, batch) =>
+    invoke!<RecountProgress>("am_shelf_recount", { id, batch: batch ?? null }),
+  shelfRepair: (limit) => invoke!<RepairReport>("am_shelf_repair", { limit: limit ?? null }),
+  shelfPruneEmpty: (dryRun = true) =>
+    invoke!<PruneStat>("am_shelf_prune_empty", { dryRun }),
+  shelfPrunePlaceholders: (opts) =>
+    invoke!<PrunePreview>("am_shelf_prune_placeholders", { opts }),
+  shelfReset: (scope, dryRun = true) =>
+    invoke!<ResetPlan>("am_shelf_maintenance_reset", { scope, dryRun }),
+  shelfRestoreBackup: (path) =>
+    invoke!<RestoreReport>("am_shelf_restore_backup", { path: path ?? null }),
+  shelfListBackups: () => invoke!<BackupEntry[]>("am_shelf_list_backups"),
+  libRemovePlan: (libId) => invoke!<LibRemovePreview>("am_lib_remove_plan", { libId }),
+  libRemove: (libId, plan) =>
+    invoke!<{
+      libId: number;
+      membersDetached: number;
+      filesTrashed: number;
+      retryNeeded: boolean;
+      backupPath: string;
+    }>("am_lib_remove", { libId, plan }),
+  /* 分类文件导出导入（schema 2 清单，`am_shelf_*`；原图打包 0.8 不提供，后端恒 null） */
+  shelfExportManifest: (id) => invoke!<string | null>("am_shelf_export", { id }),
+  shelfExportZip: (id) => invoke!<number[] | null>("am_shelf_export_zip", { id }),
+  shelfImportManifest: () =>
+    invoke!<ImportReport | null>("am_shelf_import", { json: null, dryRun: false }),
+  shelfCombine: (ids, name, mode) =>
+    invoke!<number>("am_shelf_combine", { ids, name, mode }),
   remove: (paths: string[]) => invoke!<number>("am_delete", { paths }),
   undo: () => invoke!<string>("am_undo"),
   cacheStat: () => invoke!<[number, number]>("am_cache_stat"),
@@ -234,35 +316,12 @@ export const tauriSource: Source = {
   deliverTargets: () => invoke!<DeliverTargets>("am_deliver_targets"),
   boardMount: (board, path) => invoke!<BoardMounted>("am_board_mount", { board, path }),
 
-  /* ---------------- 分组（0.2.x） ---------------- */
-  collList: () => invoke!<CollRow[]>("am_coll_list"),
-  collCreate: (name) => invoke!<number>("am_coll_create", { name }),
-  collRename: (id, name) => invoke!<void>("am_coll_rename", { id, name }),
-  collDelete: (id) => invoke!<void>("am_coll_delete", { id }),
-  collAdd: (id, ids) => invoke!<number>("am_coll_add", { id, ids }),
-  collAddTag: (id, tag) => invoke!<number>("am_coll_add_tag", { id, tag }),
-  collRemove: (id, ids) => invoke!<number>("am_coll_remove", { id, ids }),
-  collOf: (gid) => invoke!<number[]>("am_coll_of", { gid }),
-  collOpen: (id) => invoke!<number>("am_coll_open", { coll: id }),
-  collPaste: (id) => invoke!<BoardPastedItem>("am_coll_paste", { coll: id }),
+  /* ---------------- 全局命令面板（Ctrl+K，0.7.0） ---------------- */
+  paletteData: () => invoke!<PaletteData>("am_palette_data"),
+  paletteClose: () => invoke!<void>("am_palette_close"),
+  paletteMain: () => invoke!<void>("am_palette_main"),
 
-  /* ---------------- 快照（0.12.0） ---------------- */
-  snapshotList: () => invoke!<SnapshotRow[]>("am_snapshot_list"),
-  snapshotStats: (id) => invoke!<SnapshotStats>("am_snapshot_stats", { snapshot: id }),
-  snapshotCreate: (name) => invoke!<number>("am_snapshot_create", { name }),
-  snapshotRename: (id, name) => invoke!<void>("am_snapshot_rename", { id, name }),
-  snapshotDelete: (id) => invoke!<void>("am_snapshot_delete", { id }),
-  snapshotAdd: (id, ids) => invoke!<SnapshotAdd>("am_snapshot_add", { snapshot: id, ids }),
-  snapshotAddTag: (id, tag) => invoke!<SnapshotAdd>("am_snapshot_add_tag", { snapshot: id, tag }),
-  snapshotResolve: (id) => invoke!<SnapshotResolve>("am_snapshot_resolve", { snapshot: id }),
-  snapshotRemove: (id, hashes) => invoke!<number>("am_snapshot_remove", { snapshot: id, hashes }),
-  /* 灵感板 Delete：板上只有 gid，快照条目认的是内容哈希 —— 换算在后端做 */
-  snapshotRemoveAssets: (id, ids) =>
-    invoke!<number>("am_snapshot_remove_assets", { snapshot: id, ids }),
-  snapshotExport: (id) => invoke!<string | null>("am_snapshot_export", { snapshot: id }),
-  snapshotImport: () =>
-    invoke!<[number, string, number, number] | null>("am_snapshot_import"),
-  snapshotExportZip: (id) => invoke!<SnapshotZip | null>("am_snapshot_export_zip", { snapshot: id }),
+  /* ---------------- 双击导入 / 界面导入 / 资产包导出（与分类无关，走 assets 管线） ---------------- */
   /* 双击导入（0.4.2）：路径由后端经 `am://open-file` 递进来，这里只负责调一次。 */
   openImportFile: (path) => invoke!<ImportReport | null>("am_open_import_file", { path }),
   /* 界面导入（0.4.2）：任意格式的文件复制进当前文件夹 */
@@ -273,10 +332,6 @@ export const tauriSource: Source = {
     invoke!<PackageOut | null>("am_export_package", { path: path ?? null }),
   exportLibraryZip: (path) =>
     invoke!<LibraryZipOut | null>("am_export_library_zip", { path: path ?? null }),
-  snapshotOpen: (id) => invoke!<number>("am_snapshot_open", { snapshot: id }),
-  snapshotPaste: (id) => invoke!<BoardPastedItem>("am_snapshot_paste", { snapshot: id }),
-  snapshotCombine: (ids, name, mode) =>
-    invoke!<[number, number, number]>("am_snapshot_combine", { ids, name, mode }),
   boardLayout: (board) =>
     invoke!<[number, number, number, number, number, number][]>("am_board_layout", { board }),
   boardPlace: (board, rows) => invoke!<number>("am_board_place", { board, rows }),
@@ -335,8 +390,6 @@ export const tauriSource: Source = {
   refsUsing: (id) => invoke!<RefItem[]>("am_refs_using", { id }),
   renamePlan: (ids, rule) => invoke!<RenameItem[]>("am_rename_plan", { ids, rule }),
   renameApply: (items) => invoke!<RenameResult>("am_rename_apply", { items }),
-  tagGetRule: (tag) => invoke!<AutoRule | null>("am_tag_get_rule", { tag }),
-  tagSetRule: (tag, rule) => invoke!<void>("am_tag_set_rule", { tag, rule }),
   libFiles: () => invoke!<[string, string, number][]>("am_lib_files"),
   resizeSave: (path, maxEdge, format) =>
     invoke!<ResizeOut | null>("am_resize_save", { path, maxEdge, format }),

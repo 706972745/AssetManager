@@ -1,8 +1,10 @@
 import { memo, useEffect, useRef, useState } from "react";
 import type { TagCount, TagGroup } from "../types";
-import { autoTagLabel, colorClass, groupAutoTags, isAutoTag } from "../lib/tags";
+import { fmtCount } from "../types";
+import { autoTagLabel, colorClass, isAutoTag } from "../lib/tags";
 import { DOCK_LEAVE_DELAY, getActiveDock, setActiveDock, useDockHover } from "../lib/dockHover";
 import { setDockOpen, useDockOpen } from "../lib/dockOpen";
+import { setSideHold, useSideReveal } from "../lib/sideReveal";
 import { BlinkCaretInput, Icon } from "./ui";
 import { useT } from "../lib/i18n";
 
@@ -55,6 +57,7 @@ function TagDockImpl({
   onEditGroup,
   onNewGroup,
   onNewTag,
+  onNewRule,
   onTagMenu,
   onGroupMenu,
   hold,
@@ -70,6 +73,8 @@ function TagDockImpl({
   onNewGroup: (name: string) => void;
   /** 新建一个空标签（owner 2026-11-18：标签面板里该建标签，不是建分组） */
   onNewTag: (name: string) => void;
+  /** 新建自动标签（`kind='rule'`，AM081-532）：弹创建卡片，`(x,y)` 是按钮位置 */
+  onNewRule: (x: number, y: number) => void;
   /** 右键一条标签 → 交给 App 弹自己的菜单（不要整库那套） */
   onTagMenu: (tag: string, x: number, y: number) => void;
   onGroupMenu: (name: string, x: number, y: number) => void;
@@ -91,6 +96,8 @@ function TagDockImpl({
 
   const activeDock = useDockHover();
   const dockOpen = useDockOpen();
+  /** p15：新建标签 / 自动标签后侧栏与标签面板临时强展（见 lib/sideReveal） */
+  const reveal = useSideReveal();
 
   const dockEnter = () => {
     if (leaveTimer.current !== null) {
@@ -120,8 +127,16 @@ function TagDockImpl({
   );
 
   /* 0.5.11（owner）：不再有"自动固定" —— 正在筛某个标签也不再撑开面板；
-     展开只来自悬停 / 拖拽 hold / 面板内聚焦，常驻只能靠用户点「固定」。 */
-  const open = pinned || activeDock === DOCK_ID || !!hold || focusHold;
+     展开只来自悬停 / 拖拽 hold / 面板内聚焦，常驻只能靠用户点「固定」。
+     p15（owner 18:47）：**正在新建标签（输入框开着）**时面板必须保持展开；刚建完
+     由 `revealSideDock("tags")` 临时强展，新行可见。 */
+  const open =
+    pinned || activeDock === DOCK_ID || !!hold || focusHold || adding || reveal === "tags";
+  /** 面板里的就地输入/过滤框聚焦期间按住侧栏抽屉（指针离开左缘也不收） */
+  useEffect(() => {
+    setSideHold("tags:editing", adding || focusHold);
+    return () => setSideHold("tags:editing", false);
+  }, [adding, focusHold]);
   /** 「已固定」只认手动：以前把"选中项撑开"也算成已固定，开关看着是开的，点了没反应 */
   const showingPinned = pinned;
   /** 两块同时开 → 各让一步 */
@@ -142,6 +157,14 @@ function TagDockImpl({
     const t = window.setTimeout(() => addRef.current?.querySelector("input")?.focus(), 40);
     return () => window.clearTimeout(t);
   }, [adding]);
+
+  /* 自动标签段（`autoTags` = kind='rule' 的 shelf 行）：新建/首次出现时自动展开 ——
+     用户刚建完一条自动标签（AM081-532），新行就在这一段的折叠里，不展开等于"点了没反应"。 */
+  const prevAutoLen = useRef(0);
+  useEffect(() => {
+    if (autoTags.length > prevAutoLen.current) setAutoOpen(true);
+    prevAutoLen.current = autoTags.length;
+  }, [autoTags.length]);
 
   // Esc：先取消固定再收起（输入框里的 Esc 归输入框自己处理）
   useEffect(() => {
@@ -173,7 +196,11 @@ function TagDockImpl({
     const v = draft.trim();
     setAdding(false);
     setDraft("");
-    if (v) onNewTag(v);
+    if (v) {
+      /* 过滤词清掉：否则刚建的标签可能被搜得看不见（owner：新建行要可见） */
+      setQ("");
+      onNewTag(v);
+    }
   };
 
   const colorOf = (name: string) => tags.find((t) => t.name === name)?.color ?? null;
@@ -182,11 +209,24 @@ function TagDockImpl({
   const hit = (s: string, label?: string) =>
     !needle || s.toLowerCase().includes(needle) || (label ?? "").toLowerCase().includes(needle);
   const shownTags = tags.filter((t) => hit(t.name));
-  const shownAuto = autoTags.filter((t) => hit(t.name, autoTagLabel(t.name)));
+  /* AM081-533：0.8 的 `autoTags` 是 `kind='rule'` 的 shelf，名字是用户起的（`bigjpg`），
+     没有 `fmt:/kind:` 这类命名空间前缀 —— 以前走 `groupAutoTags` 会被 `namespaceOf` 全部丢弃。
+     行名直接显示 shelf 名（不套 `autoTagLabel`，避免把用户起的名字按旧命名空间改写）。 */
+  const shownAuto = autoTags.filter((t) => hit(t.name));
 
-  /** 组内排序：按使用数降序，同数按名字（「常用的浮前面」在组内也一样） */
+  /** 组内排序：按使用数降序，同数按名字（「常用的浮前面」在组内也一样）。
+      计数未知（`null`）排在末尾：**不参与算术**（`null - x` 在 JS 里是 0，会把未知当"没有"）。 */
   const sortIn = (list: TagCount[]) =>
-    [...list].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+    [...list].sort(
+      (a, b) => (b.count ?? -1) - (a.count ?? -1) || a.name.localeCompare(b.name)
+    );
+
+  /** 组内一行的合计：只要有**一行**的计数未知，合计就是未知（`null`）——
+      把"已知那几行"相加当组总数，等于让未知悄悄变成少算。 */
+  const sumCount = (list: TagCount[]): number | null =>
+    list.some((x) => x.count == null)
+      ? null
+      : list.reduce((n, x) => n + (x.count ?? 0), 0);
 
   const row = (tag: TagCount, isAuto = false) => (
     <div
@@ -200,6 +240,9 @@ function TagDockImpl({
       /* 拖放落点：把素材拖到标签上 = 打这个标签（只建关联，文件不动）。
          自动标签**不是落点** —— 它由规则推导，手工塞不进去。 */
       data-drop-tag={isAuto ? undefined : tag.name}
+      /* 自动标签行不是落点，但要**说清楚为什么**：没有这个标记，拖到自动标签上
+         会和「面板里没对准任何一行」一样静默（0.8.1 owner 复测报"拖过去加不进去"）。 */
+      data-drop-deny={isAuto ? "auto" : undefined}
       onClick={() => onPickTag(activeTag === tag.name ? null : tag.name)}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
@@ -217,10 +260,10 @@ function TagDockImpl({
            用户右键自动标签时"什么都没发生"，报的就是「标签右击菜单打不开」。 */
         onTagMenu(tag.name, e.clientX, e.clientY);
       }}
-      title={`${isAuto ? autoTagLabel(tag.name) : tag.name} · ${tag.count}`}
+      title={`${tag.name} · ${fmtCount(tag.count)}`}
     >
       <span className="tag-dot" aria-hidden />
-      <span className="tag-row-name">{isAuto ? autoTagLabel(tag.name) : tag.name}</span>
+      <span className="tag-row-name">{tag.name}</span>
       {!isAuto && (
         <button
           className="tag-row-more"
@@ -234,7 +277,7 @@ function TagDockImpl({
           <Icon name="more" size={12} stroke={2} />
         </button>
       )}
-      <span className="tag-row-count tabular">{tag.count}</span>
+      <span className="tag-row-count tabular">{fmtCount(tag.count)}</span>
     </div>
   );
 
@@ -268,10 +311,7 @@ function TagDockImpl({
       >
         <Icon name="tag" size={15} stroke={1.5} className="tag-dock-icon" />
         <span className="tag-dock-title">{t("dock.tags.panel")}</span>
-        {/* 0.4.24：同分组 —— 点标签只在**当前素材库**里筛，标出范围省得用户猜 */}
-        <span className="tag-dock-scope" title={t("dock.scope_tip")}>
-          {t("dock.scope")}
-        </span>
+        {/* 0.8：标签是全局的、跨库；不再有"仅当前库"的假徽标（范围由列表上方的来源提示表达） */}
 
         {/* 收起时也要看得见「正在按什么筛」，否则状态被藏起来 */}
         {activeTag ? (
@@ -337,6 +377,22 @@ function TagDockImpl({
             <Icon name="plus" size={11} stroke={1.8} />
             <span>{t("dock.tags.new_short")}</span>
           </button>
+          {/* 自动标签（kind='rule'）唯一的创建入口（AM081-532）：以前没有它，用户按提示
+              「改用自动标签」也无处可建。点开填名称 + 规则条件，建完自动标签段自动展开。 */}
+          <button
+            className="tag-tool-btn"
+            title={t("dock.tags.new_rule_tip")}
+            aria-label={t("dock.tags.new_rule_tip")}
+            onClick={(e) => {
+              /* 新建的自动标签要看得见：先把过滤词清掉（同「+ 标签」） */
+              setQ("");
+              const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+              onNewRule(r.left + r.width / 2, r.bottom + 4);
+            }}
+          >
+            <Icon name="plus" size={11} stroke={1.8} />
+            <span>{t("dock.tags.new_rule")}</span>
+          </button>
         </div>
 
         {adding && (
@@ -393,9 +449,7 @@ function TagDockImpl({
                   >
                     <Icon name="more" size={12} stroke={2} />
                   </button>
-                  <span className="tag-row-count tabular">
-                    {items.reduce((n, m) => n + m.count, 0)}
-                  </span>
+                  <span className="tag-row-count tabular">{fmtCount(sumCount(items))}</span>
                 </div>
                 {!isClosed && items.map((t) => row(t))}
                 {!isClosed && items.length === 0 && (
@@ -429,13 +483,7 @@ function TagDockImpl({
                 </span>
                 {t("dock.tags.auto")}
               </div>
-              {autoOpen &&
-                groupAutoTags(shownAuto).map((sec) => (
-                  <div key={sec.ns} className="tag-ns">
-                    <div className="tag-ns-row">{sec.label}</div>
-                    {sec.items.map((t) => row(t, true))}
-                  </div>
-                ))}
+              {autoOpen && shownAuto.map((t) => row(t, true))}
             </>
           )}
 

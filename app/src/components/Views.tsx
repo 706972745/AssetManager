@@ -47,6 +47,8 @@ interface Props {
   /** 框选结果（T11） */
   onPickMany: (ids: number[], additive: boolean) => void;
   onOpen: (a: Asset) => void;
+  /** 用**默认程序**打开原文件（Shift + 双击，owner 2026-12-11） */
+  onOpenDefault: (a: Asset) => void;
   /** 按住图拖动超过 6px → 开始一次**应用内拖拽**（浮层、落点、出窗交系统都在 App 里） */
   onBeginDrag: (a: Asset, x: number, y: number) => void;
   onNearBottom: () => void;
@@ -77,6 +79,7 @@ export function AssetView({
   onPick,
   onPickMany,
   onOpen,
+  onOpenDefault,
   onBeginDrag,
   onNearBottom,
   thumbSrc,
@@ -461,9 +464,11 @@ export function AssetView({
               selected={selectedIds.has(r.a.id)}
               failed={failed.has(r.a.id) || r.a.thumbState === THUMB_FAILED}
               src={thumbSrc(r.a, THUMB_PX[sizeIndex] ?? 384)}
+              rawSrc={thumbSrc(r.a, 0)}
               onFail={failTile}
               onPick={pickTile}
               onOpen={openTile}
+              onOpenDefault={onOpenDefault}
               onPress={pressTile}
               onHintEnter={showHint}
               onHintMove={moveHint}
@@ -598,9 +603,11 @@ const Tile = memo(function Tile({
   selected,
   failed,
   src,
+  rawSrc,
   onFail,
   onPick,
   onOpen,
+  onOpenDefault,
   onPress,
   onHintEnter,
   onHintMove,
@@ -611,9 +618,13 @@ const Tile = memo(function Tile({
   selected: boolean;
   failed: boolean;
   src: string;
+  /** 原文件（`px=0`）：缩略图出不来时退回它（owner 2026-12-11：「用本来的图片显示，模糊也没事」） */
+  rawSrc: string;
   onFail: (id: number) => void;
   onPick: (a: Asset, mods: { ctrl: boolean; shift: boolean }) => void;
   onOpen: (a: Asset) => void;
+  /** Shift + 双击：用默认程序打开原文件（主界面与灵感板同一条手势） */
+  onOpenDefault: (a: Asset) => void;
   onPress: (a: Asset, e: React.MouseEvent) => void;
   onHintEnter: (a: Asset, x: number, y: number) => void;
   onHintMove: (x: number, y: number) => void;
@@ -623,8 +634,20 @@ const Tile = memo(function Tile({
 }) {
   /* `loadedSrc` 只记录「已经画出来的那张」，和 src 不一致时说明在换图 */
   const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
+  /* 缩略图失败 → 退回**原文件**再试一次（0.7.0）。
+     为什么要这一步：`thumb://` 出不了图的格式（.tga/.dds/.xcf/.ktx2… 或内嵌预览坏掉的 PSD）
+     在界面上只剩一块「暂无预览」的灰块，而其中相当一部分 WebView 自己就能解码 ——
+     直接把原文件按 `px=0` 拿来显示，糊一点也远好过什么都没有（owner 原话）。
+     `rawDead` 才是真的"这张没有可看的图"。 */
+  const [rawTried, setRawTried] = useState(failed);
+  const [rawDead, setRawDead] = useState(false);
+  useEffect(() => {
+    /* 后端标了 THUMB_FAILED / 本次已失败：直接从原文件开始，省掉一次必然 404 的请求 */
+    if (failed && !rawTried) setRawTried(true);
+  }, [failed, rawTried]);
+  const curSrc = rawTried && !rawDead ? rawSrc : src;
   const a = rect.a;
-  const ready = loadedSrc === src;
+  const ready = loadedSrc === curSrc;
   /* 这类文件没有缩略图可出（json / pdf / 音频 / 模型…），直接画"代替缩略图"的卡片 */
   const noPreview = !PREVIEWABLE_KINDS.has(a.kind);
 
@@ -696,8 +719,16 @@ const Tile = memo(function Tile({
       style={{ left: rect.x, top: rect.y, width: rect.w, height: rect.h, transform: "translateZ(0)" }}
       onClick={(e) => onPick(a, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey })}
       onDoubleClick={(e) => {
-        /* 多选手势（Ctrl / Shift + 双击）不打开大图：否则选着选着就弹灯箱 */
-        if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+        /* Shift + 双击 = 用**默认程序**打开原文件（owner 2026-12-11）。
+           必须排在"多选手势不打开"之前：Shift 在这里不是加选，是"换一种打开方式"。
+           和灵感板上的同一条手势逐字对应（Board.tsx 的画布双击）。 */
+        if (e.shiftKey) {
+          e.preventDefault();
+          onOpenDefault(a);
+          return;
+        }
+        /* 多选手势（Ctrl / ⌘ + 双击）不打开大图：否则选着选着就弹灯箱 */
+        if (e.ctrlKey || e.metaKey) return;
         onOpen(a);
       }}
       onMouseEnter={(e) => onHintEnter(a, e.clientX, e.clientY)}
@@ -720,20 +751,25 @@ const Tile = memo(function Tile({
             style={{ background: paletteBg(a.palette) }}
             aria-hidden="true"
           />
-          {!failed && loadedSrc && !ready && (
+          {!rawDead && loadedSrc && !ready && (
             <img className="tile-img ghost" src={loadedSrc} alt="" draggable={false} aria-hidden />
           )}
-          {!failed && (
+          {!rawDead && (
             <img
               ref={imgRef}
               className={`tile-img ${ready ? "in" : "out"}`}
-              src={src}
+              src={curSrc}
               alt=""
               decoding="async"
               draggable={false}
-              onLoad={() => setLoadedSrc(src)}
+              onLoad={() => setLoadedSrc(curSrc)}
               onError={() => {
-                setLoadedSrc(src);
+                /* 第一下是缩略图：失败就换原文件再试一次；原文件也不行才算"没有预览" */
+                if (!rawTried) {
+                  setRawTried(true);
+                  return;
+                }
+                setRawDead(true);
                 onFail(a.id);
               }}
             />
@@ -746,8 +782,8 @@ const Tile = memo(function Tile({
               <span className="tile-scroll-hint">Shift + 滚轮</span>
             </>
           )}
-          {!loadedSrc && !failed && <div className="tile-skel" />}
-          {failed && (
+          {!loadedSrc && !rawDead && <div className="tile-skel" />}
+          {rawDead && (
             <div className="tile-fail">
               <Icon name="image" size={18} stroke={1.4} />
               <span>暂无预览</span>
@@ -780,5 +816,6 @@ const Tile = memo(function Tile({
   p.selected === n.selected &&
   p.failed === n.failed &&
   p.src === n.src &&
+  p.rawSrc === n.rawSrc &&
   p.scrollInside === n.scrollInside
 );

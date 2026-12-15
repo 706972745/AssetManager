@@ -10,7 +10,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { onAppEvent, source } from "./data/source";
 import { setActiveDock, useDockHover } from "./lib/dockHover";
-import { setOwnDrag } from "./lib/ownDrag";
+import { revealSideDock } from "./lib/sideReveal";
+import { isOwnDrag, setOwnDrag } from "./lib/ownDrag";
 import { hotkeyBindings, loadHotkeys } from "./lib/hotkeys";
 import { clearProgress, setProgress, useProgress } from "./lib/progressStore";
 import { useEvent } from "./lib/useEvent";
@@ -19,6 +20,7 @@ import { UPDATE_RECHECK_TICK_MS, dueForUpdateCheck } from "./lib/updateGate";
 import {
   applyMainBorder,
   applyShadowColor,
+  fmtCount,
   fmtNum,
   fmtSize,
   loadPrefs,
@@ -37,6 +39,9 @@ import {
   type CollRow,
   type Query,
   type AutoRule,
+  type ShelfItem,
+  type ShelfRow,
+  type ShelfTagTree,
   type ScanProgress,
   type ScanResult,
   type SortKey,
@@ -61,10 +66,111 @@ import { SnapshotDock } from "./components/SnapshotDock";
 import { SnapshotPrompt } from "./components/SnapshotPrompt";
 /* AM-0003：截图「加到灵感板」的非模态回执条（只响应 board 这一条新去向） */
 import { SnipReceipt } from "./components/SnipReceipt";
+import { ShelfView } from "./components/ShelfView";
+import { PruneDialog } from "./components/PruneDialog";
+import { ResetDialog } from "./components/ResetDialog";
 import { TagEdit } from "./components/TagEdit";
+import { RuleCreate } from "./components/RuleCreate";
 import { COLOR_LABEL, autoTagLabel, isAutoTag, loadDenied, saveDenied } from "./lib/tags";
 import { activeLocale, t, useT } from "./lib/i18n";
 import { useDialog } from "./components/Dialog";
+
+/* ---------------- 0.8 分类：视图 DTO 适配（数据层是 shelves，视图层沿用旧形状） ----------------
+   三块侧栏面板（TagDock / CollDock / SnapshotDock）的入参保持不变（TagCount / CollRow /
+   SnapshotRow），把改动收在 App 这一层，等于"数据层换一套、视图层零风险"。 */
+
+/** 侧栏一行显示的张数：rule 读 `rule_cnt`，其余读 `live_cnt`。
+ *
+ *  **返回 `number | null`：null = 未知**（没算出来 / 计数是脏的），绝不退回 `item_cnt` ——
+ *  `item_cnt` 是**含占位卡**的行数，拿它顶上去等于把"找不到的"算成"在的"，侧栏数字就虚高
+ *  （AM081-501：用户看到 48 张，进分类只有 31 张是活的）。
+ *  显示的调用方一律走 `fmtCount()`（未知显示 `…`）。
+ *
+ *  TODO(AM081-508)：这里之后要不要在侧栏补 `· 缺 K` 后缀（快照/分组各自缺几张）属于
+ *  侧栏信息密度与 SIDE-13 口径，待 owner 裁决，本轮不动。
+ */
+function shelfShownCount(r: ShelfRow): number | null {
+  if (r.kind === "rule") return r.ruleCnt;
+  return r.liveCnt;
+}
+
+function toCollRow(r: ShelfRow): CollRow {
+  return { id: r.id, name: r.name, count: shelfShownCount(r), createdAt: r.createdAt };
+}
+
+function toSnapshotRow(r: ShelfRow): SnapshotRow {
+  return {
+    id: r.id,
+    name: r.name,
+    count: shelfShownCount(r),
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+  };
+}
+
+/** `ShelfItem` → 合成 `Asset`（分类视图的右键菜单 / 中键贴图用，AM081-529）。
+ *
+ *  分类筛选下主列表 `items` 是空的（`loadPage` 直接短路），全局右键 / 中键要认回
+ *  「点的是哪张素材」只能靠 ShelfView 报上来的当前页成员。这里只填菜单/贴图真正会读
+ *  的字段；`path` 的拼法跟后端 `join_dir_name` 一致（`dir_path` + `\\` + `name`）。 */
+function shelfItemAsAsset(it: ShelfItem): Asset {
+  const dir = it.dirPath.replace(/[\\/]+$/, "");
+  const path = dir ? `${dir}\\${it.name}` : it.name;
+  return {
+    id: it.gid ?? 0,
+    dirId: 0,
+    name: it.name,
+    ext: it.ext,
+    kind: 0,
+    size: it.size,
+    mtime: it.mtime,
+    addedAt: it.addedAt,
+    width: it.w,
+    height: it.h,
+    thumbState: 0,
+    quality: 0,
+    path,
+    rating: 0,
+    note: "",
+    sourceUrl: "",
+    palette: "",
+    color: "",
+  };
+}
+
+/** 从标签树派生三份视图 DTO（手工标签 / 自动标签 / 标签分组）。 */
+function deriveSideFromTree(tree: ShelfTagTree): {
+  tags: TagCount[];
+  autoTagCounts: TagCount[];
+  tagGroups: TagGroup[];
+} {
+  const tags: TagCount[] = [];
+  const autoTagCounts: TagCount[] = [];
+  /** `count` 允许 `null`（未知）—— 拿 `itemCnt` 回退会把占位卡算成"在的"，标签数字虚高 */
+  const push = (leafName: string, kind: string, count: number | null, color: string | null, group: string | null) => {
+    const tc: TagCount = { name: leafName, count, color, group };
+    if (kind === "rule") autoTagCounts.push(tc);
+    else tags.push(tc);
+  };
+  for (const g of tree.groups) {
+    for (const l of g.shelves) {
+      /* 后端 `TagLeaf` 序列化字段是 `shownCnt`（D1：rule→rule_cnt，其余→live_cnt）；
+         以前这里读不存在的 `ruleCnt/liveCnt` → undefined → 侧栏标签计数恒为「…」(AM081-534) */
+      push(l.name, l.kind, l.shownCnt, l.color, g.name);
+    }
+  }
+  for (const l of tree.ungrouped) {
+    push(l.name, l.kind, l.shownCnt, l.color, null);
+  }
+  const tagGroups: TagGroup[] = tree.groups.map((g) => ({
+    name: g.name,
+    color: g.color,
+    count: g.shelves.reduce((n, l) => n + (l.shownCnt ?? l.itemCnt), 0),
+    tags: g.shelves.length,
+  }));
+  return { tags, autoTagCounts, tagGroups };
+}
+
 
 /**
  * 类型筛选 → 后端 `kinds` 数组。**从 `Chrome.KINDS` 派生**，不再另存一份
@@ -90,6 +196,11 @@ const CHUNK = 200;
 /** `am://drag-move` push 通道的静默阈值：push 是 16ms 一拍，50ms 内来过就说明它活着，
  *  这一帧不必再走 `cursorPosition` 轮询；push 真丢了时 50ms 后轮询自动接管。 */
 const DRAG_PUSH_QUIET_MS = 50;
+/** 自有拖拽（OLE 交接）结束后，`ownDrag` 标记再留一小段宽限窗（AM081-525）：
+ *  WebView2 自己的 drop 事件走 Chromium 渲染进程的异步通道，实测常比
+ *  `am://drag-end` 晚到 —— 那一刻只能靠 `isOwnDrag` 认出「是自己拖回来的」。
+ *  宽限要短：过了这一会儿，用户从资源管理器真的把同一个文件拖进来仍算外部导入。 */
+const OWN_DRAG_LINGER_MS = 1500;
 
 /**
  * 现在是不是「用户想复制文字」的语境。
@@ -121,6 +232,9 @@ type DropTarget =
   | { kind: "snap"; id: number }
   | { kind: "dir"; path: string }
   | { kind: "titlebar" }
+  /* 明确「这里不能放」的落点：`reason` 是给用户看的那句话选哪一条用的
+     （目前只有 `auto`：自动标签由规则推导，手工塞不进去）。 */
+  | { kind: "deny"; reason: string }
   | null;
 
 /** 「把图片加入快照」弹层的四种来源（见 `snapPromptProps`） */
@@ -191,7 +305,7 @@ function snapPromptProps(p: SnapPromptState, snaps: SnapshotRow[]) {
       <>
         {t("app.dialog.snap_tag_a", { tag: p.tag })}
         {typeof p.count === "number"
-          ? t("app.dialog.snap_tag_count", { count: p.count })
+          ? t("app.dialog.snap_tag_count", { count: fmtCount(p.count) })
           : t("app.dialog.snap_tag_some")}
         {t("app.dialog.snap_tag_b")}
       </>
@@ -229,6 +343,7 @@ export default function App() {
         uiScale: prefs.uiScale,
         trashRetentionDays: prefs.trashRetentionDays,
         shadowColor: prefs.shadowColor,
+        peekSize: prefs.peekSize,
       })
       .catch(() => {});
     void source.setUiScale(prefs.uiScale).catch(() => {});
@@ -246,6 +361,9 @@ export default function App() {
     return s ? (s as SettingsKey) : undefined;
   }, []);
   const [settingsOpen, setSettingsOpen] = useState(() => !!bootSection);
+  /* 维护对话框（0.8）：清理无主占位 / 重置分类数据。入口在设置 →「维护」。 */
+  const [showPrune, setShowPrune] = useState(false);
+  const [showReset, setShowReset] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   /** 命令面板（T27）：Ctrl/⌘ + K 唤起 */
   const [cmdkOpen, setCmdkOpen] = useState(false);
@@ -305,16 +423,32 @@ export default function App() {
   /** 正按哪份快照筛（null = 不筛）。快照**仍跨库**：快照本身就是跨库收集的一批，
      这点和标签/分组不同，别顺手改成"当前库内" */
   const [snapFilter, setSnapFilter] = useState<number | null>(null);
+  /** 分类视图的"重载信号"：重算完计数 / 成员在别处变了就 +1，让**已经开着的**
+   *  `ShelfView` 重新拉第一页（AM081-514/529/530）。放在筛选 state 旁边：
+   *  下面几个 effect 的依赖数组要用到它。 */
+  const [shelfEpoch, setShelfEpoch] = useState(0);
   /** 记了多少条 / 现在找得回几张（只在打开快照时拉一次，走 core 的哈希缓存） */
   const [snapStats, setSnapStats] = useState<SnapshotStats | null>(null);
   /** 库根清单：只用于两件事 —— 「来自哪个库」的来源提示、
    *  以及判断当前筛选的分组/快照所属库是不是已经被移除（否则会误显示成"空的"）。 */
   const [libRoots, setLibRoots] = useState<DirNode[]>([]);
   /** 库清单至少拉成功过一次 —— 没拉回来之前不能断言"这个库被移除了" */
-  const [libsReady, setLibsReady] = useState(false);
+  const [, setLibsReady] = useState(false);
   /* 新建 / 改名都是**侧栏就地输入**（照 FontManager，不弹窗）：状态放这里，
      因为「Ctrl+K → 新建快照」和快照右键「改名」都要能把它打开。 */
   const [snapCreating, setSnapCreating] = useState(false);
+  /** p15：主界面右键「新建分组」递进 CollDock 的就地输入令牌（自增一次 = 开一次） */
+  const [collStart, setCollStart] = useState(0);
+  /* p15（owner 18:47）：新建分组 / 快照 / 标签 / 自动标签 → 侧栏与对应面板临时展开，
+     新行可见（限时 3s；指针移进去后由常规 activeDock/focusHold 接管）。 */
+  const startSnapCreate = useEvent(() => {
+    revealSideDock("snapshots");
+    if (!snapCreating) setSnapCreating(true);
+  });
+  const startCollCreate = useEvent(() => {
+    revealSideDock("collections");
+    setCollStart((n) => n + 1);
+  });
   const [snapRenaming, setSnapRenaming] = useState<{ id: number; name: string } | null>(null);
   /**
    * 「把图片加入快照」那一层弹层的状态（要选目标快照，弹层比就地输入合适）。
@@ -330,11 +464,26 @@ export default function App() {
   /** 右键菜单点了「重命名」时递给 CollDock 的 id（它自己进就地输入） */
   const [collRenameId, setCollRenameId] = useState<number | null>(null);
   const [tagEdit, setTagEdit] = useState<
-    { kind: "tag" | "group"; name: string; x: number; y: number } | null
+    { kind: "tag" | "group" | "rule"; name: string; x: number; y: number } | null
   >(null);
+  /** 新建自动标签（`kind='rule'`）的卡片位置（null = 没开，AM081-532） */
+  const [ruleCreate, setRuleCreate] = useState<{ x: number; y: number } | null>(null);
   /** 正在编辑的标签的自动规则（T34）：null = 没有规则 */
   const [tagRule, setTagRuleState] = useState<AutoRule | null>(null);
   const [autoTagCounts, setAutoTagCounts] = useState<TagCount[]>([]);
+  /** 自动标签（`kind='rule'`）的名字集合：回调里同步区分"这条是自动标签还是手工标签"
+   *  （与 `autoTagCounts` 同步在 `reloadSideLists` 里刷新；AM081-532） */
+  const ruleNamesRef = useRef<Set<string>>(new Set());
+  /* 名字 → shelf id 的反查（0.8：分类操作一律按 id，界面按名字/分组名拿到 id 再调）。
+     用 ref 而不是 state：回调里要**同步**读当前映射，不必为它加一圈依赖。
+     与 `tags`/`tagGroups` 一起在 `reloadSideLists` 里刷新（同一份 tree 派生）。 */
+  const tagIdRef = useRef<Map<string, number>>(new Map());
+  const groupIdRef = useRef<Map<string, number>>(new Map());
+  /** 标签筛选 → shelf id 的异步解析结果（`tagIdRef` 里没有时由 effect 兜底建出）。
+   *  渲染时优先读 `tagIdRef`（同步、无闪烁），没有再退回这个 state。 */
+  const [tagShelfIdState, setTagShelfIdState] = useState<number | null>(null);
+  /** 解析失败（建不出来）→ 落回 AssetView 并提示一次，绝不用 id=0 调后端。 */
+  const [tagShelfMiss, setTagShelfMiss] = useState(false);
   /** 当前页素材的手工标签：id → 标签数组（一次 IPC 拿一页，不逐行查） */
   const [tagMap, setTagMap] = useState<Map<number, string[]>>(new Map());
   /** 批量打标签弹窗的目标（null = 关着） */
@@ -641,13 +790,10 @@ export default function App() {
       sort,
       cursor: c,
       limit: 200,
-      tag: tagFilter,
       color: colorFilter,
       minRating: ratingFilter,
-      collection: collFilter,
-      snapshot: snapFilter,
     }),
-    [dir?.id, kindKey, debounced, sort, tagFilter, colorFilter, ratingFilter, collFilter, snapFilter]
+    [dir?.id, kindKey, debounced, sort, colorFilter, ratingFilter]
   );
 
   const loadPage = useCallback(
@@ -668,6 +814,16 @@ export default function App() {
         itemsMode.current = "reset";
         setItems([]);
         setDone(true);
+        return;
+      }
+      /* 0.8：分组 / 快照 / 标签现在都是 shelf，成员**由 ShelfView 走 `am_shelf_items_page`**取，
+         `am_list` 不再有 tag/collection/snapshot 过滤（后端 `AssetQuery` 已删这三个字段）。
+         三种分类筛选都短路掉，避免发出"点了标签却列出全部素材"的查询。 */
+      if (tagFilter !== null || collFilter !== null || snapFilter !== null) {
+        itemsMode.current = "reset";
+        setItems([]);
+        setDone(true);
+        setLoading(false);
         return;
       }
       const my = ++reqRef.current;
@@ -751,9 +907,17 @@ export default function App() {
     }
     let alive = true;
     void source
-      .snapshotStats(snapFilter)
+      .shelfStats(snapFilter)
       .then((s) => {
-        if (alive) setSnapStats(s);
+        if (!alive) return;
+        /* 视图 DTO 与旧 `SnapshotStats({total,found,missing})` 同形：
+           total = 成员行数（含占位），found = live_cnt，missing = 三类占位之和。 */
+        setSnapStats({
+          total: s.itemCnt,
+          // 死字段：仅 missing 被显示；将来若显示 found 必须改 fmtCount（见 AM081-504）
+          found: s.liveCnt ?? 0,
+          missing: s.libGone + s.rowGone + s.fileGone,
+        });
       })
       .catch(() => {
         if (alive) setSnapStats(null);
@@ -761,7 +925,7 @@ export default function App() {
     return () => {
       alive = false;
     };
-  }, [snapFilter, refreshKey]);
+  }, [snapFilter, refreshKey, shelfEpoch]);
 
   /* 颜色计数（顶栏色板菜单用）：只在"库里可能变了"的时候拉，不跟着滚动刷新 */
   useEffect(() => {
@@ -839,6 +1003,27 @@ export default function App() {
   const selPaths = useMemo(
     () => items.filter((a) => selectedIds.has(a.id)).map((a) => a.path),
     [items, selectedIds]
+  );
+
+  /* 分类视图（ShelfView）当前页的活瓦片映射（AM081-529）：分类筛选下主列表
+     `items` 是空的，右键菜单 / 中键贴图要靠它把 `data-asset-id` 认回素材。 */
+  const shelfItemsRef = useRef<Map<number, ShelfItem>>(new Map());
+  const onShelfItems = useCallback((list: ShelfItem[]) => {
+    const m = new Map<number, ShelfItem>();
+    for (const it of list) {
+      if (it.state === "live" && it.gid != null) m.set(it.gid, it);
+    }
+    shelfItemsRef.current = m;
+  }, []);
+  /** 瓦片 id → Asset：先查主列表，查不到再退回 ShelfView 上报的活成员。 */
+  const resolveTileAsset = useCallback(
+    (hitId: number): Asset | null => {
+      const inList = items.find((v) => v.id === hitId);
+      if (inList) return inList;
+      const si = shelfItemsRef.current.get(hitId);
+      return si ? shelfItemAsAsset(si) : null;
+    },
+    [items]
   );
 
   /* ---------------- 扫描（T03）：后台跑 + 进度 + 取消 ---------------- */
@@ -963,6 +1148,9 @@ export default function App() {
         try {
           const { getCurrentWindow } = await import("@tauri-apps/api/window");
           const w = getCurrentWindow();
+          /* 收进托盘时是 hide()、最小化时是 minimize()，两种都得拉回来 ——
+             只 show() 的话"最小化后再点 exe"会看到一个任务栏图标闪一下但窗口不动。 */
+          await w.unminimize();
           await w.show();
           await w.setFocus();
         } catch {
@@ -1083,29 +1271,166 @@ export default function App() {
 
   /* ---------------- 标签：清单 / 当前页标签 / 单张自动标签 ---------------- */
 
-  // 侧栏要的两份清单（手工 + 自动），随刷新更新。
-  // **只跟 `refreshKey`**：改标签/改色/改分组/删标签/导入/扫描都走 `setRefreshKey`；
-  // 打开「编辑卡 / 打标签 / 加进快照」这些弹层只是 UI 状态，不改变清单数据 ——
-  // 跟它们会让一次编辑会话白拉 10 次 IPC（还要抢全局锁）。
+  /* 侧栏清单（0.8）：一次 `shelfTagTree` 给整棵标签树，`shelfList` 给分组 / 快照。
+     分类现在是**全局一份**（不在 lib.db 里），所以切库不再需要重拉；保留此函数是因为
+     改标签 / 改分组 / 删分类 / 加成员之后仍要刷新这**一份**。 */
+  /** 自动回收陈旧计数时"试过哪些 id"：同一条不重复触发，避免 recount→reload→recount 循环。 */
+  const autoRecountTried = useRef<Set<number>>(new Set());
+  const reloadSideListsRef = useRef<() => void>(() => {});
+
+  const reloadSideLists = useCallback(() => {
+    void source
+      .shelfTagTree()
+      .then((tree) => {
+        const { tags: tg, autoTagCounts: ag, tagGroups: gg } = deriveSideFromTree(tree);
+        setTags(tg);
+        setAutoTagCounts(ag);
+        ruleNamesRef.current = new Set(ag.map((x) => x.name));
+        setTagGroups(gg);
+        // 同步 id 反查表（手工标签 + 规则都进 tagIdRef；分组名进 groupIdRef）
+        const tmap = new Map<string, number>();
+        for (const g of tree.groups) for (const l of g.shelves) tmap.set(l.name, l.id);
+        for (const l of tree.ungrouped) tmap.set(l.name, l.id);
+        tagIdRef.current = tmap;
+        const gmap = new Map<string, number>();
+        for (const g of tree.groups) gmap.set(g.name, g.id);
+        groupIdRef.current = gmap;
+      })
+      .catch(() => {});
+    void source
+      .shelfList("group")
+      .then((rows) => setColls(rows.map(toCollRow)))
+      .catch(() => {});
+    void source
+      .shelfList("snap")
+      .then((rows) => setSnaps(rows.map(toSnapshotRow)))
+      .catch(() => {});
+  }, []);
+
+  reloadSideListsRef.current = reloadSideLists;
+
+  // 侧栏清单随刷新更新（改标签 / 改色 / 改分组 / 删分类 / 导入 / 扫描都走 setRefreshKey）。
   useEffect(() => {
-    void source.tags().then(setTags).catch(() => {});
-    void source.tagGroups().then(setTagGroups).catch(() => {});
-    void source.autoTags().then(setAutoTagCounts).catch(() => {});
-    void source.snapshotList().then(setSnaps).catch(() => {});
-    void source.collList().then(setColls).catch(() => {});
+    reloadSideLists();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshKey]);
 
-  /* 切库：每个库**自带一套标签 / 标签分组 / 分组 / 快照**（存在库自己的 `.AssetManager/lib.db`），
-     所以当前库一换，侧栏这几份清单必须重拉 —— 否则会看到上一个库的数据，
-     用户以为"串库了"。启动时也用持久化的活动库对齐一次。
-     0.4.4 起分组和快照也按库过滤了（以前是所有库汇总），这两条不能再漏。 */
-  const reloadSideLists = useCallback(() => {
-    void source.tags().then(setTags).catch(() => {});
-    void source.tagGroups().then(setTagGroups).catch(() => {});
-    void source.autoTags().then(setAutoTagCounts).catch(() => {});
-    void source.collList().then(setColls).catch(() => {});
-    void source.snapshotList().then(setSnaps).catch(() => {});
+  /** 对一个分类把计数**跑到底**（一次 `shelfRecount` 处理一批，直到 `done`）。
+   *
+   *  为什么需要：加成员之后 `live_cnt` 可能仍是旧值/脏值 → 侧栏显示 `…`（诚实但让人
+   *  以为坏了，AM081-510）。加完立刻重算一次就收敛成真数，用户不用自己去设置里点。
+   *
+   *  **失败静默**：数字继续停在 `…` 是诚实的；这里弹一个错只会让"加图"这件小事
+   *  看起来像坏了。调用方负责 `reloadSideLists()`（成功路径）。
+   *  `guard` 是死循环保险（服务端异常一直 done=false 时别把界面挂死）。
+   */
+  const recountShelf = useCallback(async (id: number): Promise<void> => {
+    try {
+      for (let guard = 0; guard < 2000; guard++) {
+        const p = await source.shelfRecount(id);
+        if (p.done) break;
+      }
+    } catch {
+      /* 静默：数字停在 `…`，下次重算 / 下次打开会收敛 */
+    }
   }, []);
+
+  /** 「加完成员」的统一收尾：立刻重算 → 刷侧栏 → 让开着的分类视图也重载（AM081-510/514）。 */
+  const afterShelfChange = useCallback(
+    (id: number) => {
+      void recountShelf(id).then(() => {
+        reloadSideLists();
+        setShelfEpoch((n) => n + 1);
+      });
+    },
+    [recountShelf, reloadSideLists]
+  );
+
+  /* 分类成员变了（任何窗口的 `am_shelf_items_remove`，AM081-529/530）：
+     立刻对账 + 刷侧栏计数 + 重载打开着的分类视图（AM081-514 同一通道）。
+     板窗 Delete（AM081-530①）/ 分类视图右键移除（AM081-529）都会走到这里 ——
+     移除后 `live_cnt` 被后端置脏，对账完侧栏才是真数（不是 `…`）。 */
+  useEffect(() => {
+    const off = onAppEvent<{ id: number; removed: number }>("shelf://changed", (p) => {
+      afterShelfChange(p.id);
+    });
+    return () => off();
+  }, [afterShelfChange]);
+
+  /** 自动回收**陈旧计数**（AM081-510）：库里可能有"有成员但一次都没对账"的分类
+   *  （`itemCnt > 0 && liveCnt == null`，后端已按同一判据把 `liveCnt` 掩成 null）。
+   *  这类行侧栏只会显示 `…` —— 用户会以为坏了。每次最多挑 **5 个**静默重算一轮。
+   *
+   *  `autoRecountTried` 记住试过的 id：同一条不重复触发（否则 recount → reload → recount 会转圈）；
+   *  失败静默（数字停在 `…` 是诚实的，弹错只会吓人）。
+   */
+  const autoRecountStale = useCallback(async () => {
+    try {
+      const rows = await source.shelfList(null);
+      const stale = rows
+        .filter((r) => r.itemCnt > 0 && r.liveCnt == null && !autoRecountTried.current.has(r.id))
+        .slice(0, 5);
+      if (!stale.length) return;
+      for (const r of stale) autoRecountTried.current.add(r.id);
+      for (const r of stale) await recountShelf(r.id);
+      reloadSideListsRef.current();
+      setShelfEpoch((n) => n + 1);
+    } catch {
+      /* 静默：下次刷新再试 */
+    }
+  }, [recountShelf]);
+
+  useEffect(() => {
+    void autoRecountStale();
+  }, [refreshKey, autoRecountStale]);
+
+  /* 按名字确保一个手工标签分类存在，返回它的 shelf id（旧 `ensure_tag` 的等价物）。
+     后端 `am_shelf_items_add` 只认 id，前端在这个唯一的入口把名字换成 id。 */
+  const ensureTagShelf = useCallback(async (tag: string): Promise<number> => {
+    const known = tagIdRef.current.get(tag);
+    if (known != null) return known;
+    const id = await source.shelfCreate("tag", tag, null, null, null);
+    tagIdRef.current.set(tag, id);
+    return id;
+  }, []);
+
+  /* 标签筛选 → shelf id：`tagIdRef` 有就同步用；没有就兜底 `ensureTagShelf`（缺则建出并回填）。
+     依赖 `tags`/`autoTagCounts`：标签树刷新后 `tagIdRef` 才填满，靠它们触发重试。
+     解析不到（建也失败）→ `tagShelfMiss`，渲染落回 AssetView 并提示一次。 */
+  useEffect(() => {
+    if (tagFilter === null) {
+      setTagShelfIdState(null);
+      setTagShelfMiss(false);
+      return;
+    }
+    const known = tagIdRef.current.get(tagFilter);
+    if (known != null) {
+      setTagShelfIdState(known);
+      setTagShelfMiss(false);
+      return;
+    }
+    let dead = false;
+    void ensureTagShelf(tagFilter)
+      .then((id) => {
+        if (dead) return;
+        setTagShelfIdState(id);
+        setTagShelfMiss(false);
+      })
+      .catch(() => {
+        if (dead) return;
+        setTagShelfIdState(null);
+        setTagShelfMiss(true);
+      });
+    return () => {
+      dead = true;
+    };
+  }, [tagFilter, tags, autoTagCounts, ensureTagShelf]);
+
+  // 解析失败只提示一次（`tagShelfMiss` 从 false 翻到 true 时）
+  useEffect(() => {
+    if (tagShelfMiss && tagFilter !== null) toast(t("app.toast.tag_open_failed"), true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tagShelfMiss]);
 
   useEffect(() => {
     const p = loadActiveLib();
@@ -1195,8 +1520,8 @@ export default function App() {
     for (let i = 0; i < fresh.length; i += 400) chunks.push(fresh.slice(i, i + 400));
     void Promise.all(
       chunks.map((c) =>
-        source.assetTags(c).then(
-          (rows) => ({ ok: true as const, rows }),
+        source.shelvesOfAssets(c).then(
+          (rows) => ({ ok: true as const, rows: rows.map((r) => [r.gid, r.tags] as [number, string[]]) }),
           () => ({ ok: false as const, rows: [] as [number, string[]][] })
         )
       )
@@ -1230,9 +1555,11 @@ export default function App() {
       return;
     }
     const manual = tagMap.get(a.id) ?? [];
+    /* 0.8：规则现算（`am_shelf_rules_for` 只回标签名，不再带推导理由）。
+       `reason` 留空 —— 详情面板只会显示标签名，不会显示"凭什么是它"。 */
     void source
-      .autoTagsFor(a, manual)
-      .then(setSelectedAuto)
+      .shelfRulesFor(a.id)
+      .then((names) => setSelectedAuto(names.map((n) => ({ tag: n, reason: "" }))))
       .catch(() => setSelectedAuto([]));
   }, [selected, tagMap]);
 
@@ -1240,13 +1567,22 @@ export default function App() {
     async (tag: string, ids: number[]) => {
       if (!ids.length) return;
       try {
-        const added = await source.tagAssets(ids, tag);
+        const id = await ensureTagShelf(tag);
+        const rep = await source.shelfItemsAdd(id, ids);
+        /* 主行只说**真正新增**的张数：以前用 `ids.length`，重复拖 20 条也是
+           「已给 20 项打上」，实际新增 0 —— 用户会以为打上了。 */
+        const added = rep.inserted;
+        const dropped = rep.dropped ?? 0;
+        const notes: string[] = [];
+        if (dropped) notes.push(t("app.toast.import_unknown", { count: fmtCount(dropped) }));
+        const existing = ids.length - added - dropped;
+        if (existing > 0) notes.push(t("app.toast.tag_already", { count: fmtCount(existing) }));
         toast(
-          t("app.toast.tag_applied", { count: ids.length, tag }),
+          added > 0
+            ? t("app.toast.tag_applied", { count: fmtCount(added), tag })
+            : t("app.toast.tag_already_has", { tag }),
           false,
-          added < ids.length
-            ? t("app.toast.tag_already", { count: ids.length - added })
-            : undefined
+          notes.join(" · ") || undefined
         );
         setRefreshKey((k) => k + 1);
       } catch (e) {
@@ -1260,7 +1596,8 @@ export default function App() {
     async (tag: string, ids: number[]) => {
       if (!ids.length) return;
       try {
-        await source.untagAssets(ids, tag);
+        const id = tagIdRef.current.get(tag);
+        if (id != null) await source.shelfItemsRemove(id, ids);
         setRefreshKey((k) => k + 1);
       } catch (e) {
         toast(String(e), true);
@@ -1281,7 +1618,9 @@ export default function App() {
       });
       if (v !== "go") return;
       try {
-        const n = await source.deleteTag(tag);
+        const id = tagIdRef.current.get(tag);
+        const n = id != null ? (await source.shelfStats(id)).itemCnt : 0;
+        if (id != null) await source.shelfDelete(id, false);
         if (tagFilter === tag) setTagFilter(null);
         toast(
           t("app.toast.tag_removed", { tag }),
@@ -1323,12 +1662,20 @@ export default function App() {
   }, []);
 
   const openTagEdit = useCallback(
-    (kind: "tag" | "group", name: string, x?: number, y?: number) => {
+    (kind: "tag" | "group" | "rule", name: string, x?: number, y?: number) => {
       const px = x ?? lastMouse.current.x;
       const py = y ?? lastMouse.current.y;
+      setRuleCreate(null);
       setTagEdit({ kind, name, x: px, y: py });
     },
     []
+  );
+
+  /** 按名字打开标签编辑卡：自动标签（`kind='rule'`）与手工标签（`tag`）自动分流（AM081-532）。 */
+  const openShelfTagEdit = useCallback(
+    (name: string, x?: number, y?: number) =>
+      openTagEdit(ruleNamesRef.current.has(name) ? "rule" : "tag", name, x, y),
+    [openTagEdit]
   );
 
   /* ---------------- 标签自己的右键菜单 ---------------- */
@@ -1338,12 +1685,16 @@ export default function App() {
   const addTagToColl = useCallback(
     async (collId: number, tag: string) => {
       try {
-        const n = await source.collAddTag(collId, tag);
+        const src = tagIdRef.current.get(tag);
+        const rep = src != null ? await source.shelfItemsAddFromShelf(collId, src) : { inserted: 0 };
+        const n = rep.inserted;
         const name = colls.find((c) => c.id === collId)?.name ?? t("app.common.group");
-        setColls(await source.collList());
+        reloadSideLists();
+        /* 加完成员立刻回收计数：不重算的话这个分组会顶着旧数字/`…`（AM081-510） */
+        if (n > 0) afterShelfChange(collId);
         toast(
           n > 0
-            ? t("app.toast.tag_added_to_coll", { tag, count: n, name })
+            ? t("app.toast.tag_added_to_coll", { tag, count: fmtCount(n), name })
             : t("app.toast.tag_coll_already", { name }),
           false,
           t("app.toast.only_links")
@@ -1352,7 +1703,7 @@ export default function App() {
         toast(String(e), true);
       }
     },
-    [colls, toast]
+    [afterShelfChange, colls, toast]
   );
 
   /** 「把标签下的图片加入分组…」的第二级菜单（与素材右键的 collPickMenu 同形） */
@@ -1393,6 +1744,7 @@ export default function App() {
   const tagMenu = useCallback(
     (tag: string, x: number, y: number) => {
       const on = tagFilter === tag;
+      const isRule = ruleNamesRef.current.has(tag);
       const label = isAutoTag(tag) ? autoTagLabel(tag) : tag;
       setCtx({
         x,
@@ -1411,7 +1763,8 @@ export default function App() {
                 tag,
                 count:
                   tags.find((t) => t.name === tag)?.count ??
-                  autoTagCounts.find((t) => t.name === tag)?.count,
+                  autoTagCounts.find((t) => t.name === tag)?.count ??
+                  undefined,
               }),
           },
           {
@@ -1438,12 +1791,14 @@ export default function App() {
           },
           { kind: "separator" },
           {
-            label: isAutoTag(tag)
-              ? t("app.menu.auto_tag_readonly")
-              : t("app.menu.edit_tag"),
+            label: isRule
+              ? t("tag.edit_rule")
+              : isAutoTag(tag)
+                ? t("app.menu.auto_tag_readonly")
+                : t("app.menu.edit_tag"),
             icon: "tag",
             disabled: isAutoTag(tag),
-            action: () => openTagEdit("tag", tag, x, y),
+            action: () => openShelfTagEdit(tag, x, y),
           },
           {
             label: t("app.menu.remove_from_all"),
@@ -1455,7 +1810,7 @@ export default function App() {
         ],
       });
     },
-    [tagFilter, deleteTagEverywhere, tagCollMenu, tags, autoTagCounts]
+    [tagFilter, deleteTagEverywhere, openShelfTagEdit, tagCollMenu, tags, autoTagCounts]
   );
 
   /* ---------------- 快照（0.12.0） ----------------
@@ -1464,7 +1819,7 @@ export default function App() {
 
   const openSnapshot = useCallback(
     (row: SnapshotRow) => {
-      void source.snapshotOpen(row.id).catch((e) => toast(String(e), true));
+      void source.shelfOpen(row.id).catch((e: unknown) => toast(String(e), true));
     },
     [toast]
   );
@@ -1472,10 +1827,16 @@ export default function App() {
   const resolveSnapshot = useCallback(
     async (row: SnapshotRow) => {
       try {
-        const r = await source.snapshotResolve(row.id);
-        if (r.missing === 0) {
+        /* 0.8：不再有"按哈希全表对账"这条（它一次性扫全表）；改成读计数明细：
+           found = live_cnt，missing = 三类占位之和。真正的"认回"由后台 `shelfRepair` 做。 */
+        const st = await source.shelfStats(row.id);
+        /* `found` 保持 `number | null`：`live_cnt` 为空 = 还没算出来（脏），
+           以前 `?? 0` 会让"缺 0 张"配上"0 张全在"这种自相矛盾的说法（AM081-504）。 */
+        const found = st.liveCnt;
+        const missing = st.libGone + st.rowGone + st.fileGone;
+        if (missing === 0) {
           toast(
-            t("app.toast.snap_resolved_all", { name: row.name, count: r.found }),
+            t("app.toast.snap_resolved_all", { name: row.name, count: fmtCount(found) }),
             false,
             t("app.toast.snap_resolved_detail")
           );
@@ -1483,8 +1844,8 @@ export default function App() {
           toast(
             t("app.toast.snap_resolved_partial", {
               name: row.name,
-              found: r.found,
-              missing: r.missing,
+              found: fmtCount(found),
+              missing: fmtCount(missing),
             }),
             true,
             t("app.toast.snap_resolved_partial_detail")
@@ -1500,7 +1861,7 @@ export default function App() {
   const exportSnapshot = useCallback(
     async (row: SnapshotRow) => {
       try {
-        const p = await source.snapshotExport(row.id);
+        const p = await source.shelfExportManifest(row.id);
         if (p) toast(t("app.toast.snap_exported"), false, p);
       } catch (e) {
         toast(String(e), true);
@@ -1509,42 +1870,29 @@ export default function App() {
     [toast]
   );
 
+  /* 原图打包（zip）0.8 不提供：后端 `am_shelf_export_zip` 恒返回 null。
+     保留入口但如实提示，不假装在打包 —— 理由见 `shelf_io` 头注释（zip32 上限 + 已压图片无收益）。 */
   const exportSnapshotZip = useCallback(
     async (row: SnapshotRow) => {
-      try {
-        toast(
-          t("app.toast.snap_zip_packing", { name: row.name }),
-          false,
-          t("app.toast.snap_zip_packing_detail")
-        );
-        const r = await source.snapshotExportZip(row.id);
-        if (!r) return;
-        const notes: string[] = [];
-        if (r.bad.length) notes.push(t("app.toast.snap_zip_failed", { count: r.bad.length }));
-        if (r.missing) notes.push(t("app.toast.snap_zip_missing", { count: r.missing }));
-        const file = r.path.split(/[\\/]/).pop() ?? r.path;
-        toast(
-          t("app.toast.snap_zip_exported", { count: r.ok, file }),
-          notes.length > 0,
-          notes.join(" · ") || undefined
-        );
-      } catch (e) {
-        toast(String(e), true);
-      }
+      void row;
+      toast(t("app.toast.snap_zip_unavailable"), false);
     },
     [toast]
   );
 
   const importSnapshot = useCallback(async () => {
     try {
-      const r = await source.snapshotImport();
+      const r = await source.shelfImportManifest();
       if (!r) return;
-      const [, name, added, skipped] = r;
       setRefreshKey((k) => k + 1);
+      const renamed =
+        r.renamedTo && r.renamedTo !== r.name
+          ? ` · ${t("app.toast.snap_import_renamed", { name: r.renamedTo })}`
+          : "";
       toast(
-        t("app.toast.snap_imported", { name, count: added }),
-        skipped > 0,
-        skipped ? t("app.toast.import_skipped", { count: skipped }) : undefined
+        t("app.toast.snap_imported", { name: r.name, count: r.inserted }) + renamed,
+        r.dropped > 0,
+        r.dropped ? t("app.toast.import_skipped", { count: r.dropped }) : undefined
       );
     } catch (e) {
       toast(String(e), true);
@@ -1556,7 +1904,9 @@ export default function App() {
       const v = await dlg.ask({
         title: t("app.dialog.delete_snapshot_title", { name: row.name }),
         body: (
-          <p className="dlg-hint">{t("app.dialog.delete_snapshot_body", { count: row.count })}</p>
+          <p className="dlg-hint">
+            {t("app.dialog.delete_snapshot_body", { count: fmtCount(row.count) })}
+          </p>
         ),
         buttons: [
           { label: t("app.common.delete_snapshot"), value: "go", tone: "danger" },
@@ -1565,7 +1915,7 @@ export default function App() {
       });
       if (v !== "go") return;
       try {
-        await source.snapshotDelete(row.id);
+        await source.shelfDelete(row.id, true);
         if (snapFilter === row.id) setSnapFilter(null);
         setRefreshKey((k) => k + 1);
         toast(t("app.toast.snap_deleted", { name: row.name }));
@@ -1580,22 +1930,30 @@ export default function App() {
   const addTagToSnapshot = useCallback(
     async (id: number, tag: string) => {
       try {
-        const r = await source.snapshotAddTag(id, tag);
+        const src = tagIdRef.current.get(tag);
+        const rep =
+          src != null ? await source.shelfItemsAddFromShelf(id, src) : { inserted: 0, existed: 0, dropped: 0 };
+        const r = { added: rep.inserted, already: rep.existed, failed: Array.from({ length: rep.dropped }) };
         setSnapPrompt(null);
         setRefreshKey((k) => k + 1);
+        /* 回执要说清"进了哪一份"：分组/标签的回执都带名字，快照的以前不带，
+           用户看到「已加入 3 张」根本不知道是哪份快照（SIDE-31 / AM081-506）。 */
+        const snapName = snaps.find((s) => s.id === id)?.name ?? t("app.common.snapshot");
         const notes: string[] = [];
-        if (r.already) notes.push(t("app.toast.snap_already", { count: r.already }));
-        if (r.failed.length) notes.push(t("app.toast.snap_failed", { count: r.failed.length }));
+        if (r.already) notes.push(t("app.toast.snap_already", { count: fmtCount(r.already) }));
+        if (r.failed.length) notes.push(t("app.toast.snap_failed", { count: fmtCount(r.failed.length) }));
         toast(
-          t("app.toast.snap_added", { count: r.added }),
+          t("app.toast.snap_added", { name: snapName, count: fmtCount(r.added) }),
           r.failed.length > 0,
           notes.join(" · ") || undefined
         );
+        /* 加完成员立刻回收计数（AM081-510）：否则这份快照顶着旧数字/`…` */
+        if (r.added > 0) afterShelfChange(id);
       } catch (e) {
         toast(String(e), true);
       }
     },
-    [toast]
+    [afterShelfChange, snaps, toast]
   );
 
   /* ---------------- 快照的「加入 / 合并 / 差集」（0.1.18，P2.9） ----------------
@@ -1605,22 +1963,26 @@ export default function App() {
   const addIdsToSnapshot = useCallback(
     async (id: number, ids: number[]) => {
       try {
-        const r = await source.snapshotAdd(id, ids);
+        const rep = await source.shelfItemsAdd(id, ids);
+        const r = { added: rep.inserted, already: rep.existed, failed: Array.from({ length: rep.dropped }) };
         setSnapPrompt(null);
         setRefreshKey((k) => k + 1);
+        /* 同 `addTagToSnapshot`：回执必须带上是哪一份快照（AM081-506） */
+        const snapName = snaps.find((s) => s.id === id)?.name ?? t("app.common.snapshot");
         const notes: string[] = [];
-        if (r.already) notes.push(t("app.toast.snap_already", { count: r.already }));
-        if (r.failed.length) notes.push(t("app.toast.snap_failed", { count: r.failed.length }));
+        if (r.already) notes.push(t("app.toast.snap_already", { count: fmtCount(r.already) }));
+        if (r.failed.length) notes.push(t("app.toast.snap_failed", { count: fmtCount(r.failed.length) }));
         toast(
-          t("app.toast.snap_added", { count: r.added }),
+          t("app.toast.snap_added", { name: snapName, count: fmtCount(r.added) }),
           r.failed.length > 0,
           notes.join(" · ") || undefined
         );
+        if (r.added > 0) afterShelfChange(id);
       } catch (e) {
         toast(String(e), true);
       }
     },
-    [toast]
+    [afterShelfChange, snaps, toast]
   );
 
   /** 合并（并集）/ 差集（第一份减第二份）：结果是一份**新快照**，两份原件都不动 */
@@ -1632,12 +1994,17 @@ export default function App() {
       setSnapPrompt(null);
       const name = mode === "diff" ? `${a.name} − ${b.name}` : `${a.name} ∪ ${b.name}`;
       try {
-        const [, total, added] = await source.snapshotCombine([srcId, otherId], name, mode);
+        /* 0.8：`am_shelf_combine` 返回**新分类的 id**（不再返回三元组）；
+           结果张数从刷新后的清单里查 —— 一次 `shelfList('snap')` 就够，不额外开命令。 */
+        revealSideDock("snapshots");
+        const newId = await source.shelfCombine([srcId, otherId], name, mode);
+        const rows = await source.shelfList("snap");
+        const total = rows.find((s) => s.id === newId)?.itemCnt ?? 0;
         setRefreshKey((k) => k + 1);
         toast(
           mode === "diff"
             ? t("app.toast.snap_combined_diff", { name, count: total })
-            : t("app.toast.snap_combined_union", { name, count: total, added }),
+            : t("app.toast.snap_combined_union", { name, count: total, added: total }),
           false,
           t("app.toast.snap_combined_detail")
         );
@@ -1657,7 +2024,8 @@ export default function App() {
       const n = name.trim();
       if (!n) return;
       try {
-        await source.snapshotCreate(n);
+        revealSideDock("snapshots");
+        await source.shelfCreate("snap", n, null, null, null);
         setRefreshKey((k) => k + 1);
         toast(
           t("app.toast.snap_created", { name: n }),
@@ -1678,7 +2046,7 @@ export default function App() {
       setSnapRenaming(null);
       if (!n || n === cur) return;
       try {
-        await source.snapshotRename(id, n);
+        await source.shelfRename(id, n);
         setRefreshKey((k) => k + 1);
         toast(t("app.toast.renamed", { name: n }));
       } catch (e) {
@@ -1697,8 +2065,9 @@ export default function App() {
       const n = name.trim();
       if (!n) return;
       try {
-        const id = await source.collCreate(n);
-        setColls(await source.collList());
+        revealSideDock("collections");
+        const id = await source.shelfCreate("group", n, null, null, null);
+        reloadSideLists();
         setCollFilter(id);
         setTagFilter(null);
         /* 新建分组不搬走当前库：分组是"收纳"，在哪个库里建的就在哪个库里看 */
@@ -1720,8 +2089,8 @@ export default function App() {
       const n = name.trim();
       if (!n) return;
       try {
-        await source.collRename(id, n);
-        setColls(await source.collList());
+        await source.shelfRename(id, n);
+        reloadSideLists();
         toast(t("app.toast.renamed", { name: n }));
       } catch (e) {
         toast(String(e), true);
@@ -1735,7 +2104,9 @@ export default function App() {
       const v = await askRef.current({
         title: t("app.dialog.delete_coll_title", { name: row.name }),
         body: (
-          <p className="dlg-hint">{t("app.dialog.delete_coll_body", { count: row.count })}</p>
+          <p className="dlg-hint">
+            {t("app.dialog.delete_coll_body", { count: fmtCount(row.count) })}
+          </p>
         ),
         buttons: [
           { label: t("app.common.delete_coll"), value: "go", tone: "danger" },
@@ -1744,9 +2115,9 @@ export default function App() {
       });
       if (v !== "go") return;
       try {
-        await source.collDelete(row.id);
+        await source.shelfDelete(row.id, true);
         if (collFilter === row.id) setCollFilter(null);
-        setColls(await source.collList());
+        reloadSideLists();
         toast(t("app.toast.coll_deleted", { name: row.name }));
       } catch (e) {
         toast(String(e), true);
@@ -1755,24 +2126,29 @@ export default function App() {
     [collFilter, toast]
   );
 
-  /** 把整个分组导成一份快照（照 FontManager 的「从分组创建快照」）。 */
+  /** 把整个分组导成一份快照（照 FontManager 的「从分组创建快照」）。
+   *
+   *  0.8：一次 `am_shelf_copy(src, 'snap', name)` 完成（旧写法是"取成员 → 建快照 →
+   *  批量加"三步，中途失败会留半个快照）。
+   */
   const snapshotFromColl = useCallback(
     async (row: CollRow) => {
       try {
-        const ids = await source.collOf(row.id);
-        if (!ids.length) {
+        if (row.count === 0) {
           toast(t("app.toast.coll_empty", { name: row.name }), true);
           return;
         }
-        const sid = await source.snapshotCreate(row.name);
-        const r = await source.snapshotAdd(sid, ids);
-        setSnaps(await source.snapshotList());
-        toast(t("app.toast.snap_from_coll", { name: row.name, count: r.added }));
+        // 0.8：一次 `am_shelf_copy`（旧写法三步：取成员 → 建快照 → 批量加，
+        // 中途失败会留下半个快照）。
+        revealSideDock("snapshots");
+        const newRow = await source.shelfCopy(row.id, "snap", row.name);
+        reloadSideLists();
+        toast(t("app.toast.snap_from_coll", { name: row.name, count: newRow.itemCnt }));
       } catch (e) {
         toast(String(e), true);
       }
     },
-    [toast]
+    [toast, reloadSideLists]
   );
 
   const collMenu = useCallback(
@@ -1790,7 +2166,7 @@ export default function App() {
           {
             label: t("app.menu.open_board"),
             icon: "expand",
-            action: () => void source.collOpen(row.id).catch((e) => toast(String(e), true)),
+            action: () => void source.shelfOpen(row.id).catch((e: unknown) => toast(String(e), true)),
           },
           {
             label: t("app.menu.coll_create_snapshot", { name: row.name }),
@@ -1828,36 +2204,48 @@ export default function App() {
   const addToColl = useCallback(
     async (collId: number, ids: number[]) => {
       try {
-        const n = await source.collAdd(collId, ids);
+        const rep = await source.shelfItemsAdd(collId, ids);
+        const n = rep.inserted;
         const name = colls.find((c) => c.id === collId)?.name ?? t("app.common.group");
-        setColls(await source.collList());
+        reloadSideLists();
+        /* 「没进来」的张数要写在 second line 里：只报「已加入 0 项」等于没解释。
+           分成三态（AM081-507）：`inserted` 为 0 有两种完全不同的原因 ——
+           ①`dropped > 0`：索引里找不到（图被移动/改名/删了），不是"已经在里面"；
+           ②`dropped === 0`：确实都已经在分组里了。以前只看 `n > 0`，把①也说成"已经在里面"，
+           用户以为分组里真有这些图（其实一张都没进去）。 */
+        const notes: string[] = [];
+        if (rep.dropped) notes.push(t("app.toast.import_unknown", { count: fmtCount(rep.dropped) }));
         toast(
           n > 0
-            ? t("app.toast.coll_added", { name, count: n })
-            : t("app.toast.coll_already_has", { name }),
+            ? t("app.toast.coll_added", { name, count: fmtCount(n) })
+            : rep.dropped > 0
+              ? t("app.toast.import_unknown", { count: fmtCount(rep.dropped) })
+              : t("app.toast.coll_already_has", { name }),
           false,
-          n > 0 ? undefined : t("app.toast.coll_already_has_detail")
+          /* second line 别把主文案再说一遍：dropped 已经写在主文案里时留空 */
+          notes.join(" · ") || (n > 0 || rep.dropped > 0 ? undefined : t("app.toast.coll_already_has_detail"))
         );
+        /* 加完成员立刻回收计数（AM081-510）：脏值/旧值不许留在侧栏上 */
+        if (n > 0) afterShelfChange(collId);
       } catch (e) {
         toast(String(e), true);
       }
     },
-    [colls, toast]
+    [afterShelfChange, colls, toast]
   );
 
-  /** 从某个分组里移除一批素材（只断开关联，文件一个不动）。
-      入口：正按这个分组筛选时的素材右键菜单 —— 以前只有后端 `am_coll_remove`，
-      前端没有调用点，用户进了分组就出不去（测试文档 §9.2 记的已知缺口）。 */
-  const removeFromColl = useCallback(
-    async (collId: number, ids: number[]) => {
+  /** 从某个分类（分组 / 快照 / 标签）里移除一批素材（只断开关联，文件一个不动）。
+   *
+   *  入口：分类视图（ShelfView）里 Shift+右键的「从「{name}」移除」（AM081-529）。
+   *  计数 / 侧栏 / 打开着的分类视图由 `am_shelf_items_remove` 广播的
+   *  `shelf://changed` 事件驱动（主窗监听后 对账 + 刷侧栏 + 重载），这里只提示。 */
+  const removeFromShelf = useCallback(
+    async (shelfId: number, ids: number[], name: string) => {
       try {
-        const n = await source.collRemove(collId, ids);
-        const name = colls.find((c) => c.id === collId)?.name ?? t("app.common.group");
-        setColls(await source.collList());
-        setRefreshKey((k) => k + 1);
+        const n = await source.shelfItemsRemove(shelfId, ids);
         toast(
           n > 0
-            ? t("app.toast.coll_removed", { name, count: n })
+            ? t("app.toast.coll_removed", { name, count: fmtCount(n) })
             : t("app.toast.coll_not_in", { name }),
           false,
           t("app.toast.only_links_detail")
@@ -1866,7 +2254,7 @@ export default function App() {
         toast(String(e), true);
       }
     },
-    [colls, toast]
+    [toast]
   );
 
   /** 「加入分组…」的第二级菜单（右键 / 批量条共用） */
@@ -1914,7 +2302,8 @@ export default function App() {
           setSnapPrompt(null);
           return;
         }
-        const id = await source.snapshotCreate(name);
+        revealSideDock("snapshots");
+        const id = await source.shelfCreate("snap", name, null, null, null);
         setSnapPrompt(null);
         setRefreshKey((k) => k + 1);
         if (p.mode === "tag") await addTagToSnapshot(id, p.tag);
@@ -2051,8 +2440,14 @@ export default function App() {
       const e = tagEdit;
       if (!e) return;
       try {
-        if (e.kind === "tag") await source.setTagColor(e.name, color);
-        else await source.setGroupColor(e.name, color);
+        if (e.kind !== "group") {
+          /* 标签 / 自动标签（kind=rule）同走 shelf 改色 */
+          const id = tagIdRef.current.get(e.name);
+          if (id != null) await source.shelfSetColor(id, color);
+        } else {
+          const gid = groupIdRef.current.get(e.name);
+          if (gid != null) await source.shelfGroupSetColor(gid, color);
+        }
         setRefreshKey((k) => k + 1);
       } catch (err) {
         toast(String(err), true);
@@ -2067,9 +2462,15 @@ export default function App() {
       const e = tagEdit;
       if (!e) return;
       try {
-        if (e.kind === "tag") {
-          const merged = await source.renameTag(e.name, next);
+        if (e.kind !== "group") {
+          const id = tagIdRef.current.get(e.name);
+          if (id != null) await source.shelfRename(id, next);
+          // 0.8 的 `shelfRename` 不再返回"合并了多少张"（撞名由 UNIQUE(kind,name) 拒绝）
+          const merged = 0;
+          const kind = e.kind;
           if (tagFilter === e.name) setTagFilter(next);
+          /* 改完名立刻把反查表指向新名字，避免下一次改色/分组打到旧名上 */
+          if (id != null) tagIdRef.current.set(next, id);
           toast(
             merged > 0
               ? t("app.toast.tag_merged", { name: next })
@@ -2077,9 +2478,10 @@ export default function App() {
             false,
             merged > 0 ? t("app.toast.tag_merged_detail", { count: merged }) : undefined
           );
-          setTagEdit((e) => ({ kind: "tag", name: next, x: e?.x ?? lastMouse.current.x, y: e?.y ?? lastMouse.current.y }));
+          setTagEdit((e) => ({ kind, name: next, x: e?.x ?? lastMouse.current.x, y: e?.y ?? lastMouse.current.y }));
         } else {
-          await source.renameGroup(e.name, next);
+          const gid = groupIdRef.current.get(e.name);
+          if (gid != null) await source.shelfGroupRename(gid, next);
           toast(t("app.toast.group_renamed", { name: next }));
           setTagEdit((e) => ({ kind: "group", name: next, x: e?.x ?? lastMouse.current.x, y: e?.y ?? lastMouse.current.y }));
         }
@@ -2094,9 +2496,11 @@ export default function App() {
   const moveTagToGroup = useCallback(
     async (group: string | null) => {
       const e = tagEdit;
-      if (!e || e.kind !== "tag") return;
+      if (!e || e.kind === "group") return;
       try {
-        await source.setTagGroup(e.name, group);
+        const id = tagIdRef.current.get(e.name);
+        const gid = group ? groupIdRef.current.get(group) ?? null : null;
+        if (id != null) await source.shelfSetGroup(id, gid);
         toast(
           group
             ? t("app.toast.tag_moved_to_group", { tag: e.name, group })
@@ -2110,10 +2514,39 @@ export default function App() {
     [tagEdit, toast]
   );
 
+  /** 删除自动标签（`kind='rule'`）：只删规则本身，素材与磁盘文件一个都不动。 */
+  const deleteRuleShelf = useCallback(
+    async (name: string) => {
+      const v = await askRef.current({
+        title: t("app.dialog.delete_rule_title", { name }),
+        body: <p className="dlg-hint">{t("app.dialog.delete_rule_body")}</p>,
+        buttons: [
+          { label: t("app.common.delete"), value: "go", tone: "danger" },
+          { label: t("app.common.cancel"), value: "no" },
+        ],
+      });
+      if (v !== "go") return;
+      try {
+        const id = tagIdRef.current.get(name);
+        if (id != null) await source.shelfDelete(id, true);
+        if (tagFilter === name) setTagFilter(null);
+        toast(t("app.toast.rule_deleted", { name }));
+        setRefreshKey((k) => k + 1);
+      } catch (err) {
+        toast(String(err), true);
+      }
+    },
+    [tagFilter, toast]
+  );
+
   const deleteEntity = useCallback(async () => {
     const e = tagEdit;
     if (!e) return;
     setTagEdit(null);
+    if (e.kind === "rule") {
+      await deleteRuleShelf(e.name);
+      return;
+    }
     if (e.kind === "tag") {
       await deleteTagEverywhere(e.name);
       return;
@@ -2134,7 +2567,9 @@ export default function App() {
     });
     if (v !== "go") return;
     try {
-      const n = await source.deleteGroup(e.name);
+      const gid = groupIdRef.current.get(e.name);
+      if (gid != null) await source.shelfGroupDelete(gid);
+      const n = 0;
       toast(
         t("app.toast.group_disbanded", { name: e.name }),
         false,
@@ -2144,13 +2579,14 @@ export default function App() {
     } catch (err) {
       toast(String(err), true);
     }
-  }, [tagEdit, deleteTagEverywhere, toast]);
+  }, [tagEdit, deleteTagEverywhere, deleteRuleShelf, toast]);
 
   /** 新建空标签（侧栏「+ 标签」）。已存在时后端静默成功，这里提示一句就够。 */
   const createTag = useCallback(
     async (name: string) => {
       try {
-        await source.tagCreate(name);
+        revealSideDock("tags");
+        await source.shelfCreate("tag", name, null, null, null);
         toast(
           t("app.toast.tag_created", { name }),
           false,
@@ -2167,7 +2603,8 @@ export default function App() {
   const createGroup = useCallback(
     async (name: string) => {
       try {
-        await source.newGroup(name);
+        revealSideDock("tags");
+        await source.shelfGroupNew(name);
         toast(
           t("app.toast.group_created", { name }),
           false,
@@ -2342,22 +2779,25 @@ export default function App() {
   const dropToSnapshot = useCallback(
     async (id: number, ids: number[]) => {
       try {
-        const r = await source.snapshotAdd(id, ids);
+        const rep = await source.shelfItemsAdd(id, ids);
+        const r = { added: rep.inserted, already: rep.existed, failed: Array.from({ length: rep.dropped }) };
         const name = snaps.find((s) => s.id === id)?.name ?? t("app.common.snapshot");
         setRefreshKey((k) => k + 1);
         const notes: string[] = [];
-        if (r.already) notes.push(t("app.toast.snap_already", { count: r.already }));
-        if (r.failed.length) notes.push(t("app.toast.snap_failed", { count: r.failed.length }));
+        if (r.already) notes.push(t("app.toast.snap_already", { count: fmtCount(r.already) }));
+        if (r.failed.length) notes.push(t("app.toast.snap_failed", { count: fmtCount(r.failed.length) }));
         toast(
-          t("app.toast.snap_recorded", { name, count: r.added }),
+          t("app.toast.snap_recorded", { name, count: fmtCount(r.added) }),
           r.failed.length > 0,
           notes.join(" · ") || t("app.toast.snap_recorded_detail")
         );
+        /* 拖进快照也是"加成员"，同一纪律：加完立刻回收计数（AM081-510） */
+        if (r.added > 0) afterShelfChange(id);
       } catch (e) {
         toast(String(e), true);
       }
     },
-    [snaps, toast]
+    [afterShelfChange, snaps, toast]
   );
 
   /* 落点处理器：这批 id 该挂到哪个集合上。跟素材右键菜单里的三个动作是同一套语义，
@@ -2651,6 +3091,10 @@ export default function App() {
     if (collEl?.dataset.dropColl) return { kind: "coll", id: Number(collEl.dataset.dropColl) };
     const snapEl = el.closest<HTMLElement>("[data-drop-snap]");
     if (snapEl?.dataset.dropSnap) return { kind: "snap", id: Number(snapEl.dataset.dropSnap) };
+    /* 「这里不能放」要排在 `data-dir-path` 之前：拒绝标记是行级语义，
+       比它外面可能套着的目录行更具体 */
+    const denyEl = el.closest<HTMLElement>("[data-drop-deny]");
+    if (denyEl?.dataset.dropDeny) return { kind: "deny", reason: denyEl.dataset.dropDeny };
     const row = el.closest<HTMLElement>("[data-dir-path]");
     if (row?.dataset.dirPath) return { kind: "dir", path: row.dataset.dirPath };
     /* 标题栏没有 data-* 标记（属于 Chrome 组件，不给拖拽开洞），
@@ -2663,9 +3107,21 @@ export default function App() {
   const dropHit = useCallback(
     (el: HTMLElement | null, ids: number[] | null, paths: string[]) => {
       const hit = dropTargetOf(el);
-      if (!hit) return;
+      if (!hit) {
+        /* 落在停靠面板里但没有可投放的行/头：必须给反馈。
+           0.8.1 owner 原话「拖过去加不进去」＝ 这里曾经静默（面板空白处、
+           折叠态列表、行与行之间的间隙都算）。 */
+        if (el && el.closest(".tag-dock, .snap-section")) toast(t("app.toast.drop_deny_here"), true);
+        return;
+      }
+      if (hit.kind === "deny") {
+        toast(t("app.toast.drop_deny_auto"), true);
+        return;
+      }
       if (hit.kind === "head") {
         if (ids?.length) void dragDropRef.current.head(hit.which, ids);
+        /* 拖的是文件夹：头部也只收素材条目，不然松手还是"什么都没发生" */
+        else toast(t("app.toast.drop_folder_on_shelf"), true, t("app.toast.drop_folder_on_shelf_detail"));
         return;
       }
       if (hit.kind === "tag") {
@@ -2874,6 +3330,9 @@ export default function App() {
   /** 交给系统拖放的那一趟的完整载荷：拖回窗口时恢复自己的浮层用
       （`dragPaths/dragIds/dragPreview` 只够 `am://drag-end` 投放，不够画缩略图）。 */
   const handoffPayload = useRef<DragPayload | null>(null);
+  /** 宽限窗到期后清 `ownDrag` 的计时器（见 `OWN_DRAG_LINGER_MS`）：一趟新交接开始要先取消它，
+      免得旧交接的尾巴把新一趟的自有拖拽标记误清掉。 */
+  const ownDragTimer = useRef<number | null>(null);
   /** 最后一条 `am://drag-move` 的时间戳：push 通道（Rust 16ms 一拍）刚喂过坐标，
       下面的 `cursorPosition` 轮询就在这 50ms 里让路，别再重复要一次位置。 */
   const lastDragPushAt = useRef(-Infinity);
@@ -2894,13 +3353,18 @@ export default function App() {
       /* 载荷挂上了 → 踢一脚跟手轮询：它现在只在载荷期间排帧（以前是整窗常驻空跑） */
       startCursorPoll.current();
       /* 告诉各处的「文件拖入」监听：这一批是**自己拖出去的**，别当成新文件导入 */
+      if (ownDragTimer.current !== null) {
+        window.clearTimeout(ownDragTimer.current);
+        ownDragTimer.current = null;
+      }
       setOwnDrag(d.paths);
       dragPaths.current = d.paths;
       dragIds.current = d.ids;
       dragPreview.current = d.previewId;
       void source.dragOut(d.paths, d.previewId).catch((e) => {
-        // 拖拽没起成 → 不会有 drag-end 事件来放闸，这里自己放
+        // 拖拽没起成 → 不会有 drag-end 事件来放闸，这里自己放；这笔交接没发生，标记也撤掉
         releaseDragGate();
+        setOwnDrag(null);
         toast(String(e), true);
       });
     },
@@ -2999,7 +3463,15 @@ export default function App() {
       dragIds.current = null;
       dragPreview.current = null;
       handoffPayload.current = null;
-      setOwnDrag(null);
+      /* 不在这里立刻清 `ownDrag`：WebView2 自己的 drop 事件常比这条事件晚到（AM081-525），
+         那时 `handoffPayload` 已空，外部导入分支只能靠 `isOwnDrag` 认出「是自己拖回来的」，
+         否则会把同一批库内路径再 `importFiles` 一遍，多弹一条「已导入 0 个（跳过 1）」。
+         留一小段宽限窗（到期或外部分支认领后即清，见 `OWN_DRAG_LINGER_MS`）。 */
+      if (ownDragTimer.current !== null) window.clearTimeout(ownDragTimer.current);
+      ownDragTimer.current = window.setTimeout(() => {
+        ownDragTimer.current = null;
+        setOwnDrag(null);
+      }, OWN_DRAG_LINGER_MS);
       clearDrag();
       /* OLE 路径同样要拦补发的 click：拖回来松手时 Chromium 会把丢了的
          mousedown 和这个 mouseup 配成一对 click（见 blockNextClick 注释）。
@@ -3069,7 +3541,17 @@ export default function App() {
                 /* 空路径以前直接 return —— 用户看到的就是"拖进去什么都没发生"。
                    拖的是文字/链接也会走到这里，给一句人话比静默强。 */
                 if (!paths.length) toast(t("app.toast.drop_no_path"), true);
-                else importDroppedRef.current(paths, hit);
+                else if (isOwnDrag(paths)) {
+                  /* 自己拖出窗口又拖回来（AM081-525）：`am://drag-end` 已经先到并做完了
+                     投放（dropHit → 正确分类 toast），这里只是因为 handoffPayload 已清
+                     才落进外部导入分支 —— 素材本来就在库里，再 importFiles 只会「跳过 N」
+                     并多弹一条误导 toast。标记就地认领销掉，别再导一遍。 */
+                  if (ownDragTimer.current !== null) {
+                    window.clearTimeout(ownDragTimer.current);
+                    ownDragTimer.current = null;
+                  }
+                  setOwnDrag(null);
+                } else importDroppedRef.current(paths, hit);
               }
               return;
             }
@@ -3711,12 +4193,13 @@ export default function App() {
       if (!tile) return;
       e.preventDefault();
       const id = Number(tile.dataset.assetId);
-      const a = items.find((v) => v.id === id);
+      /* 分类视图（ShelfView）下 `items` 是空的，靠 ShelfView 上报的当前页认回素材 */
+      const a = resolveTileAsset(id);
       if (a) openPeek(a);
     };
     document.addEventListener("mousedown", onDown, true);
     return () => document.removeEventListener("mousedown", onDown, true);
-  }, [items, openPeek]);
+  }, [resolveTileAsset, openPeek]);
 
   /* 右键菜单「所属标签 / 所属分组」（owner 2026-11-23，只读）。
      截图库（内置库）的标签/分组元数据是跟当前库**合并显示**的（core/src/lib.rs:478），
@@ -3740,7 +4223,12 @@ export default function App() {
       const chunks: number[][] = [];
       for (let i = 0; i < ids.length; i += 400) chunks.push(ids.slice(i, i + 400));
       const parts = await Promise.all(
-        chunks.map((c) => source.assetTags(c).catch(() => [] as [number, string[]][]))
+        chunks.map((c) =>
+          source.shelvesOfAssets(c).then(
+            (rows) => rows.map((r) => [r.gid, r.tags] as [number, string[]]),
+            () => [] as [number, string[]][],
+          )
+        )
       );
       const set = new Set<string>();
       for (const [, tags] of parts.flat()) for (const tg of tags) set.add(tg);
@@ -3753,13 +4241,14 @@ export default function App() {
   const loadCollsBelongs = async (ids: number[]) => {
     try {
       const idSet = new Set(ids);
-      /* 没有「素材 → 分组」的反查命令，只能拿每个分组去比对。
-         并行发、单条失败当没命中 —— 不能因为一个分组读失败就整段空掉。 */
+      /* **方向必须是"分组 → 成员"**（`shelfItemsPage`）。
+         遍历分组而不是遍历素材：分组通常个位数、选中可能上千，
+         前者的 IPC 次数小两个量级。单条失败当没命中，不能整段空掉。 */
       const hit = await Promise.all(
         colls.map(async (c) => {
           try {
-            const xs = await source.collOf(c.id);
-            return xs.some((x) => idSet.has(x)) ? c.name : null;
+            const page = await source.shelfItemsPage(c.id, null, 2000);
+            return page.items.some((m) => m.gid != null && idSet.has(m.gid)) ? c.name : null;
           } catch {
             return null;
           }
@@ -3794,14 +4283,16 @@ export default function App() {
       const show = (menu: CtxItem[]) => setCtx({ x, y, items: menu });
 
       const tile = hitEl.closest<HTMLElement>("[data-asset-id]");
-      /* 主界面素材瓦片：**不按 Shift 的右键 = 就地看详情**（0.4.24）。
-         原来这里直接弹 20 多项的菜单，遮挡大、还得先选再找；owner 要的是
-         「右键哪张看哪张」，菜单退到 Shift+右键。左栏树/标签等其它区域不受影响。 */
+      /* 主界面 / 分类视图（ShelfView，AM081-529）的素材瓦片：**不按 Shift 的右键 =
+         就地看详情**（0.4.24）。分类筛选下主列表 `items` 是空的，认素材走
+         `resolveTileAsset`（先查 `items`，再退回 ShelfView 上报的当前页）。 */
       if (tile && !e.shiftKey) {
         const hitId = Number(tile.dataset.assetId);
-        const a = items.find((v) => v.id === hitId);
+        const a = resolveTileAsset(hitId);
         if (a) {
-          if (!selectedIds.has(hitId)) {
+          /* 已经在主列表的多选集合里就保留集合（原行为）；分类视图没有多选语义 → 切成单张 */
+          const inList = items.some((v) => v.id === hitId);
+          if (!inList || !selectedIds.has(hitId)) {
             setSelected(a);
             setSelectedIds(new Set([a.id]));
           }
@@ -3812,10 +4303,13 @@ export default function App() {
       }
       if (tile) {
         const hitId = Number(tile.dataset.assetId);
-        const a = items.find((v) => v.id === hitId);
+        const a = resolveTileAsset(hitId);
         if (!a) return;
+        /* 不在主列表里（分类视图的活瓦片）= 单张动作：`selectedIds` 可能还是上一个视图
+           留下的旧集合，不能拿它当批量（AM081-529）。 */
+        const inList = items.some((v) => v.id === hitId);
         // 右键没选中项上的一格 → 先把选择切到这一格；已经在选中的集合里 → 保留集合
-        const inSel = selectedIds.has(hitId);
+        const inSel = inList && selectedIds.has(hitId);
         if (!inSel) {
           setSelected(a);
           setSelectedIds(new Set([a.id]));
@@ -3824,6 +4318,27 @@ export default function App() {
         const n = paths.length;
         // 本次菜单作用的对象（多选就是整个选中集合），只读信息段也按这个集合汇总
         const idsAll = inSel ? [...selectedIds] : [a.id];
+        /* 当前筛选所在的分类（分组 / 快照 / 标签）：有才给「从「name」移除」（AM081-529）。
+           0.8 三种分类都是 shelf，标签也拼同一个移除入口。 */
+        const activeShelf: { id: number; name: string } | null =
+          collFilter != null && colls.some((c) => c.id === collFilter)
+            ? {
+                id: collFilter,
+                name: colls.find((c) => c.id === collFilter)?.name ?? t("app.common.group"),
+              }
+            : snapFilter != null && snaps.some((s) => s.id === snapFilter)
+              ? {
+                  id: snapFilter,
+                  name: snaps.find((s) => s.id === snapFilter)?.name ?? t("app.common.snapshot"),
+                }
+              : tagFilter != null &&
+                  !ruleNamesRef.current.has(tagFilter) &&
+                  (tagIdRef.current.get(tagFilter) ?? tagShelfIdState) != null
+                ? {
+                    id: (tagIdRef.current.get(tagFilter) ?? tagShelfIdState) as number,
+                    name: tagFilter,
+                  }
+                : null;
         show([
           {
             label:
@@ -3843,6 +4358,8 @@ export default function App() {
             label: t("app.menu.lightbox"),
             icon: "play",
             shortcut: t("app.menu.shortcut_space"),
+            /* 灯箱翻的是主列表 `items`（分类视图下它是空的）——没在主列表里就禁用，别点了没反应 */
+            disabled: !inList,
             action: () => {
               const i = items.findIndex((v) => v.id === a.id);
               setLightbox(i >= 0 ? i : 0);
@@ -3871,21 +4388,19 @@ export default function App() {
             /* 有子菜单时点击只负责展开，动作都在子项里 */
             action: () => {},
           },
-          /* 正在按某个分组筛选时，才给「从这个分组移除」—— 否则用户不知道往哪个组移除。
-             多选时作用于整个选中集合。 */
-          ...(collFilter != null && colls.some((c) => c.id === collFilter)
+          /* 正在按某个分类（分组 / 快照 / 标签）筛选时，才给「从「name」移除」——
+             否则用户不知道往哪个分类移除。多选时作用于整个选中集合（AM081-529）。 */
+          ...(activeShelf
             ? [
                 {
-                  label: (() => {
-                    const nm = colls.find((c) => c.id === collFilter)?.name ?? t("app.common.group");
-                    return n > 1
-                      ? t("app.menu.remove_from_coll_n", { name: nm, count: n })
-                      : t("app.menu.remove_from_coll", { name: nm });
-                  })(),
+                  label:
+                    n > 1
+                      ? t("app.menu.remove_from_coll_n", { name: activeShelf.name, count: n })
+                      : t("app.menu.remove_from_coll", { name: activeShelf.name }),
                   icon: "close",
                   action: () => {
                     const ids2 = inSel ? [...selectedIds] : [a.id];
-                    void removeFromColl(collFilter, ids2);
+                    void removeFromShelf(activeShelf.id, ids2, activeShelf.name);
                   },
                 } as CtxItem,
               ]
@@ -4109,6 +4624,11 @@ export default function App() {
       show([
         { label: t("app.menu.rescan_lib"), icon: "scan", action: () => void onRescan() },
         { label: t("app.menu.add_folder"), icon: "plus", action: () => void onAddFolder() },
+        /* p15（owner 18:47）：主界面右键也能新建分组 / 快照 —— 点了就让侧栏滑出、
+           对应面板展开并长出就地输入行（不是只弹 toast）。 */
+        { label: t("dock.coll.new"), icon: "folder-open", action: () => startCollCreate() },
+        { label: t("app.cmd.snap_new"), icon: "camera", action: () => startSnapCreate() },
+        { kind: "separator" },
         { label: t("app.menu.select_all"), icon: "image", shortcut: "Ctrl+A", action: () => pickMany(items.map((v) => v.id), false) },
         { label: t("app.menu.undo"), icon: "undo", shortcut: "Ctrl+Z", action: () => void onUndo() },
         { kind: "separator" },
@@ -4155,13 +4675,21 @@ export default function App() {
     selectedIds,
     selPaths,
     openPeek,
-    /* 「从分组移除」那一项要用到这三个（分组筛选态 + 分组清单 + 移除动作），
-       漏了会点出旧闭包：筛选已经切了，移除却仍作用在上一个分组上 */
+    resolveTileAsset,
+    /* 「从分类移除」那一项要用到这四个（分类筛选态 + 三份清单 + 移除动作），
+       漏了会点出旧闭包：筛选已经切了，移除却仍作用在上一个分类上 */
     collFilter,
     colls,
-    removeFromColl,
+    snapFilter,
+    snaps,
+    tagFilter,
+    tagShelfIdState,
+    removeFromShelf,
     /* 「导入文件到此处」用到的动作（0.4.2） */
     importInto,
+    /* p15：主界面右键「新建分组 / 新建快照」（useEvent 稳定引用） */
+    startCollCreate,
+    startSnapCreate,
   ]);
 
   // 键盘：空格预览、方向键切换、Esc、Ctrl+Z、Ctrl+,
@@ -4172,6 +4700,12 @@ export default function App() {
       /* 输入法组合态的按键是「在选词」，不是快捷键（229 是老 WebView2 的同义信号） */
       if (e.isComposing || e.keyCode === 229) return;
       // 命令面板：连输入框里也响应（它就是"全局"入口，别让焦点位置决定能不能用）
+      /* 0.7.0：**Ctrl+K 让给全局搜索面板**（Rust 注册的系统级热键，搜分组 / 快照）。
+         这扇窗里的"动作面板"改绑 **Ctrl+Shift+K** —— 两个面板职责不同：
+           · Ctrl+K        = 我的东西在哪（分组 / 快照 → 开灵感板），主窗不开也能用；
+           · Ctrl+Shift+K  = 软件能做什么（设置 / 缓存 / 排序 / 视图…），只在主窗里。
+         保留 Ctrl+K 这一支是**兜底**：系统级热键注册失败（被别的软件占了）时，
+         至少主窗聚焦时还能打开动作面板，不至于整条路都断。 */
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCmdkOpen(true);
@@ -4203,6 +4737,14 @@ export default function App() {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || (e.target as HTMLElement)?.isContentEditable) {
         if (e.key === "Escape") (e.target as HTMLElement).blur();
+        return;
+      }
+      /* AM081-520：侧栏底栏那颗 `?` 键帽以前是**假**的（广告了键位但没有监听）。
+         接在这里：已在输入框判定之后，所以输入框里打 `?` 不触发；也不带 ctrl/meta/alt，
+         别把 Shift+/ 之外的组合抢走。 */
+      if (e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        setShortcutsOpen(true);
         return;
       }
       /* 回收站：Ctrl+A 全选条目、Esc 清空勾选并退出页面。
@@ -4278,6 +4820,24 @@ export default function App() {
           e.preventDefault();
           setTagPrompt({ ids });
         }
+      } else if (e.key.toLowerCase() === "l" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        /* L = 给**当前选中的分组 / 快照**开灵感板（owner 2026-12-11）。
+           为什么绑 L：板子在英文界面里就是「Layers / Lightbox」那个 L，而且板窗里
+           L 是"开合图层面板"，语义同源（都是"图层"）。
+           没选集合时说一句人话，不静默 —— 用户按了没反应只会以为键坏了。 */
+        if (snapFilter !== null) {
+          e.preventDefault();
+          void source.shelfOpen(snapFilter).catch((err: unknown) => toast(String(err), true));
+        } else if (collFilter !== null) {
+          e.preventDefault();
+          void source.shelfOpen(collFilter).catch((err: unknown) => toast(String(err), true));
+        } else if (tagFilter) {
+          e.preventDefault();
+          void source.boardOpen(tagFilter).catch((err) => toast(String(err), true));
+        } else {
+          e.preventDefault();
+          toast(t("app.toast.board_need_sel"), true);
+        }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
         /* Ctrl+C = 复制**原文件**（CF_HDROP）。粘到 PS/资源管理器得到的是文件，不是位图 ——
            和右键「复制原文件」完全同一条路，别让两处行为不一样。
@@ -4323,7 +4883,7 @@ export default function App() {
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected, items, lightbox, settingsOpen, shortcutsOpen, tools, ctx, selectedIds, openPeek, detailPop, page, trashShown, cmdkOpen, tagPrompt, snapPrompt]);
+  }, [selected, items, lightbox, settingsOpen, shortcutsOpen, tools, ctx, selectedIds, openPeek, detailPop, page, trashShown, cmdkOpen, tagPrompt, snapPrompt, snapFilter, collFilter, tagFilter, toast, t]);
 
   /* Ctrl + 滚轮 = 缩略图大小（owner 2026-11-21）。
      顶栏那根滑杆（120 / 176 / 260）的另一种按法：手停在网格上就能调，不用去够滑杆。
@@ -4342,15 +4902,20 @@ export default function App() {
     return () => window.removeEventListener("wheel", onWheel);
   }, []);
 
-  /* 打开标签编辑卡时把它的自动规则一起取回来（T34） */
+  /* 打开标签编辑卡时把它的自动规则一起取回来（T34 / AM081-532：只有 kind=rule 才有规则） */
   useEffect(() => {
-    if (!tagEdit || tagEdit.kind !== "tag") {
+    if (!tagEdit || tagEdit.kind !== "rule") {
       setTagRuleState(null);
       return;
     }
     let dead = false;
+    const id = tagIdRef.current.get(tagEdit.name);
+    if (id == null) {
+      setTagRuleState(null);
+      return;
+    }
     void source
-      .tagGetRule(tagEdit.name)
+      .shelfGetRule(id)
       .then((r) => !dead && setTagRuleState(r))
       .catch(() => {});
     return () => {
@@ -4384,7 +4949,7 @@ export default function App() {
         label: t("app.cmd.snap_new"),
         icon: "expand",
         keywords: t("app.cmd.kw_snap_new"),
-        run: () => setSnapCreating(true),
+        run: () => startSnapCreate(),
       },
       {
         id: "snap-import",
@@ -4772,9 +5337,6 @@ export default function App() {
     }
   });
 
-  const snapStartCreate = useEvent(() => {
-    if (!snapCreating) setSnapCreating(true);
-  });
   const snapCreate = useEvent((name: string) => void createSnapshotInline(name));
   const snapCancelCreate = useEvent(() => setSnapCreating(false));
   const snapRename = useEvent((id: number, name: string) => void renameSnapshotInline(id, name));
@@ -4810,12 +5372,16 @@ export default function App() {
       setPage("assets");
     }
   });
-  const tagEditTag = useEvent((name: string) => openTagEdit("tag", name));
+  const tagEditTag = useEvent((name: string) => openShelfTagEdit(name));
   const tagEditGroup = useEvent((name: string) => openTagEdit("group", name));
   const tagNewGroup = useEvent((name: string) => void createGroup(name));
   const tagNewTag = useEvent((name: string) => void createTag(name));
+  const tagNewRule = useEvent((x: number, y: number) => {
+    setTagEdit(null);
+    setRuleCreate({ x, y });
+  });
   const openTagMenu = useEvent((tag: string, x: number, y: number) =>
-    openTagEdit("tag", tag, x, y)
+    openShelfTagEdit(tag, x, y)
   );
   const tagGroupMenu = useEvent((name: string, x: number, y: number) =>
     openTagEdit("group", name, x, y)
@@ -4862,7 +5428,7 @@ export default function App() {
         onOpen={openSnapshot}
         onPick={snapPick}
         onMenu={snapshotMenu}
-        onStartCreate={snapStartCreate}
+        onStartCreate={startSnapCreate}
         onCreate={snapCreate}
         onCancelCreate={snapCancelCreate}
         onRename={snapRename}
@@ -4878,7 +5444,7 @@ export default function App() {
       openSnapshot,
       snapPick,
       snapshotMenu,
-      snapStartCreate,
+      startSnapCreate,
       snapCreate,
       snapCancelCreate,
       snapRename,
@@ -4900,10 +5466,12 @@ export default function App() {
         /* 只有**分组自己的**右键菜单才保持展开。以前是 `!!ctx`，
            右键素材/空白也会把分组面板顶开（owner 报的 bug）。 */
         hold={ctx?.source === "coll"}
+        /* p15：主界面右键「新建分组」/ 菜单触发 → 进就地输入 */
+        startAdd={collStart}
         half={false}
       />
     ),
-    [colls, collFilter, collPick, collRenameId, collCreate, collRename, collMenu, ctx?.source]
+    [colls, collFilter, collPick, collRenameId, collCreate, collRename, collMenu, ctx?.source, collStart]
   );
 
   const tagDockNode = useMemo(
@@ -4918,12 +5486,13 @@ export default function App() {
         onEditGroup={tagEditGroup}
         onNewGroup={tagNewGroup}
         onNewTag={tagNewTag}
+        onNewRule={tagNewRule}
         onTagMenu={openTagMenu}
         onGroupMenu={tagGroupMenu}
         /* 弹层开着时不收起：右键标签弹出编辑卡的瞬间，指针已经不在面板上了。
            快照的新建/改名**不能**算进来 —— 就地输入行在侧栏上半部分，
            把它算进来会让"点新建快照 → 下面的标签面板自己弹开"（owner 2026-11-17 报的 bug）。 */
-        hold={!!tagEdit || !!tagPrompt}
+        hold={!!tagEdit || !!tagPrompt || !!ruleCreate}
       />
     ),
     [
@@ -4936,16 +5505,18 @@ export default function App() {
       tagEditGroup,
       tagNewGroup,
       tagNewTag,
+      tagNewRule,
       openTagMenu,
       tagGroupMenu,
       tagEdit,
       tagPrompt,
+      ruleCreate,
     ]
   );
 
-  /* ---- 集合视图的来源与失效状态（0.5.7） ----
-     分组属于某个库、快照属于某个库；点开它们时列表可能来自"当前库之外"。
-     这两块信息前端只能从库根清单里算：库根还在 → 正常；不在了 → 明确空态。 */
+  /* ---- 集合视图的来源（0.5.7） ----
+     0.8：分类是**全局**的，不再隶属某个库。这里只用来给"来自哪些库"的来源提示
+     反查库名（按**素材 gid** 的库号反解）；缺库只影响单张卡（灰卡），不再有整页空态。 */
   const libNameById = useMemo(() => {
     const m = new Map<number, string>();
     for (const r of libRoots) m.set(libIdOf(r.id), r.name);
@@ -4953,11 +5524,11 @@ export default function App() {
   }, [libRoots]);
 
   const shelfOpen = tagFilter !== null || collFilter !== null || snapFilter !== null;
-  const collLibGone =
-    collFilter !== null && libsReady && !libNameById.has(libIdOf(collFilter));
-  const snapLibGone =
-    snapFilter !== null && libsReady && !libNameById.has(libIdOf(snapFilter));
-  const shelfGone = collLibGone || snapLibGone;
+  /** 标签筛选对应的 shelf id（渲染期同步优先读反查表，没有再退回异步 state）。 */
+  const tagShelfId =
+    tagFilter === null ? null : tagIdRef.current.get(tagFilter) ?? tagShelfIdState;
+  /** 当前标签筛选是不是自动标签（kind='rule'）：它的成员按规则跨库现算，走 ShelfView 的 rule 分支 */
+  const tagFilterIsRule = tagFilter !== null && autoTagCounts.some((t) => t.name === tagFilter);
 
   /** 这一页素材分别来自哪些库（例：`截图` / `截图、导入A`）。 */
   const shelfSource = useMemo(() => {
@@ -4972,16 +5543,6 @@ export default function App() {
       .filter((n): n is string => !!n);
     return names.join(locale.startsWith("zh") ? "、" : ", ");
   }, [items, shelfOpen, libNameById, locale]);
-
-  const clearGoneShelf = useCallback(() => {
-    if (collFilter !== null) setCollFilter(null);
-    if (snapFilter !== null) setSnapFilter(null);
-    toast(
-      t("app.empty.shelf_gone_cleared"),
-      false,
-      t("app.empty.shelf_gone_cleared_detail"),
-    );
-  }, [collFilter, snapFilter, t, toast]);
 
   const current = lightbox !== null ? items[lightbox] ?? null : null;
 
@@ -5077,13 +5638,10 @@ export default function App() {
     () => ({
       dirId: dir?.id ?? null,
       kinds: KINDS_OF[kindKey] ?? null,
-      tag: tagFilter,
       color: colorFilter,
       minRating: ratingFilter,
-      collection: collFilter,
-      snapshot: snapFilter,
     }),
-    [dir?.id, kindKey, tagFilter, colorFilter, ratingFilter, collFilter, snapFilter]
+    [dir?.id, kindKey, colorFilter, ratingFilter]
   );
 
   return (
@@ -5116,7 +5674,7 @@ export default function App() {
           /* 侧栏里弹出的东西都 portal 到 body：指针一进菜单就不在 `.tree` 里，
              抽屉会在 240ms 后自动收起，菜单还悬着 —— 必须在这段时间里按住不放。
              `ctx` 涵盖分组 / 目录 / 素材等右键菜单，`tagEdit` 是标签编辑卡。 */
-          holdOpen={!!ctx || !!tagEdit || !!tagPrompt}
+          holdOpen={!!ctx || !!tagEdit || !!tagPrompt || !!ruleCreate || !!snapPrompt}
           snapshotDock={snapshotDockNode}
           /* 分组面板：位置照 FontManager —— 底栏上方、**标签面板之上** */
           collDock={collDockNode}
@@ -5183,7 +5741,7 @@ export default function App() {
           {/* 集合的来源：点开分组/标签/快照时列表可能来自别的库，
               一条小字说清"这批图属于哪个库"，避免用户以为文件被搬走了。
               快照还要额外交代"有几张找不到"（侧栏写的是记录条数，不是能找到的张数）。 */}
-          {shelfOpen && !shelfGone && (shelfSource || (snapFilter !== null && (snapStats?.missing ?? 0) > 0)) && (
+          {shelfOpen && (shelfSource || (snapFilter !== null && (snapStats?.missing ?? 0) > 0)) && (
             <div className="shelf-source">
               <Icon
                 name={snapFilter !== null ? "camera" : collFilter !== null ? "folder-open" : "tag"}
@@ -5235,28 +5793,41 @@ export default function App() {
                 )}
               </div>
             )}
-            {/* 分组/快照所属库被移除：**不能**显示成"这个分组是空的"。
-                这里给一句明确原因 + 一个清理入口；数据本身不删（还在原文件夹的
-                `.AssetManager` 里，重新导入那个文件夹就回来）。 */}
-            {shelfGone ? (
-              <div className="viewport">
-                <div className="empty-state">
-                  <div className="empty-inner">
-                    <span className="empty-tile">
-                      <Icon name={collLibGone ? "folder-open" : "camera"} size={26} stroke={1.5} />
-                    </span>
-                    <h2>
-                      {t(collLibGone ? "app.empty.coll_gone_title" : "app.empty.snap_gone_title")}
-                    </h2>
-                    <p>
-                      {t(collLibGone ? "app.empty.coll_gone_body" : "app.empty.snap_gone_body")}
-                    </p>
-                    <button className="btn btn-accent" style={{ marginTop: 14 }} onClick={clearGoneShelf}>
-                      {t(collLibGone ? "app.empty.coll_gone_delete" : "app.empty.snap_gone_clear")}
-                    </button>
-                  </div>
-                </div>
-              </div>
+            {/* 0.8：分类是**全局**的，不再隶属某个库 —— 缺库只影响单张卡（灰卡占位），
+                不再有"整页空态"。分组 / 快照 / 标签直接落到 ShelfView。 */}
+            {collFilter !== null || snapFilter !== null ? (
+              /* 0.8：分组 / 快照 = shelf，成员按页从 `am_shelf_items_page` 取（ShelfView 自己管游标）。
+                 缺失占位在原位显示（PlaceholderTile），不静默消失。 */
+              <ShelfView
+                shelfId={(collFilter ?? snapFilter) as number}
+                kind={collFilter !== null ? "group" : "snap"}
+                /* AM081-514：重算完计数后 +1，让开着的视图重载第一页（侧栏与头部同步） */
+                refreshKey={shelfEpoch}
+                name={
+                  collFilter !== null
+                    ? colls.find((c) => c.id === collFilter)?.name ?? ""
+                    : snaps.find((s) => s.id === snapFilter)?.name ?? ""
+                }
+                onBack={() => {
+                  setCollFilter(null);
+                  setSnapFilter(null);
+                }}
+                onReaddLib={() => toast(t("app.toast.lib_readd_hint"), false)}
+                onItems={onShelfItems}
+              />
+            ) : tagFilter !== null && tagShelfId !== null ? (
+              /* 标签筛选（0.8）：标签也是 shelf，成员走 `am_shelf_items_page`。
+                 `tagShelfId` 由 `tagIdRef` 反查（缺失时 effect 已 `ensureTagShelf` 兜底）；
+                 拿不到 id 时走下面的 AssetView（不会用 id=0 调后端）。 */
+              <ShelfView
+                shelfId={tagShelfId}
+                kind={tagFilterIsRule ? "rule" : "tag"}
+                refreshKey={shelfEpoch}
+                name={tagFilter}
+                onBack={() => setTagFilter(null)}
+                onReaddLib={() => toast(t("app.toast.lib_readd_hint"), false)}
+                onItems={onShelfItems}
+              />
             ) : (
               <AssetView
                 items={items}
@@ -5267,6 +5838,7 @@ export default function App() {
                 onPick={pickOne}
                 onPickMany={pickMany}
                 onOpen={(a) => openLightbox(a)}
+                onOpenDefault={onOpenDefault}
                 onBeginDrag={onBeginDrag}
                 onNearBottom={loadMore}
                 thumbSrc={thumbSrc}
@@ -5422,7 +5994,7 @@ export default function App() {
             tagPick(t);
           }}
           onDenyAutoTag={denyAutoTag}
-          onEditTag={(name) => openTagEdit("tag", name)}
+          onEditTag={(name) => openShelfTagEdit(name)}
           onSetRating={onSetRating}
           onSetNote={onSetNote}
           onSetSource={onSetSource}
@@ -5439,11 +6011,17 @@ export default function App() {
           x={tagEdit.x}
           y={tagEdit.y}
           color={
-            tagEdit.kind === "tag"
-              ? tags.find((t) => t.name === tagEdit.name)?.color ?? null
-              : tagGroups.find((g) => g.name === tagEdit.name)?.color ?? null
+            tagEdit.kind === "group"
+              ? tagGroups.find((g) => g.name === tagEdit.name)?.color ?? null
+              : (tags.find((t) => t.name === tagEdit.name) ??
+                  autoTagCounts.find((t) => t.name === tagEdit.name))?.color ?? null
           }
-          group={tagEdit.kind === "tag" ? tags.find((t) => t.name === tagEdit.name)?.group ?? null : null}
+          group={
+            tagEdit.kind !== "group"
+              ? (tags.find((t) => t.name === tagEdit.name) ??
+                  autoTagCounts.find((t) => t.name === tagEdit.name))?.group ?? null
+              : null
+          }
           groups={tagGroups}
           onRename={(next) => void renameEntity(next)}
           onColor={(c) => void editColor(c)}
@@ -5452,7 +6030,31 @@ export default function App() {
           onClose={() => setTagEdit(null)}
           readOnly={tagEdit.kind === "tag" && isAutoTag(tagEdit.name)}
           extra={
-            tagEdit.kind === "tag" && !isAutoTag(tagEdit.name) ? (
+            tagEdit.kind === "rule" ? (
+              <div className="tag-edit-extra">
+                <button
+                  onClick={() => {
+                    setTagFilter(tagEdit.name);
+                    setCollFilter(null);
+                    setSnapFilter(null);
+                    setTagEdit(null);
+                  }}
+                >
+                  {t("app.tag_edit.only_this_tag")}
+                </button>
+                <button
+                  onClick={() => {
+                    const id = tagIdRef.current.get(tagEdit.name);
+                    setTagEdit(null);
+                    if (id != null) {
+                      void source.shelfOpen(id).catch((e) => toast(String(e), true));
+                    }
+                  }}
+                >
+                  {t("app.tag_edit.board")}
+                </button>
+              </div>
+            ) : tagEdit.kind === "tag" && !isAutoTag(tagEdit.name) ? (
               <div className="tag-edit-extra">
                 <button
                   onClick={() => {
@@ -5479,7 +6081,7 @@ export default function App() {
                     setSnapPrompt({
                       mode: "tag",
                       tag: n,
-                      count: tags.find((x) => x.name === n)?.count,
+                      count: tags.find((x) => x.name === n)?.count ?? undefined,
                     });
                   }}
                 >
@@ -5501,15 +6103,39 @@ export default function App() {
           rule={tagRule}
           onRule={(r) => {
             const name = tagEdit.name;
+            const id = tagIdRef.current.get(name);
+            if (id == null) return;
+            /* 只有 kind=rule 的编辑卡会渲染「保存规则」；`am_shelf_set_rule` 只收非空规则
+               （规则不能清空：`shelves` 的 CHECK 要求 rule 的 rule_json 非空）。 */
             void source
-              .tagSetRule(name, r)
+              .shelfSetRule(id, r)
               .then(async () => {
                 setTagRuleState(r);
                 setRefreshKey((k) => k + 1);
-                toast(r ? t("app.toast.rule_saved") : t("app.toast.rule_cleared"));
+                /* 改完规则命中的素材变了：若正开着这个自动标签视图，也让第一页重拉 */
+                setShelfEpoch((n) => n + 1);
+                toast(t("app.toast.rule_saved"));
               })
               .catch((e) => toast(String(e), true));
           }}
+        />
+      )}
+
+      {ruleCreate && (
+        <RuleCreate
+          x={ruleCreate.x}
+          y={ruleCreate.y}
+          onCreate={async (name, rule) => {
+            /* p15：建自动标签期间/之后侧栏与标签面板保持展开（新行可见，AM081-533 配套） */
+            revealSideDock("tags");
+            const id = await source.shelfCreate("rule", name, null, null, rule);
+            tagIdRef.current.set(name, id);
+            setRuleCreate(null);
+            toast(t("app.toast.rule_created", { name }));
+            reloadSideLists();
+            setRefreshKey((k) => k + 1);
+          }}
+          onClose={() => setRuleCreate(null)}
         />
       )}
 
@@ -5592,6 +6218,40 @@ export default function App() {
         onRemoveLib={onRemoveLib}
         activePath={dir?.path ?? null}
         updateAvailable={updateAvailable}
+        onOpenPrune={() => setShowPrune(true)}
+        onOpenReset={() => setShowReset(true)}
+        onRecountAll={async () => {
+          /* 立即重算计数：对**每个**分类把计数跑到底（同一份实现在 `recountShelf`，
+             别在这里再抄一份循环）。 */
+          try {
+            const shelves = await source.shelfList(null);
+            for (const s of shelves) await recountShelf(s.id);
+            reloadSideLists();
+            /* 开着的分类视图也要跟着重载（AM081-514）：否则侧栏变真数、头部还停在旧的 */
+            setShelfEpoch((n) => n + 1);
+            setRefreshKey((k) => k + 1);
+            toast(t("app.toast.recounted"));
+          } catch (e) {
+            toast(String(e), true);
+          }
+        }}
+      />
+
+      <PruneDialog
+        open={showPrune}
+        onClose={() => setShowPrune(false)}
+        onDone={() => {
+          reloadSideLists();
+          setRefreshKey((k) => k + 1);
+        }}
+      />
+      <ResetDialog
+        open={showReset}
+        onClose={() => setShowReset(false)}
+        onDone={() => {
+          reloadSideLists();
+          setRefreshKey((k) => k + 1);
+        }}
       />
 
       {dlg.node}

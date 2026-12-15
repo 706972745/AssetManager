@@ -2513,10 +2513,15 @@
 .ctx-menu {
   position: fixed;
   z-index: 120;
-  min-width: 208px;
-  max-width: 280px;
+  /* 贴图窗可以缩得很小（长边 200px 都行），菜单不能比窗口还宽 ——
+     以前写死 `min-width: 208px`，窗口窄到 200 时右边一列（快捷键/二级箭头）
+     直接被窗口边缘切掉，还多出一条横向滚动条（owner 2026-12-11 截图）。
+     `min()` 让宽度永远 ≤ 窗口宽 - 12px；窄到极限时靠 `.ctx-label` 的省略号收尾。 */
+  min-width: min(208px, calc(100vw - 12px));
+  max-width: min(280px, calc(100vw - 12px));
   max-height: calc(100vh - 12px);
   overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: contain;
   padding: 5px;
   border: 1px solid var(--ui-line);
@@ -2524,12 +2529,28 @@
   background: var(--ui-menu);
   box-shadow: var(--shadow-mass);
 }
+/* 窗口很小（贴图窗被缩到角落）时菜单改用紧凑行高：
+   20 行的菜单在 300px 高的窗里怎么排都装不下，压到 26px 一行至少能少滚两屏。 */
+.ctx-menu.ctx-dense .ctx-item {
+  min-height: 26px;
+  padding: 4px 8px;
+  gap: 7px;
+  font-size: 10.5px;
+}
+.ctx-menu.ctx-dense .ctx-sep {
+  margin: 3px 4px;
+}
+.ctx-menu.ctx-dense .ctx-heading {
+  padding: 4px 8px 2px;
+}
 /* 「加入分组 / 加入快照」的二级面板（2026-11-25 owner：悬停展开，不是点开）。
    与主菜单同宽同字号，向左弹 6px；必须是 fixed —— 主菜单自己 overflow-y:auto，
    绝对定位的子面板会被裁掉（和顶栏筛选的 `.menu.submenu` 同一个坑）。 */
 .ctx-menu.ctx-sub {
   z-index: 121;
-  max-height: 320px;
+  /* 不写死 320px：贴图窗比这还矮时，那个值等于"允许面板比窗口高"，
+     垂直贴边就没得贴了（0.7.0 改成按视口算）。 */
+  max-height: calc(100vh - 24px);
   transform: translate(-100%, -6px) translateX(-6px);
   transform-origin: top right;
   /* 入场照主菜单的观感（0.96 → 1 + 淡入）。**不能交给 motion**：
@@ -3243,10 +3264,13 @@ body[data-dragging] .batch-bar * {
   border-top-color: rgba(var(--ink-rgb), 0.12);
 }
 /* 两块同时展开各让一步（`.half` 由 `lib/dockOpen.ts` 判定，两边都上报才生效）：
-   两个都 min(300px,42vh) 就是 600px，目录树被压到接近零、底栏被挤出可视区 */
+   两个都 min(300px,42vh) 就是 600px，目录树被压到接近零、底栏被挤出可视区。
+   AM081-513：30vh → 26vh（220 → 200px 上限）。两块一起再让出 4vh，让 `.tree-scroll`
+   至少还剩"段头 + 一行"的高度，双展开时快照段那一行才点得到。
+   **这是把两栏让出 4vh，不是解决信息密度**；`.tree-scroll` / `.snap-section` 都没动。 */
 .tag-dock.open.half,
 .coll-dock.open.half {
-  height: min(220px, 30vh);
+  height: min(200px, 26vh);
 }
 
 .tag-dock-head {
@@ -3286,22 +3310,6 @@ body[data-dragging] .batch-bar * {
   font-weight: 400;
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
-}
-/* 「仅当前库」小标记（0.4.24）：分组/标签只在当前素材库里生效，范围必须写在脸上。
-   样式照 `.lib-builtin` 的胶囊（同一套令牌），高度压到 15 免得把 32 的头部撑高。 */
-.tag-dock-scope {
-  flex: none;
-  padding: 0 5px;
-  height: 15px;
-  line-height: 15px;
-  border-radius: var(--r-4);
-  font-size: var(--fs-9);
-  font-weight: 500;
-  letter-spacing: 0.02em;
-  color: var(--text-3);
-  background: var(--e2);
-  white-space: nowrap;
-  pointer-events: none;
 }
 .tag-dock-caret {
   flex-shrink: 0;
@@ -3365,10 +3373,18 @@ body[data-dragging] .batch-bar * {
   align-items: center;
   gap: 4px;
   padding: 0 8px 6px;
+  /* AM081-526：长语言（ru «Закрепить» / «+ Коллекция»）会把过滤输入框挤到 ~42 CSS，
+     占位符被硬切成 «Филь…»。这里允许**放不下就换行**：zh 的短按钮仍是一行（输入框
+     基准 90px + 两颗按钮 ≤ 侧栏 232px 可用宽），ru 才折成两行 —— 输入框拿到 ≥64px
+     的可用宽度，占位符完整显示；按钮本身仍不截断文字（flex:0 0 auto）。 */
+  flex-wrap: wrap;
+  row-gap: 4px;
 }
 .tag-dock-search {
-  flex: 1;
-  min-width: 0;
+  /* flex-basis 取 64：ru 的 tag dock（«Фильтр…»+«Закреплено»+«+ Тег»）仍排一行，
+     只有按钮更长的 coll dock 才折到第二行（AM081-526） */
+  flex: 1 1 64px;
+  min-width: 64px;
 }
 .tag-dock-search input {
   width: 100%;
@@ -3396,6 +3412,8 @@ body[data-dragging] .batch-bar * {
   font-size: var(--fs-10);
   color: var(--text-3);
   white-space: nowrap;
+  /* 不参与收缩：挤不下就整体折到下一行（配合 .tag-dock-tools 的 flex-wrap） */
+  flex: 0 0 auto;
   cursor: pointer;
 }
 .tag-tool-btn:hover {
@@ -4641,6 +4659,13 @@ body[data-dragging] .batch-bar * {
 .tag-rule-hint {
   font-size: var(--fs-9);
   color: var(--text-3);
+}
+/* 新建 / 编辑自动标签的校验错误（AM081-532）：与对话框错误同一套警示色 */
+.tag-rule-error {
+  margin: 4px 0 0;
+  font-size: var(--fs-10);
+  line-height: 1.45;
+  color: var(--danger, #d9534f);
 }
 .tag-edit-fold {
   display: flex;
@@ -6708,12 +6733,18 @@ body.board-body #root {
   display: flex;
   align-items: baseline;
   gap: 8px;
+  /* AM081-521：窄窗口（默认 450px）时板名要能被挤成省略号而不是被整段藏掉 */
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
 }
 .board-name {
   font-size: 12px;
   font-weight: 600;
   color: rgba(255, 255, 255, 0.9);
+  /* 与 board-title 的 flex:1 配合：先缩板名、出省略号（AM081-521） */
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 40vw;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -6722,11 +6753,16 @@ body.board-body #root {
 .board-count {
   font-size: 10px;
   color: rgba(255, 255, 255, 0.45);
+  /* 张数不许被挤没 / 不许折行 */
+  flex: none;
+  white-space: nowrap;
 }
 .board-actions {
   display: flex;
   align-items: center;
   gap: 2px;
+  /* 窄窗口下按钮组不许被板名压收缩（否则按钮变窄/溢出） */
+  flex: none;
 }
 .board-actions button {
   width: 22px;
@@ -6758,6 +6794,7 @@ body.board-body #root {
   margin: 0 4px;
   background: rgba(255, 255, 255, 0.16);
 }
+
 .board-miss {
   /* absolute + inset:0：贴满板面并**跟着板子的圆角裁**（fixed 会把四角顶成直角）。 */
   position: absolute;
@@ -8831,12 +8868,23 @@ html[data-theme="light"] .about-sponsor-card {
    先藏标题 → 再藏分隔线与缩放百分比 → 最后只留「关闭」。
    ============================================================================ */
 @media (max-width: 520px) {
-  .board-title {
-    display: none;
-  }
+  /* AM081-521（AM081-519 现象在回退后重现）：以前这里把 `.board-title` 整段
+     `display: none`，默认 450px 的板窗顶栏左半区成了空白 —— 认不出是哪块板。
+     板名是"这是哪块板"的唯一顶栏标识：再窄也在，只把省略号收紧一点。 */
   .board-top {
-    justify-content: flex-end;
-    padding-left: 8px;
+    padding: 0 8px;
+    gap: 6px;
+  }
+  .board-title {
+    flex: 1 1 auto;
+    gap: 5px;
+  }
+  .board-name {
+    font-size: 11px;
+    max-width: none;
+  }
+  .board-count {
+    font-size: 9px;
   }
 }
 @media (max-width: 380px) {
@@ -10193,4 +10241,497 @@ body.am-dragging * {
     opacity: 1;
     transform: translateY(0);
   }
+}
+
+/* ---------------- 全局命令面板（Ctrl+K，0.7.0） ----------------
+
+   一扇独立小窗：窗口透明、无边框，底色 + 圆角 + 阴影全由 `.pal-panel` 画在
+   往里 8px 那一圈里（和板窗同一套做法 —— 不透明窗连"窗外的阴影"都没有地方落）。 */
+html.pal-body,
+body.pal-body {
+  background: transparent;
+  overflow: hidden;
+}
+body.pal-body #root {
+  height: 100vh;
+}
+.pal-root {
+  position: fixed;
+  inset: 8px;
+  display: flex;
+  font-family: var(--font-ui);
+}
+.pal-panel {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--ui-line);
+  background: var(--ui-menu);
+  box-shadow: var(--shadow-mass);
+  overflow: hidden;
+  color: var(--text-1);
+}
+.pal-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 46px;
+  padding: 0 12px 0 14px;
+  border-bottom: 1px solid var(--ui-line);
+}
+.pal-ico {
+  flex: none;
+  color: var(--text-3);
+}
+.pal-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-1);
+  font-size: 13.5px;
+  font-family: inherit;
+}
+.pal-input::placeholder {
+  color: var(--text-3);
+}
+.pal-kbd {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--ui-line);
+  font-size: 10px;
+  color: var(--text-3);
+}
+.pal-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+}
+.pal-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 6px;
+  color: var(--text-2);
+  text-align: left;
+  background: transparent;
+}
+.pal-row.on {
+  background: var(--ui-hover);
+  color: var(--text-1);
+}
+.pal-row-ico {
+  flex: none;
+  width: 15px;
+  display: grid;
+  place-items: center;
+  color: var(--text-3);
+}
+.pal-row.on .pal-row-ico {
+  color: var(--accent);
+}
+.pal-row-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pal-row-meta {
+  flex: none;
+  font-size: 10px;
+  color: var(--text-3);
+}
+.pal-row-enter {
+  flex: none;
+  color: var(--text-3);
+}
+.pal-row-main {
+  margin-top: 4px;
+  border-top: 1px solid var(--ui-line);
+  border-radius: 0 0 6px 6px;
+}
+.pal-empty {
+  padding: 26px 14px;
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: center;
+  color: var(--text-3);
+}
+.pal-empty.bad {
+  color: var(--danger);
+}
+.pal-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 32px;
+  padding: 0 12px;
+  border-top: 1px solid var(--ui-line);
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+.pal-foot kbd {
+  display: inline-block;
+  min-width: 16px;
+  padding: 1px 4px;
+  margin-right: 2px;
+  border-radius: 3px;
+  border: 1px solid var(--ui-line);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  text-align: center;
+}
+
+/* 高清层（0.7.0）：放大到超过缩略图原始像素时，在缩略图之上再挂一张更大档的图。
+   为什么需要它：画布是 CSS `scale()` 出来的，WebView 会先把 tile 按 1× 栅格化再拉伸，
+   放大后就是"糊一片"，而且**要等鼠标移上去触发重绘才重新栅格化**（owner 2026-12-11 报的
+   "移过去才变清晰"）。这里直接把更大像素的图挂上去，缩放比例回到 ≤1，物理上就不可能糊。
+   先透明、onLoad 加 `.ready` 淡入：换档解码要几十毫秒，直接换会闪白。 */
+.board-hi {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 2px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+  pointer-events: none;
+}
+.board-hi.ready {
+  opacity: 1;
+}
+
+/* 图层组文件夹（0.7.0）：和图片行同一套高度，靠图标 + 缩进区分层级。
+   成员行整体缩进 12px，并在左侧画一条 1px 竖线 —— PS 里"这一组包含到哪"就是靠这条线
+   一眼看出来的；没有它，收起的组和普通行长得一模一样。 */
+.board-layer-grp {
+  gap: 6px;
+  padding-left: 4px;
+}
+.board-layer-grp .board-layer-name {
+  color: rgba(255, 255, 255, 0.86);
+  font-weight: 500;
+}
+.board-layer-fold {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  border-radius: 3px;
+  color: rgba(255, 255, 255, 0.5);
+  background: transparent;
+}
+.board-layer-fold:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+}
+.board-layer-grpico {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  background: rgba(167, 139, 250, 0.16);
+  box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.28);
+  color: #ddd6fe;
+}
+.board-layer-in-grp {
+  padding-left: 26px;
+  position: relative;
+}
+.board-layer-in-grp::before {
+  content: "";
+  position: absolute;
+  left: 14px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.09);
+}
+html[data-theme="light"] .board-layer-grp .board-layer-name {
+  color: rgba(20, 20, 18, 0.86);
+}
+html[data-theme="light"] .board-layer-in-grp::before {
+  background: rgba(20, 20, 18, 0.1);
+}
+html[data-theme="light"] .board-layer-fold {
+  color: rgba(20, 20, 18, 0.5);
+}
+html[data-theme="light"] .board-layer-fold:hover {
+  background: rgba(20, 20, 18, 0.08);
+  color: #141412;
+}
+
+/* ---------------- 小窗里的右键菜单（0.7.0，ctx-dense） ----------------
+
+   `ContextMenu` 在窗口比 300×420 还小时会挂 `.ctx-dense`（贴图被缩到角落就是这种），
+   而**这个类以前没有样式** —— 类名挂上了、行高一点没变，菜单照样比窗口高出一大截，
+   owner 报的「贴图右键菜单被遮挡，有些看不到内容」就是这么来的。
+
+   这里只压三样：行高、内距、分隔线外边距。30px → 24px、6px → 3px、5px → 3px。
+   一个十来项的菜单因此从 ~380px 掉到 ~270px，342px 高的贴图窗里就能整块放进去。
+   为什么不干脆缩小字号：菜单里全是中文，11px 再往下压就开始糊；
+   行高才是这里最占地方的那一项（30px 行 × 12 行 = 360px，光行高就撑爆了）。 */
+.ctx-dense {
+  max-height: calc(100vh - 8px);
+  padding: 3px;
+}
+.ctx-dense .ctx-item {
+  min-height: 24px;
+  padding: 3px 8px;
+}
+.ctx-dense .ctx-sep {
+  margin: 3px 4px;
+}
+.ctx-dense .ctx-heading {
+  padding: 4px 8px 2px;
+}
+.ctx-dense .ctx-info {
+  padding: 2px 8px;
+}
+
+/* ============================================================================
+   0.8 分类视图（ShelfView / PlaceholderTile）—— W9
+   观感对齐素材视图：5px 圆角、8px 间隙、`--e2` 垫底、默认 176px 瓦片。
+   ⚠️ `.shelf-grid > .tile` 的覆盖**只作用于分类视图内部**：全局 `.tile` 仍是
+   `position:absolute`（素材视图的虚拟化靠它绝对定位），这里绝不动全局那条。
+   ============================================================================ */
+
+.shelf-view {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.shelf-view-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--ui-bg);
+}
+
+.shelf-back {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--hairline);
+  border-radius: 5px;
+  background: var(--e2);
+  color: var(--text-2);
+  font-size: var(--fs-14);
+  line-height: 1;
+  cursor: pointer;
+  transition: color var(--t-quick), background var(--t-quick);
+}
+.shelf-back:hover {
+  color: var(--text-1);
+  background: var(--e3);
+}
+
+.shelf-view-title {
+  max-width: 40%;
+  font-size: var(--fs-14);
+  font-weight: 600;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shelf-view-count {
+  font-size: var(--fs-11);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 「隐藏缺失项」：紧凑一行（label + checkbox），贴在头部右侧 */
+.shelf-hide-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-11);
+  color: var(--text-2);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+.shelf-hide-toggle input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--accent-a);
+  cursor: pointer;
+}
+
+/* 滚动容器：`flex:1 + min-height:0 + overflow-y:auto` 是 onScroll 分页能触发的关键 */
+.shelf-grid {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  grid-auto-rows: max-content;
+  align-content: start;
+  gap: 8px;
+  padding: 14px 16px 22px;
+}
+
+/* 只覆盖分类视图内的瓦片：全局 `.tile` 仍 absolute（素材视图虚拟化用） */
+.shelf-grid > .tile {
+  position: relative;
+  left: auto;
+  top: auto;
+  width: auto;
+  height: auto;
+  aspect-ratio: 1 / 1;
+}
+/* 分类视图的缩略图直接显示：素材视图那套 `.in` 淡入在这里没有 JS 加类，
+   否则 `.tile-img{opacity:0}` 会让所有图恒不可见 */
+.shelf-grid .tile-img {
+  opacity: 1;
+}
+
+.shelf-grid-loading,
+.shelf-grid-done {
+  grid-column: 1 / -1;
+  padding: 10px 0;
+  text-align: center;
+  font-size: var(--fs-11);
+  color: var(--text-3);
+}
+
+.shelf-view-empty,
+.shelf-view-error {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  font-size: var(--fs-13);
+  color: var(--text-2);
+  text-align: center;
+}
+.shelf-view-error {
+  color: var(--danger);
+}
+/* 空态：标题 + 一句提示（按 kind 不同文案），纵向排 */
+.shelf-view-empty {
+  flex-direction: column;
+  gap: 6px;
+}
+.shelf-view-empty-title {
+  font-size: var(--fs-13);
+  color: var(--text-2);
+}
+.shelf-view-empty-hint {
+  max-width: 440px;
+  font-size: var(--fs-11);
+  line-height: 1.5;
+  color: var(--text-3);
+}
+
+/* ---- 缺失占位卡：灰底 + 后缀徽标 + 三种原因文案；绝不出现空白 / 裂图 ---- */
+.shelf-grid > .tile-ph {
+  display: flex;
+  flex-direction: column;
+  background: var(--e2);
+  border: 1px dashed var(--hairline);
+  overflow: hidden;
+}
+.tile-ph-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--e3);
+  color: var(--text-3);
+}
+.tile-ph-badge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--skeleton);
+  color: var(--text-2);
+  font-size: var(--fs-9);
+  letter-spacing: 0.04em;
+}
+.tile-ph-size {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  color: var(--text-3);
+  font-size: var(--fs-9);
+  font-variant-numeric: tabular-nums;
+}
+.tile-ph-meta {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 6px 8px 4px;
+}
+.tile-ph-name {
+  font-size: var(--fs-11);
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tile-ph-reason {
+  margin-top: 2px;
+  font-size: var(--fs-10);
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tile-ph-actions {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 8px 8px;
+}
+.tile-ph-btn {
+  padding: 2px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+  background: var(--e3);
+  color: var(--text-2);
+  font-size: var(--fs-10);
+  line-height: 1.4;
+  cursor: pointer;
+  transition: color var(--t-quick), border-color var(--t-quick);
+}
+.tile-ph-btn:hover {
+  color: var(--accent-a);
+  border-color: var(--accent-a);
 }

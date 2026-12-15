@@ -95,6 +95,16 @@ export function ContextMenu({ state, onClose }: { state: CtxState; onClose: () =
   const subTimer = useRef<number | null>(null);
   const [sub, setSub] = useState<{ items: CtxItem[]; left: number; top: number } | null>(null);
   const [pos, setPos] = useState({ x: state.x, y: state.y });
+  /* 窗口很小时（贴图窗被缩到角落）用紧凑行高：菜单比窗口还高时只能滚，
+     但每行矮 6px 就能少滚好几屏。
+
+     **判据是"量出来的高度"，不是窗口尺寸猜的**（0.7.0 修）：以前写
+     `innerWidth < 300 || innerHeight < 420`，而贴图窗最常用的 342px 固定尺寸
+     两个条件都不满足 —— 紧凑样式一次都没生效，owner 报的「贴图右键菜单被遮挡」
+     就等于没修。现在先按普通行高渲染，量完发现放不下才切紧凑（见下面的 place）。 */
+  const [dense, setDense] = useState(
+    typeof window !== "undefined" && window.innerHeight < 300
+  );
 
   /* 贴边翻转：菜单不能被窗口右缘/下缘切掉。
      量尺寸用 offsetWidth/offsetHeight（布局尺寸），不用 getBoundingClientRect ——
@@ -111,13 +121,33 @@ export function ContextMenu({ state, onClose }: { state: CtxState; onClose: () =
         y: Math.max(6, Math.min(state.y, window.innerHeight - h - 6)),
       });
     };
+    /* 先判"放不放得下"：普通行高下量出来比视口还高，就切紧凑再量（dense 变化会
+       重跑本 effect）。只切一次 —— dense 已经是 true 时不再往上加。 */
+    if (!dense && el.offsetHeight > window.innerHeight - 8) {
+      setDense(true);
+      return;
+    }
     place();
     /* 信息段（所属标签/分组）是异步填进来的，菜单会变高 —— 光在挂载时量一次，
        贴到窗口下缘的菜单长高后会有一截跑到屏幕外。尺寸一变就重新贴边。 */
     const ro = new ResizeObserver(place);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [state]);
+  }, [state, dense]);
+
+  /* 二级面板的**垂直**贴边（0.7.0）。主菜单有 `place()` 兜着，二级面板没有 ——
+     它向上弹时 `top` 直接取触发行的 top，项一多就顶出窗口下缘。
+     贴图窗只有 342px 高（`.ctx-sub` 的 max-height 还是 320px），
+     「加到灵感板 ▸ 六块板」那种面板一贴边就被裁掉半截，正是 owner 报的"有些看不到内容"。
+     `translate(-100%, -6px)` 里那 -6 也要算进来，否则视觉顶边会多出 6px 压到窗口外沿。 */
+  useLayoutEffect(() => {
+    const el = subRef.current;
+    if (!el || !sub) return;
+    const h = el.offsetHeight;
+    /* 视觉顶边 = top - 6，底边 = top - 6 + h；两头各留 6px 边距 */
+    const top = Math.max(12, Math.min(sub.top, window.innerHeight - h));
+    if (top !== sub.top) setSub((s) => (s ? { ...s, top } : s));
+  }, [sub]);
 
   useEffect(() => {
     const outside = (e: MouseEvent) => {
@@ -238,7 +268,7 @@ export function ContextMenu({ state, onClose }: { state: CtxState; onClose: () =
   return createPortal(
     <>
       <motion.div
-        className="ctx-menu scroll-hot"
+        className={`ctx-menu scroll-hot ${dense ? "ctx-dense" : ""}`}
         ref={ref}
         style={{ left: pos.x, top: pos.y }}
         role="menu"
@@ -256,7 +286,7 @@ export function ContextMenu({ state, onClose }: { state: CtxState; onClose: () =
            于是压在主菜单上往右伸。入场动效交给 `.ctx-sub` 的 CSS keyframes。 */
         <div
           ref={subRef}
-          className="ctx-menu ctx-sub scroll-hot"
+          className={`ctx-menu ctx-sub scroll-hot ${dense ? "ctx-dense" : ""}`}
           style={{ left: sub.left, top: sub.top }}
           role="menu"
           onMouseEnter={keepSub}

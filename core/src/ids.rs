@@ -32,6 +32,37 @@ pub fn lib_of(g: i64) -> i64 {
     g >> LIB_SHIFT
 }
 
+/// 某库占用的全局 id **闭区间** `[lo, hi]`（两端都含）。
+///
+/// 用途：把一个库的全部 gid 用一条 `BETWEEN` 圈出来（`shelf_recount` 按库分组、
+/// 归档/清空某库的分类数据、以及"这些 gid 属不属于这个库"的校验）。
+///
+/// `lib_id` 的合法范围是 `0 .. 2^23`（剩下 40 位留给库内 id），所以左移不会溢出。
+/// 负数库号是**非法编码**，这里返回空区间 `(0, -1)` 而不是 panic —— 调用方拿它去
+/// `BETWEEN` 天然不命中，比在后台任务里炸掉一个线程好。
+#[inline]
+pub fn gid_range(lib: i64) -> (i64, i64) {
+    // 库号可用 63-40 = 23 位（再大左移就溢出 i64 了）。非法库号给空区间。
+    if lib < 0 || lib >= (1i64 << (63 - LIB_SHIFT)) {
+        return (0, -1);
+    }
+    let lo = lib << LIB_SHIFT;
+    (lo, lo | LOCAL_MASK)
+}
+
+/// 这个全局 id 是不是**良构**编码：非负，且库内 id 不为 0。
+///
+/// 为什么要求库内 id 非 0：SQLite 的 `INTEGER PRIMARY KEY` 从 1 开始发号，
+/// 0 从来不指向任何一行。`gid(lib, 0)` 恰好等于 `lib << 40`，与"库号 + 空 id"
+/// 无法区分，所以直接判为无效（脏数据 / 前端算出 0 时不至于被当成合法 gid 去查）。
+///
+/// "在 mask 内"这一条对**非负** i64 恒成立：低 40 位之外的空间正好就是库号，
+/// 而 40~62 位构成的库号必然小于 2^23。负数的库号为负（算术右移），直接判无效。
+#[inline]
+pub fn is_valid_gid(g: i64) -> bool {
+    g >= 0 && (g & LOCAL_MASK) != 0
+}
+
 /// 把一批全局 id 按库分组：`tag_assets(ids)` 这种"一次给一堆 id"的命令，
 /// 拆库后必须按库分别执行（每个库是独立连接）。
 pub fn group_by_lib(ids: &[i64]) -> Vec<(i64, Vec<i64>)> {
@@ -66,5 +97,48 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0], (1, vec![1, 2]));
         assert_eq!(groups[1], (2, vec![7]));
+    }
+
+    /// `gid_range` 必须是闭区间：库内 1 和 `LOCAL_MASK` 都在里面，隔壁库一个都不在。
+    #[test]
+    fn gid_range_boundaries() {
+        for lib in [0, 1, 2, 7, 8_388_607] {
+            let (lo, hi) = gid_range(lib);
+            assert_eq!(lo, gid(lib, 0), "下界 = 库号左移 40 位");
+            assert_eq!(hi, gid(lib, LOCAL_MASK), "上界 = 下界 | mask");
+            assert!(lo <= hi);
+            assert!(gid(lib, 1) >= lo && gid(lib, 1) <= hi, "库内最小合法 id 必须在区间内");
+            assert!(gid(lib, LOCAL_MASK) <= hi, "库内最大 id 必须在区间内");
+            // 相邻库不能重叠：lib 的上界 < lib+1 的下界（最后一个库号没有下一个）
+            if lib + 1 < (1i64 << 23) {
+                assert!(hi < gid_range(lib + 1).0, "相邻库的区间不许重叠");
+            }
+        }
+        // 负数 / 越界库号 = 空区间（BETWEEN 永不命中，也不许因为左移溢出变成负数）
+        for bad in [-1, -1000, 1i64 << 23, i64::MAX] {
+            let (lo, hi) = gid_range(bad);
+            assert!(lo > hi, "非法库号必须给出空区间：{bad}");
+        }
+        // 最大的合法库号还能正常编码
+        let (lo, hi) = gid_range((1i64 << 23) - 1);
+        assert!(lo > 0 && hi == i64::MAX, "最后一个库号的上界正好是 i64::MAX");
+    }
+
+    /// `is_valid_gid` 的三类边界：mask 上界算合法、0 与负数算非法。
+    #[test]
+    fn is_valid_gid_boundaries() {
+        assert!(!is_valid_gid(0), "0 不是合法 gid（库内 id 从 1 开始）");
+        assert!(!is_valid_gid(-1));
+        assert!(!is_valid_gid(-LOCAL_MASK));
+        assert!(!is_valid_gid(-gid(1, 5)));
+        assert!(is_valid_gid(1), "库内 id 1 合法");
+        assert!(is_valid_gid(LOCAL_MASK), "mask 本身是库 0 的最大库内 id");
+        assert!(is_valid_gid(gid(1, 1)));
+        assert!(is_valid_gid(gid(1, LOCAL_MASK)));
+        assert!(is_valid_gid(gid(8_388_607, 1)));
+        // 库内 id 为 0 的编码一律非法：它和"只有库号"无法区分
+        for lib in [0, 1, 2] {
+            assert!(!is_valid_gid(gid(lib, 0)));
+        }
     }
 }

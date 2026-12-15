@@ -35,10 +35,11 @@ export function TagEdit({
   readOnly = false,
   extra,
 }: {
-  kind: "tag" | "group";
+  /** `tag` 手工标签 / `group` 标签分组 / `rule` 自动标签（AM081-532） */
+  kind: "tag" | "group" | "rule";
   name: string;
   color: string | null;
-  /** 标签所属分组（kind=group 时无意义） */
+  /** 标签所属分组（kind=group 时无意义；tag / rule 有效） */
   group: string | null;
   groups: TagGroup[];
   onRename: (next: string) => void;
@@ -46,9 +47,9 @@ export function TagEdit({
   onGroup: (group: string | null) => void;
   onDelete: () => void;
   onClose: () => void;
-  /** T34 自动规则（只有标签有；分组没有） */
+  /** T34 自动规则（只有 kind=rule 才显示可编辑的规则表单；手工标签永远不显示） */
   rule: AutoRule | null;
-  onRule: (r: AutoRule | null) => void;
+  onRule: (r: AutoRule) => void;
   /** 弹出位置（视口坐标，通常是右键点 / 按钮中心） */
   x: number;
   y: number;
@@ -72,6 +73,15 @@ export function TagEdit({
   const newRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => setDraft(name), [name]);
+  /* 规则是异步取回来的（`shelfGetRule`）：到达 / 保存成功后把草稿同步成真实值，
+     否则表单一直停在默认空值上，点「保存规则」会把已有规则覆盖成空的（AM081-532）。 */
+  useEffect(() => {
+    setR(
+      rule ?? { dir: "", ext: [], kind: [], sizeMin: 0, sizeMax: 0, pxMin: 0, pxMax: 0, needDims: false }
+    );
+    setExtText((rule?.ext ?? []).join(", "));
+    setMbMin(rule && rule.sizeMin > 0 ? Math.round(rule.sizeMin / 1048576) : 0);
+  }, [rule]);
   useEffect(() => {
     if (!creating) return;
     const timer = window.setTimeout(() => newRef.current?.querySelector("input")?.focus(), 30);
@@ -115,18 +125,29 @@ export function TagEdit({
   };
 
   const isTag = kind === "tag";
+  const isRule = kind === "rule";
+  /** 能放进标签分组 / 改颜色的标签类（手工标签 + 自动标签；后端 `in_group()` 口径一致） */
+  const inTagGroup = isTag || isRule;
   /* 位置：优先"右下方贴着点击点"，放不下就往左/往上翻（不能只看固定尺寸猜，
      卡片高度随内容变：标签卡有分组和规则，分组卡没有）。 */
   const [pos, setPos] = useState({ left: x - 212, top: y - 6 });
   useLayoutEffect(() => {
     const el = boxRef.current;
     if (!el) return;
-    const w = el.offsetWidth;
-    const h = el.offsetHeight;
-    setPos({
-      left: Math.max(8, Math.min(x - w + 24, window.innerWidth - w - 8)),
-      top: Math.max(8, Math.min(y - 6, window.innerHeight - h - 8)),
-    });
+    const place = () => {
+      const w = el.offsetWidth;
+      const h = el.offsetHeight;
+      const left = Math.max(8, Math.min(x - w + 24, window.innerWidth - w - 8));
+      const top = Math.max(8, Math.min(y - 6, window.innerHeight - h - 8));
+      setPos((p) => (p.left === left && p.top === top ? p : { left, top }));
+    };
+    place();
+    /* 卡片高度会变（展开/收起「自动规则」、给出提示、异步规则到达…）。以前只在
+       [x,y,rule,creating,readOnly] 时算一次：规则卡展开后整张卡被窗口底边裁掉
+       「保存规则 / 取消」点不到（AM081-535）。盯内容尺寸，任何高度变化都重新夹回视口内。 */
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(place) : null;
+    ro?.observe(el);
+    return () => ro?.disconnect();
   }, [x, y, rule, creating, readOnly]);
 
   return (
@@ -135,14 +156,20 @@ export function TagEdit({
       className="tag-edit"
       style={pos}
       role="dialog"
-      aria-label={isTag ? t("dock.tags.edit_aria", { name }) : t("dock.group_edit_aria", { name })}
+      aria-label={
+        isRule
+          ? t("tag.edit_rule")
+          : isTag
+            ? t("dock.tags.edit_aria", { name })
+            : t("dock.group_edit_aria", { name })
+      }
       initial={{ opacity: 0, y: -4, scale: 0.98 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       transition={springSoft}
     >
       <div className="tag-edit-head">
-        <Icon name={isTag ? "tag" : "folder"} size={12} stroke={1.6} />
-        <span>{isTag ? t("tag.edit_tag") : t("tag.edit_group")}</span>
+        <Icon name={isTag || isRule ? "tag" : "folder"} size={12} stroke={1.6} />
+        <span>{isRule ? t("tag.edit_rule") : isTag ? t("tag.edit_tag") : t("tag.edit_group")}</span>
       </div>
 
       <div className="tag-edit-label">{t("tag.name")}</div>
@@ -153,9 +180,9 @@ export function TagEdit({
         autoFocus
         value={draft}
         onChange={setDraft}
-        placeholder={isTag ? t("chrome.tag_name_aria") : t("tag.group_name")}
+        placeholder={isTag || isRule ? t("chrome.tag_name_aria") : t("tag.group_name")}
         inputClassName="tag-edit-input"
-        ariaLabel={isTag ? t("chrome.tag_name_aria") : t("tag.group_name")}
+        ariaLabel={isTag || isRule ? t("chrome.tag_name_aria") : t("tag.group_name")}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();
@@ -185,7 +212,7 @@ export function TagEdit({
         ))}
       </div>
 
-      {isTag && (
+      {inTagGroup && (
         <>
           <div className="tag-edit-label">{t("app.common.group")}</div>
           <div className="tag-edit-groups">
@@ -234,6 +261,10 @@ export function TagEdit({
             </div>
           )}
 
+          {/* 自动规则：**只有 kind=rule（自动标签）才显示**（AM081-532）。
+              手工标签没有规则，以前也渲染这张表单、保存被后端拒 —— 现在只对 rule 出现。 */}
+          {isRule && !readOnly && (
+            <>
           <button
             className={`tag-edit-fold ${showRule ? "open" : ""}`}
             onClick={() => setShowRule((v) => !v)}
@@ -302,13 +333,10 @@ export function TagEdit({
               >
                 {t("tag.rule_save")}
               </button>
-              {rule && (
-                <button className="btn btn-tiny" onClick={() => onRule(null)}>
-                  {t("tag.rule_clear")}
-                </button>
-              )}
             </div>
           </div>
+          )}
+            </>
           )}
         </>
       )}
@@ -316,16 +344,18 @@ export function TagEdit({
       {extra}
 
       <p className="tag-edit-hint">
-        {readOnly
-          ? t("tag.hint_auto")
-          : isTag
-            ? t("tag.hint_tag")
-            : t("tag.hint_group")}
+        {isRule
+          ? t("tag.hint_rule")
+          : readOnly
+            ? t("tag.hint_auto")
+            : isTag
+              ? t("tag.hint_tag")
+              : t("tag.hint_group")}
       </p>
 
       <div className="tag-edit-foot">
         <button className="tag-edit-danger" onClick={onDelete} disabled={readOnly}>
-          {isTag ? t("tag.delete_tag") : t("tag.delete_group")}
+          {isTag ? t("tag.delete_tag") : isRule ? t("tag.delete_rule") : t("tag.delete_group")}
         </button>
         <button className="tag-edit-done" onClick={onClose}>
           {t("common.done")}

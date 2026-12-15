@@ -11,7 +11,7 @@ import { SearchSuggest, useSuggest, type SuggestScope } from "./SearchSuggest";
 import { Check, FolderOpen, GripVertical, Sparkles, Star, Tag as TagIcon } from "lucide-react";
 import {
   badge,
-  fmtNum,
+  fmtCount,
   fmtSize,
   fmtTime,
   KIND_LABEL,
@@ -122,7 +122,7 @@ const SORT_LABEL_KEY: Record<SortKey, TKey> = {
  *
  * `countTag` 是后端自动标签里对应的那个名字（`core/src/autotag.rs::kind_tag`）。
  * ⚠️ 3D 的后端标签叫 `kind:model`（KIND_MODEL），不是 `kind:3d` —— 照 UI 的 key 猜会一个都命中不了。
- * 计数来自 `source.autoTags()`（跨库汇总，和侧栏「自动标签」同一份数字），所以它是
+ * 计数来自侧栏「自动标签」那一份数字（0.8 起由 `am_shelf_tag_tree` 的规则叶子派生），所以它是
  * **整个素材库**的条数，不是当前目录的条数；拿不到就不显示（别造 0）。
  */
 export const KINDS: {
@@ -355,7 +355,8 @@ function TopBarImpl({
     ? short(ORIENT_LABEL[activeTag!.slice("orient:".length)] ?? activeTag!)
     : undefined;
   const fmtLabel = isFmtTag ? short(activeTag!.slice("fmt:".length).toUpperCase()) : undefined;
-  /** 类型行计数：来自自动标签（跨库汇总，与侧栏 kind:* 同一份数字）；没有就返回 undefined */
+  /** 类型行计数：来自自动标签（跨库汇总，与侧栏 kind:* 同一份数字）；
+      没有这条标签就 `undefined`（不显示），有但计数未知则显示 `…`（`fmtCount`）—— 不写 0。 */
   const kindCount = (tag?: string) => (tag ? autoTags.find((x) => x.name === tag)?.count : undefined);
 
   /* 二级面板每行前面的图标必须**每一行都有**（照 FontManager 的 `.filter-sub-name`）：
@@ -377,7 +378,7 @@ function TopBarImpl({
          宁可空着也不报一个假的"一共 N 条"（方案 §4.7 / §5） */
       meta: (() => {
         const n = kindCount(k.countTag);
-        return n === undefined ? undefined : String(n);
+        return n === undefined ? undefined : fmtCount(n);
       })(),
       on: kindKey === k.key,
       check: kindKey === k.key,
@@ -398,7 +399,7 @@ function TopBarImpl({
           label: tag.name,
           /* 标签行的图标口径和 FontManager 一致：手工标签 = 标签图标（不再是色点） */
           icon: isAutoTag(tag.name) ? ICO_AUTO : ICO_TAG,
-          meta: String(tag.count),
+          meta: fmtCount(tag.count),
           on: activeTag === tag.name,
           check: activeTag === tag.name,
           onPick: () => pickTag(tag.name),
@@ -413,7 +414,7 @@ function TopBarImpl({
           .map((tag) => ({
             label: autoTagLabel(tag.name),
             icon: ICO_AUTO,
-            meta: String(tag.count),
+            meta: fmtCount(tag.count),
             on: activeTag === tag.name,
             check: activeTag === tag.name,
             onPick: () => pickTag(tag.name),
@@ -457,7 +458,7 @@ function TopBarImpl({
         ...autoOf("orient").map((tag) => ({
           label: ORIENT_LABEL[tag.name.slice("orient:".length)] ?? tag.name,
           icon: ICO_AUTO,
-          meta: String(tag.count),
+          meta: fmtCount(tag.count),
           on: activeTag === tag.name,
           check: activeTag === tag.name,
           onPick: () => pickTag(tag.name),
@@ -498,7 +499,7 @@ function TopBarImpl({
         ...autoOf("fmt").map((tag) => ({
           label: tag.name.slice("fmt:".length).toUpperCase(),
           icon: ICO_AUTO,
-          meta: String(tag.count),
+          meta: fmtCount(tag.count),
           on: activeTag === tag.name,
           check: activeTag === tag.name,
           onPick: () => pickTag(tag.name),
@@ -1947,7 +1948,7 @@ function TagSection({
                         title={
                           on
                             ? t("chrome.auto_already")
-                            : t("chrome.auto_apply", { n: a.count, label: a.label })
+                            : t("chrome.auto_apply", { n: fmtCount(a.count), label: a.label })
                         }
                         onClick={() => togglePick(a.label)}
                       >
@@ -1956,7 +1957,7 @@ function TagSection({
                         </span>
                         <Sparkles size={10} strokeWidth={1.6} className="tag-auto-spark" />
                         <span className="tag-picker-name">{a.label}</span>
-                        <span className="tag-picker-count tabular">{a.count}</span>
+                        <span className="tag-picker-count tabular">{fmtCount(a.count)}</span>
                       </button>
                     </li>
                   );
@@ -1996,8 +1997,8 @@ function thumbSourceLabel(a: Asset, tr: (k: TKey) => string): string {
   return tr("chrome.thumb_src_pending");
 }
 
-/* 数量格式化给标题栏状态用（暂未使用，保留导出避免 tree-shake 报错） */
-export const fmtCount = fmtNum;
+/* 计数格式化的唯一口径已经是 `types.fmtCount`（千分位 / 未知 = …）。
+   这里原来把 `fmtNum`（万 / 亿）导出成 `fmtCount` 且没人用 —— 名字与口径都是错的，删掉。 */
 
 /* memo 边界：顶栏只跟着「搜索词 / 排序 / 视图 / 各筛选项 / 库目录」重渲。
    回调在 App 侧已 `useEvent` 稳定化（含 onColor / onTag / onDir / onRating 那四段

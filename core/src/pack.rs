@@ -1,108 +1,27 @@
-//! 快照（0.12.0）：把一批图片**按内容指纹**记下来，导出的是一个轻量清单。
+//! 资产包（`.F-AssetManager`）的 zip 读 / 写 + 文件名清洗。
 //!
-//! ## 为什么身份是「内容哈希」而不是 id 或路径
+//! 这个模块是 0.8 从 `snapshot.rs` 拆出来的：旧快照那套"按内容哈希认身份"的实现
+//! 已随旧分类模型删除，但**打包/解包**是资产包导入导出（`am_export_package` /
+//! `am_import_package` / 整库 zip）仍在用的通用能力，与分类模型无关。
 //!
-//! 用户对快照的期待是：**导出一次，以后任何情况下导回来都还能对上那批图**。
-//! 但下面三件事都会变，而且经常发生：
-//!
-//! | 变了什么 | id 方案 | 路径方案 | 内容哈希（本模块） |
-//! |---|---|---|---|
-//! | 图片改名 | ✅ id 不变 | ❌ 找不到 | ✅ 认得出 |
-//! | 图片换目录 / 换盘 | ✅ | ❌ | ✅ |
-//! | 移出旧库、作为另一个库重新入库（id 全新） | ❌ | ❌ | ✅ |
-//! | 重建索引 / 拆分老库（id 全打乱） | ❌ | ✅ | ✅ |
-//! | 换成同名的**另一张**图 | ❌ 会认错 | ❌ 会认错 | ✅ 不会认错 |
-//!
-//! 所以条目里存 `hash`（xxh3-128，32 位十六进制），id 只在当次运行里用，**绝不写进文件**。
-//!
-//! ## 匹配的两条路（`match_hash`）
-//!
-//! 1. **哈希直接命中**：库里 `assets.hash_x` 已经有值的，一步到位（有 `idx_assets_hash`）。
-//! 2. **同体积候选 + 现算**：刚改名/刚入库的行 `hash_x` 还是 NULL（扫描不算哈希，
-//!    只有查重和本模块按需算）。这时按文件体积捞候选，逐个算一遍哈希比对 ——
-//!    体积相同的文件很少，算的是真字节，所以结论还是可靠的，不是"名字像就算"。
-//!
-//! 两条都不中才记为「找不到」，并且**永远不删条目**：用户可能只是暂时拔了移动硬盘。
+//! 为什么自己写 zip 而不引 `zip` crate：
+//! - 写出端只需要 **stored（不压缩）**：素材基本是 PNG/JPG/WebP，本身已经压过，
+//!   deflate 通常只省 0–2%，却要把几百 MB 重新过一遍 CPU；
+//! - 读端只需要认得自己写的格式（store-only + data descriptor），多引一个 crate
+//!   换不来任何东西，还要多背一份供应链。
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::dupes;
-
-/// 快照里的一条。**序列化就是导出文件的格式**（刻意保持人类可读，出问题能手工看）。
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SnapItem {
-    /// xxh3-128，32 位小写十六进制。身份就是它
-    pub hash: String,
-    /// 最后一次见到的文件名（只用于显示，匹配时不用）
-    #[serde(default)]
-    pub name: String,
-    /// 文件体积（第二道匹配线索；也是"这张图多大"的显示值）
-    #[serde(default)]
-    pub size: i64,
-    #[serde(default)]
-    pub w: Option<i64>,
-    #[serde(default)]
-    pub h: Option<i64>,
-    /// 最后一次见到的绝对路径（只用于显示 / "在资源管理器里显示"）
-    #[serde(default)]
-    pub path: String,
-    /// 最后一次所在的库根（显示"它原来在哪个库"）
-    #[serde(default)]
-    pub lib: String,
-}
-
-/// 导出的快照文件（v1）。`kind` 是给人的保险：别把别的 json 当快照导进来。
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SnapFile {
-    pub app: String,
-    pub kind: String,
-    pub version: u32,
-    pub name: String,
-    #[serde(default)]
-    pub exported_at: i64,
-    pub items: Vec<SnapItem>,
-}
-
-pub const SNAP_VERSION: u32 = 1;
-
-impl SnapFile {
-    pub fn new(name: &str, items: Vec<SnapItem>) -> Self {
-        Self {
-            app: "AssetManager".into(),
-            kind: "snapshot".into(),
-            version: SNAP_VERSION,
-            name: name.into(),
-            exported_at: crate::db::now_ts(),
-            items,
-        }
-    }
-
-    /// 解析导入的文件。**宁严勿松**：宽进来一个坏文件，用户会以为"快照坏了"。
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let v: SnapFile =
-            serde_json::from_str(text).map_err(|e| format!("这不是快照文件（解析失败：{e}）"))?;
-        if v.app != "AssetManager" || v.kind != "snapshot" {
-            return Err("这不是 AssetManager 的快照文件".into());
-        }
-        if v.version > SNAP_VERSION {
-            return Err(format!(
-                "这份快照是更新版本的软件导出的（v{}），请先升级后再导入",
-                v.version
-            ));
-        }
-        if v.name.trim().is_empty() {
-            return Err("快照没有名字".into());
-        }
-        Ok(v)
-    }
-}
-
 /* ------------------------------------------------------------------ 资产包清单 */
 
-/// 资产包（`.F-AssetManager`，旧后缀 `.P`）清单里的一条 = 一张素材，`rel` 是相对库根的路径。
+/// 资产包清单里的一条 = 一张素材，`rel` 是相对库根的路径。
+///
+/// `tags` 字段保留在**格式**里（`serde(default)`）：0.8 起手工标签是全局
+/// `shelves(kind='tag')`，导出资产包时填不出来（详见 `Lib` 的说明），
+/// 但老包 / 别的版本导出的包里可能有它 —— 读进来不报错、不落库即可。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PackItem {
     /// 相对库根，分隔符统一 `/`（zip 的规矩，也是跨平台唯一安全的写法）
@@ -111,8 +30,6 @@ pub struct PackItem {
     pub rating: i64,
     #[serde(default)]
     pub note: String,
-    /// **只放手工标签**：`fmt:` / `orient:` 这些自动标签是实时从素材列推导的，
-    /// 写进包里等于把"当时的口径"钉死，以后改规则就对不上了。
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -152,7 +69,7 @@ impl PackManifest {
         }
     }
 
-    /// 解析清单。**宁严勿松**：认错了就会往用户的库里乱写评分/标签。
+    /// 解析清单。**宁严勿松**：认错了就会往用户的库里乱写评分/备注。
     pub fn parse(text: &str) -> Result<Self, String> {
         let v: PackManifest = serde_json::from_str(text)
             .map_err(|e| format!("这个包的清单看不懂（解析失败：{e}）"))?;
@@ -167,37 +84,6 @@ impl PackManifest {
         }
         Ok(v)
     }
-}
-
-/* ------------------------------------------------------------------ 哈希工具 */
-
-pub fn hex(hash: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(hash.len() * 2);
-    for b in hash {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    s
-}
-
-pub fn unhex(s: &str) -> Option<Vec<u8>> {
-    let b = s.as_bytes();
-    if b.len() != 32 || b.len() % 2 != 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(16);
-    for i in (0..b.len()).step_by(2) {
-        let h = (b[i] as char).to_digit(16)?;
-        let l = (b[i + 1] as char).to_digit(16)?;
-        out.push((h * 16 + l) as u8);
-    }
-    Some(out)
-}
-
-/// 算一张文件的内容哈希（大文件流式读，不整块进内存）
-pub fn hash_path(path: &Path) -> Result<Vec<u8>, String> {
-    dupes::hash_file(path).map_err(|e| format!("读不了 {}：{e}", path.display()))
 }
 
 /* ------------------------------------------------------------------ zip 打包 */
@@ -229,8 +115,6 @@ const ZIP32_MAX_BYTES: u64 = u32::MAX as u64;
 const ZIP32_MAX_ENTRIES: u64 = u16::MAX as u64;
 
 /// 导出的 zip：**stored（不压缩）**。
-/// 素材基本是 PNG/JPG/WebP，本身已经压过，deflate 再压通常只省 0–2%，
-/// 却要把几百 MB 重新过一遍 CPU —— 为了那点体积不值得，用户要的是"打包成一个文件"。
 pub struct ZipWriter {
     f: std::fs::File,
     /// 中心目录要攒到最后写
@@ -568,10 +452,6 @@ pub const PACK_MANIFEST: &str = "manifest.json";
 /// 为什么清单不能落盘：落下去下次扫描会被当成"一张素材"（`.json` 也是素材格式），
 /// 用户会看到库里凭空多了一个 `manifest.json` —— 那是软件自己的东西，不该出现在素材库里。
 ///
-/// 为什么自己写 reader 而不引 `zip` crate：写端就是这里手写的 store-only writer
-/// （deflate 对我们这种已经压过的图片没有意义），读端只需要认得自己写的格式 ——
-/// 多引一个 crate 换不来任何东西，还要多背一份供应链。
-///
 /// 支持：
 /// - EOCD（`PK\x05\x06`）→ 中央目录（`PK\x01\x02`）→ 逐条本地头（`PK\x03\x04`）；
 /// - data descriptor（本地头 flag bit 3，尺寸/CRC 写在数据后面）—— 我们的写出端就是这么写的，
@@ -763,14 +643,14 @@ pub fn unzip_package(
 /// - 含 `\`（Windows 上它也是分隔符，`a\..\b` 会被资源管理器当路径）；
 /// - 含 `:`（`C:` 盘符、NTFS 数据流）；
 /// - 段落里出现 Windows 保留字符 `<>"|?*` 或控制字符。
-fn rel_entry_path(name: &str) -> Option<std::path::PathBuf> {
+fn rel_entry_path(name: &str) -> Option<PathBuf> {
     if name.is_empty() || name.starts_with('/') || name.starts_with('\\') {
         return None;
     }
     if name.contains('\\') || name.contains(':') || name.contains('\0') {
         return None;
     }
-    let mut out = std::path::PathBuf::new();
+    let mut out = PathBuf::new();
     for seg in name.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             return None;
@@ -805,26 +685,9 @@ fn find_last(hay: &[u8], needle: &[u8]) -> Option<usize> {
     (0..=hay.len() - needle.len()).rev().find(|&i| &hay[i..i + needle.len()] == needle)
 }
 
-/// 用来给"同一条快照重复加入"做幂等：库里同一张图可能有多个副本，
-/// 快照只保留一条（按哈希），所以直接哈希去重。
-pub fn dedupe_items(items: &mut Vec<SnapItem>) {
-    let mut seen = std::collections::HashSet::new();
-    items.retain(|it| seen.insert(it.hash.clone()));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hex_roundtrip_and_validate() {
-        let b = vec![0x00, 0x12, 0xab, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-        let s = hex(&b);
-        assert_eq!(s.len(), 32);
-        assert_eq!(unhex(&s).unwrap(), b);
-        assert!(unhex("zz").is_none());
-        assert!(unhex(&s[..30]).is_none());
-    }
 
     #[test]
     fn zip_is_readable_by_scripts() {
@@ -850,19 +713,19 @@ mod tests {
     }
 
     #[test]
-    fn snap_file_parse_rejects_foreign_json() {
-        assert!(SnapFile::parse(r#"{"app":"Other","kind":"snapshot","version":1,"name":"x","items":[]}"#).is_err());
-        assert!(SnapFile::parse(r#"{"app":"AssetManager","kind":"tag","version":1,"name":"x","items":[]}"#).is_err());
-        assert!(SnapFile::parse(
-            r#"{"app":"AssetManager","kind":"snapshot","version":99,"name":"x","items":[]}"#
+    fn pack_manifest_parse_rejects_foreign_json() {
+        assert!(PackManifest::parse(
+            r#"{"app":"Other","kind":"package","version":1,"items":[]}"#
         )
         .is_err());
-        let ok = SnapFile::parse(
-            r#"{"app":"AssetManager","kind":"snapshot","version":1,"name":"参考","items":[{"hash":"00112233445566778899aabbccddeeff","name":"a.png","size":1}]}"#,
+        assert!(PackManifest::parse(
+            r#"{"app":"AssetManager","kind":"snapshot","version":1,"items":[]}"#
         )
-        .unwrap();
-        assert_eq!(ok.name, "参考");
-        assert_eq!(ok.items.len(), 1);
+        .is_err());
+        assert!(PackManifest::parse(
+            r#"{"app":"AssetManager","kind":"package","version":99,"items":[]}"#
+        )
+        .is_err());
     }
 
     #[test]

@@ -49,11 +49,11 @@ function revealBoard(key: string | undefined): void {
     return;
   }
   if (key.startsWith("coll:")) {
-    void source.collOpen(Number(key.slice(5))).catch(() => {});
+    void source.shelfOpen(Number(key.slice(5))).catch(() => {});
     return;
   }
   if (key.startsWith("snap:")) {
-    void source.snapshotOpen(Number(key.slice(5))).catch(() => {});
+    void source.shelfOpen(Number(key.slice(5))).catch(() => {});
   }
 }
 

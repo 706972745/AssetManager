@@ -1,7 +1,9 @@
 import { memo, useEffect, useRef, useState } from "react";
 import type { SnapshotRow } from "../types";
+import { fmtCount } from "../types";
 import { BlinkCaretInput, Icon } from "./ui";
 import { useDockHover } from "../lib/dockHover";
+import { setSideHold, useSideReveal } from "../lib/sideReveal";
 import { useT } from "../lib/i18n";
 
 /** 拖拽经过时临时展开用的 id（和 TagDock / CollDock 同一套全局单值） */
@@ -139,7 +141,15 @@ function SnapshotDockImpl({
      收起的快照段不渲染清单行，拖上去就没有落点、松手什么都不会发生。
      `closed` 仍然是用户点标题设置的那个，松手后自动回到它的状态。 */
   const activeDock = useDockHover();
-  const expanded = !closed || activeDock === DOCK_ID;
+  /* p15：新建快照（含主界面右键 / 弹层新建 / 从分组创建 / 合并差集）后临时强展 */
+  const reveal = useSideReveal();
+  const expanded = !closed || activeDock === DOCK_ID || reveal === "snapshots";
+
+  /* p15：就地新建 / 改名期间按住侧栏抽屉（指针离开左缘也不收） */
+  useEffect(() => {
+    setSideHold("snapshots:editing", creating || renamingId != null);
+    return () => setSideHold("snapshots:editing", false);
+  }, [creating, renamingId]);
   /* 单击「只看这份」要延后 200ms 再执行：
      双击时浏览器会先发两次 click、再发 dblclick —— 立即执行的话双击等于
      "筛上 → 取消 → 打开灵感板"，列表先闪一下，而且第二次点击可能落在重排后的另一行上。 */
@@ -221,7 +231,7 @@ function SnapshotDockImpl({
                 className={`tree-row snap-row${activeId === s.id ? " sel" : ""}`}
                 /* 拖放落点：拖到这里 = 记进这份快照（只记内容指纹，文件不动） */
                 data-drop-snap={s.id}
-                title={t("dock.snap.row_tip", { name: s.name, n: s.count })}
+                title={t("dock.snap.row_tip", { name: s.name, n: fmtCount(s.count) })}
                 onClick={() => {
                   if (clickTimer.current) window.clearTimeout(clickTimer.current);
                   clickTimer.current = window.setTimeout(() => {
@@ -246,7 +256,7 @@ function SnapshotDockImpl({
                   <Icon name="camera" size={15} stroke={1.5} />
                 </span>
                 <span className="tree-name">{s.name}</span>
-                <span className="tree-count">{s.count}</span>
+                <span className="tree-count">{fmtCount(s.count)}</span>
               </div>
             )
           )}

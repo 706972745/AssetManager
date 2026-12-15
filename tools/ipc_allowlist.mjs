@@ -35,6 +35,10 @@ const WINDOWS = {
   SNIP: ["components/Snip.tsx"],
   TRAY: ["tray.ts"],
   SPLASH: ["splash.ts"],
+  /* Ctrl+K 命令面板（0.7.0）：独立小窗，入口是 PaletteWindow.tsx。
+     它的可达命令必须显式登记 —— 守卫对未知 label 是 fail-open，但"新建窗口忘了加"
+     这件事本身要在 `--check` 里看得见。 */
+  PALETTE: ["components/PaletteWindow.tsx"],
 };
 
 const read = (p) => readFileSync(p, "utf8");
