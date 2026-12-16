@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { scrimFade, springSnappy } from "../design/springs";
+import { useEscLayer } from "../lib/escStack";
 
 /**
  * 一句话确认框（Promise 版）。
@@ -40,19 +41,10 @@ export function useDialog() {
     setOpts(null);
   };
 
-  useEffect(() => {
-    if (!opts) return;
-    const h = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        close(null);
-      }
-    };
-    window.addEventListener("keydown", h, true);
-    return () => window.removeEventListener("keydown", h, true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opts]);
+  /* Esc = 取消（返回 null）。走 `lib/escStack` 的同一口径（AM-0018 / AC-7）：
+     它比设置面板晚入栈时才是栈顶 —— 只有它该吃那一下 Esc，设置不会被一起带掉；
+     它没开着时根本不在栈里，一次 Esc 仍直接关设置。 */
+  useEscLayer(opts !== null, () => close(null));
 
   const node = (
     <AnimatePresence>

@@ -10,6 +10,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { source } from "../data/source";
+import { useEscLayer } from "../lib/escStack";
 import { useT } from "../lib/i18n";
 import type { PruneOpts, PrunePreview } from "../types";
 import { fmtCount } from "../types";
@@ -52,6 +53,14 @@ export function PruneDialog({ open, onClose, onDone }: PruneDialogProps) {
     if (open) void refreshPreview(opts);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  /* Esc = **只关这个框**（AM-0018 / OBS-1）：「清理无主占位」框叠在设置面板上时，
+     那一下 Esc 由本层消费（`lib/escStack` 的栈顶），设置保持打开、位置不动；
+     再按一次 Esc 才轮到设置。等价于点「取消」——不调 `run()`、不写库、不触发 `onDone`。
+     注意**不跟 `busy` 绑**：「取消」按钮忙时是禁用的（那是"别打断正在跑的写库"），
+     而 Esc 只是"把这一层收起来"，卡片 AC-1 要求"按一次 Esc 就只关框" ——
+     预览还在跑（大库要一会儿）时按 Esc 也必须能关，否则表现为"Esc 没反应"。 */
+  useEscLayer(open, onClose);
 
   if (!open) return null;
 

@@ -573,7 +573,7 @@
   "settings.tileName": "Dateinamen beim Überfahren anzeigen",
   "settings.tileNameHint": "Wenn aus, werden nur Miniatur und Format-Badge gezeigt — ein aufgeräumteres Raster",
   "settings.autoTags": "Auto-Tags anzeigen",
-  "settings.autoTagsHint": "Abgeleitet aus Format / Typ / Pixeln / Seitenverhältnis / Größe der Originaldatei; ausschalten, um nur selbst vergebene Tags zu behalten",
+  "settings.autoTagsHint": "Abgeleitet aus Format / Typ / Pixeln / Seitenverhältnis / Größe der Originaldatei; ausgeschaltet verschwinden sie aus der Seitenleiste (Auto-Tags), dem Filtermenü (Tags) und dem Detailbereich — es bleiben nur selbst vergebene Tags und eigene regelbasierte Auto-Tags (Filter: Typ / Form / Format funktionieren weiter)",
   "settings.resetDenied": "Abgelehnte Auto-Tags wiederherstellen",
   "settings.resetDeniedHint": "„Nicht vorschlagen“ bei einem Auto-Tag wird nur lokal gespeichert; hier alle zurücksetzen",
   "settings.restore": "Wiederherstellen",

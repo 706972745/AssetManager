@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check } from "lucide-react";
+import { useEscLayer } from "../lib/escStack";
 import { LOCALES, detectLocale, useT, type LocalePref } from "../lib/i18n";
 import { Icon } from "./ui";
 
@@ -71,6 +72,11 @@ export function LangSelect({
     setOpen(true);
   };
 
+  /* Esc = **只收起下拉**（AM-0018 / OBS-1 / AC-4）：菜单作为一层入栈，比设置面板晚入栈，
+     所以它才是那一下 Esc 的第一顺位 —— 语言不变（不调 `onChange`、不写 localStorage），
+     设置保持打开；再按一次 Esc 才轮到设置。 */
+  useEscLayer(open, () => setOpen(false));
+
   /* 点外面 / 滚走就关：设置面板本身可滚，菜单是 fixed 的，滚动后不关会"漂"在原地 */
   useEffect(() => {
     if (!open) return;
@@ -81,7 +87,9 @@ export function LangSelect({
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        /* 必须拦住：否则这一下 Esc 会把整个设置面板关掉 */
+        /* 本地兜底：正常情况下这一下 Esc 已被 `lib/escStack` 的栈顶拿走（本监听根本不会
+           被调到）。留一份是为了「监听注册顺序」极端情况（例如这个effect 比栈监听先注册）
+           下仍然只收下拉、不把设置一起带掉。 */
         e.stopPropagation();
         e.preventDefault();
         setOpen(false);

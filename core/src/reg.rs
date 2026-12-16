@@ -109,6 +109,10 @@ CREATE TABLE IF NOT EXISTS board_notes (
   /* 竖排（0.5.2）：1 = Photoshop「直排文字工具」那种自右向左换列；0/缺省 = 横排。 */
   vert INTEGER NOT NULL DEFAULT 0,
   grp INTEGER NOT NULL DEFAULT 0,
+  /* 旋转角（AM-0020）：绕便签盒子中心的度数（屏幕坐标系：正 = 顺时针，CSS `rotate(deg)` 同一口径）。
+     0 = 不旋转（默认）；只改角度，**不改 x/y/w/h / 文字 / 外观**。
+     老库由 `open()` 的 `add_col` 补出来是 0 —— 老便签读出来与升级前逐像素一致。 */
+  rot REAL NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (board, nid)
 ) WITHOUT ROWID;
@@ -192,6 +196,9 @@ pub fn open(path: &Path) -> Res<Connection> {
     add_col(&c, "board_notes", "bold", "bold INTEGER NOT NULL DEFAULT 0")?;
     /* 老库补列后一律 `vert = 0`：以前写下的便签本来就是横排，读出来语义不变。 */
     add_col(&c, "board_notes", "vert", "vert INTEGER NOT NULL DEFAULT 0")?;
+    /* AM-0020：便签旋转角（绕盒子中心）。老库补出来一律 **0 = 不旋转** ——
+       老便签读出来与升级前逐像素一致（不转的便签 `transform` 根本不写）。 */
+    add_col(&c, "board_notes", "rot", "rot REAL NOT NULL DEFAULT 0")?;
     /* 关联线的锚点位置（0.6.x）：AM-0008 初版只有 `a_side / b_side`（边中点），
        这版加了 `a_t / b_t`（沿边归一化位置）。老库补出来是 **NULL = 自动**，
        正好等于"两端都走最短连线"的新默认行为 —— 老线升级后自动变聪明，不需要用户重连。 */
@@ -523,18 +530,24 @@ pub struct BoardNoteRow {
     pub vert: bool,
     /// 所属组（0 = 没打组）
     pub grp: i64,
+    /// 旋转角（AM-0020）：绕盒子中心的度数（正 = 顺时针，CSS `rotate(deg)` 同义）；
+    /// 0 = 不旋转。读侧对脏数据（NaN / ∞）按 0 处理，见 `board_notes`。
+    pub rot: f64,
 }
 
 /// 一块板上的全部便签，按创建顺序（nid 升序）。
 pub fn board_notes(c: &Connection, board: &str) -> Res<Vec<BoardNoteRow>> {
     let mut st = c
         .prepare(
-            "SELECT nid, x, y, w, h, text, font, fs, color, bold, vert, grp
+            "SELECT nid, x, y, w, h, text, font, fs, color, bold, vert, grp, rot
              FROM board_notes WHERE board = ?1 ORDER BY nid",
         )
         .map_err(e2s)?;
     let rows = st
         .query_map(params![board], |r| {
+            /* AM-0020：`rot` 是第 13 列。读侧容错同 `board_layout`：
+               手改库留下 NaN / ∞ 时按 0（不旋转）处理，别让整块板读不出来。 */
+            let rot: f64 = r.get(12)?;
             Ok(BoardNoteRow {
                 nid: r.get(0)?,
                 x: r.get(1)?,
@@ -548,6 +561,7 @@ pub fn board_notes(c: &Connection, board: &str) -> Res<Vec<BoardNoteRow>> {
                 bold: r.get::<_, i64>(9)? != 0,
                 vert: r.get::<_, i64>(10)? != 0,
                 grp: r.get(11)?,
+                rot: if rot.is_finite() { rot } else { 0.0 },
             })
         })
         .map_err(e2s)?;
@@ -558,6 +572,9 @@ pub fn board_notes(c: &Connection, board: &str) -> Res<Vec<BoardNoteRow>> {
 ///
 /// `look` 是外观（字体/字号/颜色/加粗/竖排）；传 `None` 表示**保留库里原样** ——
 /// 只挪位置时不该把外观冲成默认值（竖排标记也在外观里，不能顺手冲掉）。
+///
+/// **签名保持 9 个参数不动**（AM-0020）：`App::board_note_put`（`core/src/lib.rs`）等
+/// 既有调用点一行都不用改；要写旋转角走 [`board_note_put_ex`]。
 #[allow(clippy::too_many_arguments)]
 pub fn board_note_put(
     c: &Connection,
@@ -569,6 +586,32 @@ pub fn board_note_put(
     h: f64,
     text: &str,
     look: Option<(&str, f64, &str, bool, bool)>,
+) -> Res<i64> {
+    board_note_put_ex(c, board, nid, x, y, w, h, text, look, None)
+}
+
+/// [`board_note_put`] + 旋转角（AM-0020）。
+///
+/// `rot`：**`None` = 保留原样**（新建的行吃 `DEFAULT 0`，UPDATE 不碰 `rot` 列）；
+/// `Some(v)` 先过 `norm_rot`（非有限数一律 `Err` 且**不写库**，归一到 `(-180, 180]`）
+/// 再写进 `rot` 列。
+///
+/// 为什么 `None` 必须走**原封不动**的旧 SQL、而不是一条 `COALESCE(?n, rot)` 通吃：
+/// ① 旧调用（创建/改字/改外观/拖移/整理…）一个字节都不用改，也就不存在"顺手把角度冲成 0"
+///    的回归面；② `COALESCE(?n, rot)` 在 INSERT 分支上引用不到"原行的 rot"，
+///    而 UPSERT 里引用原列还要额外起别名 —— 换不来任何好处，反而更难审。
+#[allow(clippy::too_many_arguments)]
+pub fn board_note_put_ex(
+    c: &Connection,
+    board: &str,
+    nid: Option<i64>,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    text: &str,
+    look: Option<(&str, f64, &str, bool, bool)>,
+    rot: Option<f64>,
 ) -> Res<i64> {
     let nid = match nid {
         Some(n) if n > 0 => n,
@@ -583,8 +626,14 @@ pub fn board_note_put(
             max + 1
         }
     };
-    match look {
-        Some((font, fs, color, bold, vert)) => c.execute(
+    /* AM-0020：`Some(v)` 先归一（非有限数 → Err，且**这条语句在写库之前**，
+       所以坏值不会留下半改的行）；`None` 保持"不碰 rot 列"。 */
+    let rotv = match rot {
+        Some(r) => Some(norm_rot(r)?),
+        None => None,
+    };
+    match (look, rotv) {
+        (Some((font, fs, color, bold, vert)), None) => c.execute(
             "INSERT INTO board_notes (board, nid, x, y, w, h, text, font, fs, color, bold, vert, updated_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
              ON CONFLICT(board, nid) DO UPDATE SET
@@ -608,13 +657,47 @@ pub fn board_note_put(
                 db::now_ts()
             ],
         ),
-        None => c.execute(
+        (None, None) => c.execute(
             "INSERT INTO board_notes (board, nid, x, y, w, h, text, updated_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(board, nid) DO UPDATE SET
                x=excluded.x, y=excluded.y, w=excluded.w, h=excluded.h,
                text=excluded.text, updated_at=excluded.updated_at",
             params![board, nid, x, y, w, h, text, db::now_ts()],
+        ),
+        /* 带 rot 的两支：`look` 与 `rot` 谁给谁写，另一个保持库里原样（互不干扰）。 */
+        (Some((font, fs, color, bold, vert)), Some(rv)) => c.execute(
+            "INSERT INTO board_notes (board, nid, x, y, w, h, text, font, fs, color, bold, vert, rot, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+             ON CONFLICT(board, nid) DO UPDATE SET
+               x=excluded.x, y=excluded.y, w=excluded.w, h=excluded.h,
+               text=excluded.text, font=excluded.font, fs=excluded.fs,
+               color=excluded.color, bold=excluded.bold, vert=excluded.vert,
+               rot=excluded.rot, updated_at=excluded.updated_at",
+            params![
+                board,
+                nid,
+                x,
+                y,
+                w,
+                h,
+                text,
+                font,
+                fs,
+                color,
+                bold as i64,
+                vert as i64,
+                rv,
+                db::now_ts()
+            ],
+        ),
+        (None, Some(rv)) => c.execute(
+            "INSERT INTO board_notes (board, nid, x, y, w, h, text, rot, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(board, nid) DO UPDATE SET
+               x=excluded.x, y=excluded.y, w=excluded.w, h=excluded.h,
+               text=excluded.text, rot=excluded.rot, updated_at=excluded.updated_at",
+            params![board, nid, x, y, w, h, text, rv, db::now_ts()],
         ),
     }
     .map_err(e2s)?;
@@ -1163,6 +1246,7 @@ mod tests {
         assert_eq!(rows[0].grp, 0, "新建便签默认没打组");
         assert!(!rows[0].vert, "新建/老库便签默认横排（vert = 0）");
         assert!(rows[0].font.is_empty() && rows[0].fs == 0.0, "默认外观为空");
+        assert_eq!(rows[0].rot, 0.0, "AM-0020：新建便签默认不旋转（rot = 0）");
 
         // 同一个 nid 再写一次 = 更新，不是多一行
         board_note_put(&c, "tag:参考", Some(a), 11.0, 21.0, 260.0, 140.0, "改过", None).unwrap();
@@ -1198,6 +1282,34 @@ mod tests {
         assert_eq!(rows[0].fs, 31.5);
         assert!(rows[0].vert, "只挪位置不该把竖排改回横排");
 
+        // AM-0020：先写一个角度，之后「改外观」和「只挪位置」都不许把它冲回 0
+        board_note_put_ex(&c, "tag:参考", Some(a), 12.0, 22.0, 260.0, 140.0, "改过", None, Some(30.0))
+            .unwrap();
+        assert_eq!(board_notes(&c, "tag:参考").unwrap()[0].rot, 30.0);
+        board_note_put(
+            &c,
+            "tag:参考",
+            Some(a),
+            12.0,
+            22.0,
+            260.0,
+            140.0,
+            "改过",
+            Some(("Microsoft YaHei", 33.0, "#ffcc00", true, true)),
+        )
+        .unwrap();
+        assert_eq!(
+            board_notes(&c, "tag:参考").unwrap()[0].rot,
+            30.0,
+            "只改外观（rot = None）不许把已有角度冲回 0"
+        );
+        board_note_put(&c, "tag:参考", Some(a), 13.0, 23.0, 260.0, 140.0, "改过", None).unwrap();
+        assert_eq!(
+            board_notes(&c, "tag:参考").unwrap()[0].rot,
+            30.0,
+            "只挪位置（rot = None）不许把已有角度冲回 0"
+        );
+
         // 打组：图片 gid 为正、便签 nid 取负；解组写回 0
         let g = board_group_set(&c, "tag:参考", &[7, -a], -1).unwrap();
         assert!(g > 0);
@@ -1217,6 +1329,116 @@ mod tests {
         assert_eq!(board_note_del(&c, "tag:参考", a).unwrap(), 1);
         assert_eq!(board_notes(&c, "tag:参考").unwrap().len(), 1);
         assert_eq!(board_note_del(&c, "tag:参考", a).unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// AM-0020：便签旋转角的**往返 / 四种参数组合的互不干扰 / 归一 / 非法值 / 跨板隔离**。
+    ///
+    /// 这一组用例守的是一条硬口径：`rot = None` 必须**保留库里原值**。
+    /// 只要哪条 SQL 分支把 None 写成了 0，用户"转 30° 再改个字"就会掉回正的 ——
+    /// 那种回归在实机上很难一眼看出来，所以在这里逐组合钉死。
+    #[test]
+    fn board_note_rot_roundtrip_and_preserve() {
+        let d = tmp("noterot");
+        let c = open(&d.join("index.db")).unwrap();
+        let look = Some(("Inter", 18.0, "#ffffff", true, false));
+
+        // 1. 新建（rot = None）→ 新行吃 DEFAULT 0
+        let a = board_note_put_ex(&c, "tag:参考", None, 10.0, 20.0, 240.0, 120.0, "一", look, None)
+            .unwrap();
+        assert_eq!(board_notes(&c, "tag:参考").unwrap()[0].rot, 0.0, "新建默认 rot = 0");
+
+        // 2. Some(45) → 写进 rot，位置/尺寸/文字/外观照常
+        board_note_put_ex(&c, "tag:参考", Some(a), 11.0, 21.0, 250.0, 130.0, "二", look, Some(45.0))
+            .unwrap();
+        let r = board_notes(&c, "tag:参考").unwrap();
+        assert_eq!(r[0].rot, 45.0);
+        assert_eq!((r[0].x, r[0].y, r[0].w, r[0].h), (11.0, 21.0, 250.0, 130.0));
+        assert_eq!(r[0].text, "二");
+        assert_eq!(r[0].font, "Inter");
+
+        // 3. 只改外观（look = Some、rot = None）→ 角度保持 45
+        board_note_put_ex(
+            &c,
+            "tag:参考",
+            Some(a),
+            11.0,
+            21.0,
+            250.0,
+            130.0,
+            "二",
+            Some(("Inter", 22.0, "#ffcc00", true, true)),
+            None,
+        )
+        .unwrap();
+        let r = board_notes(&c, "tag:参考").unwrap();
+        assert_eq!(r[0].rot, 45.0, "只改外观不许把角度冲回 0");
+        assert_eq!(r[0].fs, 22.0);
+        assert!(r[0].vert, "外观该写还得写（rot = None 不影响 look 分支）");
+
+        // 4. 只挪位置（look = None、rot = None）→ 角度与外观都不许被冲
+        board_note_put_ex(&c, "tag:参考", Some(a), 30.0, 40.0, 250.0, 130.0, "三", None, None)
+            .unwrap();
+        let r = board_notes(&c, "tag:参考").unwrap();
+        assert_eq!(r[0].rot, 45.0, "只挪位置不许把角度冲回 0");
+        assert_eq!(r[0].font, "Inter", "只挪位置不许重置字体");
+        assert_eq!(r[0].fs, 22.0);
+        assert!(r[0].vert, "只挪位置不许把竖排改回横排");
+        assert_eq!((r[0].x, r[0].y), (30.0, 40.0));
+
+        // 5. 只写角度（look = None、rot = Some）→ 角度改、外观保持
+        board_note_put_ex(&c, "tag:参考", Some(a), 30.0, 40.0, 250.0, 130.0, "三", None, Some(-45.5))
+            .unwrap();
+        let r = board_notes(&c, "tag:参考").unwrap();
+        assert_eq!(r[0].rot, -45.5);
+        assert_eq!(r[0].font, "Inter", "写角度不许把外观冲成默认");
+        assert_eq!(r[0].text, "三");
+
+        // 6. 归一（`norm_rot`）：落在 (-180, 180]，`-0` 收成 `0`
+        for (raw, want) in [(370.0, 10.0), (-180.0, 180.0), (180.0, 180.0), (-0.0, 0.0), (0.0, 0.0)] {
+            board_note_put_ex(&c, "tag:参考", Some(a), 30.0, 40.0, 250.0, 130.0, "三", None, Some(raw))
+                .unwrap();
+            let got = board_notes(&c, "tag:参考").unwrap()[0].rot;
+            assert_eq!(got, want, "norm_rot({raw}) 应为 {want}");
+            assert!(!got.is_sign_negative(), "归一后不许留负零：{raw}");
+        }
+
+        // 7. 非有限数：Err，且**一个字节都不许改**
+        board_note_put_ex(&c, "tag:参考", Some(a), 30.0, 40.0, 250.0, 130.0, "三", None, Some(45.0))
+            .unwrap();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                board_note_put_ex(
+                    &c,
+                    "tag:参考",
+                    Some(a),
+                    99.0,
+                    99.0,
+                    9.0,
+                    9.0,
+                    "不该写进去",
+                    look,
+                    Some(bad)
+                )
+                .is_err(),
+                "非有限数 {bad} 必须 Err"
+            );
+            let r = board_notes(&c, "tag:参考").unwrap();
+            assert_eq!(r[0].rot, 45.0, "坏值不许动 rot");
+            assert_eq!((r[0].x, r[0].y), (30.0, 40.0), "坏值不许动位置");
+            assert_eq!(r[0].text, "三", "坏值不许动文字");
+        }
+
+        // 8. 跨板隔离：别的板上的便签角度互不影响；删掉行就没了
+        let o = board_note_put_ex(&c, "snap:7", None, 0.0, 0.0, 240.0, 120.0, "别的板", None, Some(-30.0))
+            .unwrap();
+        assert_eq!(o, 1);
+        assert_eq!(board_notes(&c, "snap:7").unwrap()[0].rot, -30.0);
+        assert_eq!(board_notes(&c, "tag:参考").unwrap()[0].rot, 45.0, "别的板的角度不许串过来");
+        assert_eq!(board_note_del(&c, "snap:7", o).unwrap(), 1);
+        assert!(board_notes(&c, "snap:7").unwrap().is_empty());
+        assert_eq!(board_notes(&c, "tag:参考").unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1494,6 +1716,41 @@ CREATE TABLE board_ann (
         // 补出来的 rot 列可写可读（证明 ALTER 出来的列不是摆设）
         assert_eq!(board_rot_put(&c, "tag:老", &[(7, 15.0)]).unwrap(), 1);
         assert_eq!(board_layout(&c, "tag:老").unwrap()[0].6, 15.0);
+
+        /* AM-0020：便签的 `rot` 列同样必须被补上；老便签读出来是 0（不旋转，视觉不变），
+           而且 ALTER 出来的列要能写能读（不是摆设）。 */
+        let ncols = columns(&c, "board_notes").unwrap().expect("board_notes 必须还在");
+        assert!(ncols.iter().any(|x| x == "rot"), "board_notes.rot 必须被补上");
+        let old_notes = board_notes(&c, "tag:老").unwrap();
+        assert_eq!(old_notes.len(), 1, "老便签一行不许少");
+        assert_eq!(old_notes[0].rot, 0.0, "老库补出来的便签 rot 必须是 0（不旋转）");
+        assert_eq!(
+            (old_notes[0].x, old_notes[0].y, old_notes[0].w, old_notes[0].h),
+            (0.0, 0.0, 240.0, 120.0),
+            "老便签的位置/尺寸一个数不许变"
+        );
+        assert_eq!(old_notes[0].text, "老便签");
+        assert_eq!(
+            board_note_put_ex(
+                &c,
+                "tag:老",
+                Some(old_notes[0].nid),
+                0.0,
+                0.0,
+                240.0,
+                120.0,
+                "老便签",
+                None,
+                Some(15.0)
+            )
+            .unwrap(),
+            old_notes[0].nid
+        );
+        assert_eq!(
+            board_notes(&c, "tag:老").unwrap()[0].rot,
+            15.0,
+            "ALTER 出来的便签 rot 列要能写能读"
+        );
 
         let _ = std::fs::remove_dir_all(&d);
     }

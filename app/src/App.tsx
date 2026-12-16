@@ -79,6 +79,14 @@ import { useDialog } from "./components/Dialog";
    三块侧栏面板（TagDock / CollDock / SnapshotDock）的入参保持不变（TagCount / CollRow /
    SnapshotRow），把改动收在 App 这一层，等于"数据层换一套、视图层零风险"。 */
 
+/** 「显示自动标签」（`prefs.autoTags`）**关掉**时传给视图的空内置清单（AM-0019）。
+ *
+ *  引用恒定很重要：`TagDock` 与 `TopBar` 都挂了 `memo`，每次给一个新的 `[]` 字面量
+ *  会让浅比较失效（不会错，但整个侧栏/顶栏白重渲一遍）。
+ *  注意**不能**拿它去顶 `TopBar` 的 `autoTags` —— 那份计数还供「类型 / 形状 / 格式」
+ *  三个元数据筛选器用（见 `Chrome` 的 `showBuiltinAutoTags`）。 */
+const NO_BUILTIN_AUTO: TagCount[] = [];
+
 /** 侧栏一行显示的张数：rule 读 `rule_cnt`，其余读 `live_cnt`。
  *
  *  **返回 `number | null`：null = 未知**（没算出来 / 计数是脏的），绝不退回 `item_cnt` ——
@@ -5594,7 +5602,11 @@ export default function App() {
            `builtinAuto` = 内置 5 维度（`fmt:/kind:/place:/orient:/size:`，按维度分组、行名走
            `autoTagLabel`）；`autoTags` = 用户 `kind='rule'` 规则 shelf（原名、可右键编辑卡）。
            混在一个数组里就没法区分"这条能不能改名/删除"。 */
-        builtinAuto={autoTagCounts}
+        /* AM-0019：「显示自动标签」关掉 → 侧栏这一段的内置 5 维度整块不给（传空清单）。
+           规则 shelf（`autoTags`）照传 —— 那是用户自己的东西，不受这个开关管。
+           `TagDock` 那边 `autoTotal = autoTags.length + builtinAuto.length`，传空后
+           内置项也不再把它「自动展开」，搜索/空态都跟着算不到内置项（TagDock 无需改）。 */
+        builtinAuto={prefs.autoTags ? autoTagCounts : NO_BUILTIN_AUTO}
         autoTags={ruleTags}
         activeTag={tagFilter}
         onPickTag={tagPick}
@@ -5615,6 +5627,7 @@ export default function App() {
       tags,
       tagGroups,
       autoTagCounts,
+      prefs.autoTags,
       ruleTags,
       tagFilter,
       tagPick,
@@ -5832,6 +5845,11 @@ export default function App() {
                （`kind:` / `orient:` / `fmt:` / `place:` / `size:`）；`ruleTags` 是用户规则
                shelf，只在「标签」子菜单里跟着列出来（两套语义不能混）。 */
             autoTags={autoTagCounts}
+            /* AM-0019：「显示自动标签」关掉时，只把「标签」子菜单里那段**内置**自动标签藏起来。
+               `autoTags` 本身照传全量 —— 同一份计数还供「类型 / 形状 / 格式」三个元数据
+               筛选器（`kindCount` / `autoOf("orient")` / `autoOf("fmt")`），整包清空会把
+               那三个筛选器一起打死（AC-6 红线）。 */
+            showBuiltinAutoTags={prefs.autoTags}
             ruleTags={ruleTags}
             rating={ratingFilter}
             onRating={pickRating}

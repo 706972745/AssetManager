@@ -414,8 +414,128 @@ function rotZoneCorner(
   return best;
 }
 
+/* ================================================================================
+   AM-0020：便签也能旋转 + 多选/组选区绕中心刚性旋转（纯函数）+ 手柄光标随角度
+   ================================================================================
+
+   几何口径与 AM-0014 **同一套**（不新造第二套）：`x/y/w/h` 永远是未旋转轴对齐盒，
+   `rot` 是绕盒子中心的度（正 = 顺时针）。多选旋转只是把"一个盒子绕自己中心转"换成
+   "一堆盒子各自绕**选区包围盒中心**转"： */
+
+/** 盒中心（画布坐标）。单张旋转的枢轴、多选旋转的枢轴、旋转后的落点都从它推。 */
+function centerOf(b: Box): { x: number; y: number } {
+  return { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+}
+
 /**
- * 一键整理的**排序**（AM-0014：整理要考虑关联线）。纯函数，确定性。
+ * 整组绕 `pivot` 刚性旋转 `dDeg` 度（AM-0020）。
+ *
+ * 每个成员：① 自己的中心 `c0` 绕 pivot 转 `dDeg`（`toWorld` 就是 `R(θ)`，不新造矩阵）；
+ * ② 自身角度 `rot += dDeg`；③ `w/h` 不变 → `x' = c'.x - w/2`（盒子是"未旋转盒"，只换了位置）。
+ * 于是成员之间的**相对位置与角度差都保持**（刚体），整组看起来就是绕选框中心转了一下。
+ *
+ * 返回的角度**不归一**（前端 `rotRef` 存累积值，和 AM-0014 一致）；归一是落库那一步
+ * `norm_rot` 的事。`dDeg` 已由调用方按 Ctrl 吸附过（吸附的是**整组增量**，见 `onMove`）。
+ */
+function rotateMembers(
+  members: { key: number; box: Box; rot0: number }[],
+  pivot: { x: number; y: number },
+  dDeg: number
+): { key: number; box: Box; rot: number }[] {
+  return members.map((m) => {
+    const c0 = centerOf(m.box);
+    const off = toWorld(c0.x - pivot.x, c0.y - pivot.y, dDeg);
+    const cx = pivot.x + off.x;
+    const cy = pivot.y + off.y;
+    return {
+      key: m.key,
+      box: { x: cx - m.box.w / 2, y: cy - m.box.h / 2, w: m.box.w, h: m.box.h },
+      rot: m.rot0 + dDeg,
+    };
+  });
+}
+
+/* ---------------- 四角缩放手柄的光标随角度转（AM-0020，方案 A：内联 SVG data-URI） ----------------
+   为什么不用"自绘光标层"（覆盖层跟着指针画一个箭头）：要 `cursor: none` + 处理失焦残留 +
+   拖出窗口就丢，而且**截图/录屏里光标本体看不见**（用户截教程图时箭头会消失）。
+   内联 `cursor: url(data:…) 12 12, <系统关键字>` 走的还是系统光标那条路，
+   而且 `.rot-hot` 那枚环形箭头已经在 WebView2 上实机证明 SVG data-URI 可用。
+
+   纪律（AC-6/AC-7）：
+   · 只写 `.board-handle`（图片四角 + 便签那只单手柄）；组框 `.board-selbox-handle` **永不碰**
+     （它是轴对齐的组框手柄，不跟着任何角度转）；
+   · 角度按 5° 量化，量化到 0（`|rot| < 2.5°`）时**不写内联** → 回落 CSS 系统光标
+     （`nwse-resize` / `nesw-resize`，0° 观感与 AM-0014 逐字相同）；
+   · SVG 只用 `black` / `white` 具名色双描边（深色板底看白、浅色板底看黑），**零 `#RRGGBB`**；
+   · `(base, q)` 缓存 ≤ 2×72 条（5° 一档），旋转拖动中每帧只刷被转元素自己的 ≤4 只手柄。 */
+
+/** 量化步长（度）。5° 一档：手转 45° 与 45.0° 用同一张图，不至于每 0.1° 都换 cursor 串 */
+const CURSOR_STEP = 5;
+
+/** `"<base>:<q>" → cursor 串`。**只缓存字符串**（DOM 属性每帧还是要写的，写入前比一下值） */
+const cursorCache = new Map<string, string>();
+
+/**
+ * 一枚 24×24 的**双向缩放箭头**，基准形状沿 `nwse` 对角线（↖↘），绕中心 (12,12) 转 `deg`。
+ * 双描边：外黑粗、内白细 —— 板底深浅两套主题都看得清（和 `.rot-hot` 那枚环形箭头同一手法）。
+ */
+function cursorSvg(deg: number): string {
+  const g = (stroke: string, w: number) =>
+    `<g stroke='${stroke}' stroke-width='${w}'>` +
+    `<path d='M8 8 L16 16'/>` +
+    `<path d='M5.6 10.4 L5.6 5.6 L10.4 5.6'/>` +
+    `<path d='M18.4 13.6 L18.4 18.4 L13.6 18.4'/></g>`;
+  return (
+    `<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' ` +
+    `fill='none' stroke-linecap='round' stroke-linejoin='round'>` +
+    `<g transform='rotate(${deg} 12 12)'>${g("black", 3.4)}${g("white", 1.5)}</g></svg>`
+  );
+}
+
+/**
+ * 某个角手柄在元素角度 `rot` 下该用的 `cursor` 值；`undefined` = **不写内联**
+ * （回落 CSS 里的系统光标 —— 0° 就是这样，与 AM-0014 逐字相同）。
+ *
+ * · `tl` / `br`（含便签那只单手柄：`data-handle` 缺省 → `asCorner` → `br`）基准 `nwse-resize`，
+ *   SVG 转 `q`；`tr` / `bl` 基准 `nesw-resize`，SVG 转 `q + 90°`。
+ * · 热点 `12 12` = 24×24 的正中心，视觉上就压在角点上。
+ * · 尾部永远带一个**系统关键字**兜底：哪版 WebView2 不认 URL cursor，Chromium 会静默回落它
+ *   （功能不受影响，只是不随角度转）。
+ */
+function handleCursor(cn: Corner, rot: number): string | undefined {
+  if (!Number.isFinite(rot)) return undefined;
+  const q = (((Math.round(rot / CURSOR_STEP) * CURSOR_STEP) % 360) + 360) % 360;
+  if (q === 0) return undefined;
+  const nwse = cn === "tl" || cn === "br";
+  const base = nwse ? "nwse-resize" : "nesw-resize";
+  const key = `${base}:${q}`;
+  let c = cursorCache.get(key);
+  if (!c) {
+    const deg = (q + (nwse ? 0 : 90)) % 360;
+    c = `url("data:image/svg+xml,${encodeURIComponent(cursorSvg(deg))}") 12 12, ${base}`;
+    cursorCache.set(key, c);
+  }
+  return c;
+}
+
+/**
+ * 旋转拖动中刷新**这一个元素**自己的手柄光标（图片 4 只 / 便签 1 只，**不遍历全板**）。
+ * bucket 没变就不写（`h.style.cursor === next` 提前 return）；角度回到 0 时把内联清掉，
+ * 回落成 CSS 里的系统光标。
+ */
+function paintHandleCursors(el: HTMLElement | null, rot: number): void {
+  if (!el) return;
+  el.querySelectorAll<HTMLElement>(".board-handle").forEach((h) => {
+    const next = handleCursor(asCorner(h.dataset.handle), rot);
+    if (next) {
+      if (h.style.cursor !== next) h.style.cursor = next;
+    } else if (h.style.cursor) {
+      h.style.cursor = "";
+    }
+  });
+}
+
+/** 一键整理的**排序**（AM-0014：整理要考虑关联线）。纯函数，确定性。
  *
  * 入参 `keys` 是按**当前阅读序**（从上到下、从左到右）排好的节点 key（图 = gid 正 / 便签 = -nid），
  * `links` 是本板所有关联线（只看两端 key，不看颜色/锚点）。
@@ -1712,9 +1832,15 @@ export function Board() {
         /* 老库/老数据没有 vert（迁移后是 0）：读成横排，不会突然变竖排 */
         vert: !!n.vert,
         grp: n.grp ?? 0,
+        /* AM-0020：老库（补列后）读出来是 0 → 不写 `transform`，与升级前一致 */
+        rot: n.rot ?? 0,
       }));
       for (const n of list) {
         pos.current.set(-n.nid, { x: n.x, y: n.y, w: n.w, h: n.h });
+        /* 便签的角度与图片走**同一张表**（`rotRef` 是有符号 key：图片 = gid 正、便签 = -nid 负），
+           所以旋转区判定 / 渲染 / 落库差量共用一套代码。 */
+        if (n.rot) rotRef.current.set(-n.nid, n.rot);
+        rotSaved.current.set(-n.nid, n.rot);
         if (n.grp) groups.set(-n.nid, n.grp);
       }
       /* 标注：坏行（解析不出几何）由 `annDecode` 丢掉，剩下的保持库里的 z 顺序 */
@@ -1779,6 +1905,14 @@ export function Board() {
       const b = pos.current.get(-nid);
       const n = notesRef.current.find((x) => x.nid === nid);
       if (!board || !b || !n) return;
+      /* AM-0020：`rot` **只在真的变了**的时候才带（`null` = 保留库里原值）。
+         判据必须是"两个数比大小"，不能写 `if (rot)` —— 那样"从 45° 转回 0°"永远写不进去
+         （AM-0014 在 `board_items.rot` 上踩过一模一样的坑）。
+         于是：改字/改外观/拖移/组移动/组缩放/整理 这些**不带角度**的写路径天然不冲 rot，
+         只有旋转落手那一次（`rotRef` 已被 onMove 改过）才会带一个值过去。 */
+      const rot = rotRef.current.get(-nid) ?? 0;
+      const savedRot = rotSaved.current.get(-nid) ?? 0;
+      const rotDirty = rot !== savedRot;
       void source
         .boardNotePut(
           board,
@@ -1788,8 +1922,12 @@ export function Board() {
           Math.round(b.w),
           Math.round(b.h),
           n.text,
-          { font: n.font, fs: n.fs, color: n.color, bold: n.bold, vert: n.vert }
+          { font: n.font, fs: n.fs, color: n.color, bold: n.bold, vert: n.vert },
+          rotDirty ? rot : null
         )
+        .then(() => {
+          if (rotDirty) rotSaved.current.set(-nid, rot);
+        })
         .catch(() => {});
     },
     [boot?.board]
@@ -1852,7 +1990,7 @@ export function Board() {
         pos.current.set(-nid, { x, y, w: NOTE_W, h: NOTE_H });
         notesRef.current = [
           ...notesRef.current,
-          { nid, x, y, w: NOTE_W, h: NOTE_H, text: "", ...look, grp: 0 },
+          { nid, x, y, w: NOTE_W, h: NOTE_H, text: "", ...look, grp: 0, rot: 0 },
         ];
         setNotes(notesRef.current);
         setEditId(nid);
@@ -1890,6 +2028,11 @@ export function Board() {
         notesRef.current = notesRef.current.filter((n) => n.nid !== nid);
         setNotes(notesRef.current);
         pos.current.delete(-nid);
+        /* AM-0020：角度账也要一起清 —— `nid` 由 `MAX(nid)+1` 发号，删掉最后一张再新建
+           会**复用同一个 nid**，留着旧条目就等于让新便签继承上一张的角度（库里是 0、
+           画布上却是转的）。 */
+        rotRef.current.delete(-nid);
+        rotSaved.current.delete(-nid);
         setSel((old) => {
           if (!old.has(-nid)) return old;
           const n = new Set(old);
@@ -1930,11 +2073,20 @@ export function Board() {
       const victim = notesRef.current.find((n) => n.nid === nid);
       const attached = linksRef.current.filter((L) => L.aKey === -nid || L.bKey === -nid);
       if (record && victim) {
-        pushUndo({ kind: "note", note: { ...victim }, links: attached.map((L) => ({ ...L })) });
+        /* AM-0020：快照里的角度取**画布上现在这个**（`notesRef` 里的 `rot` 是开板那一刻的值，
+           旋转拖动只改 `rotRef`）—— 否则"转 30° → 删 → 撤销"会还原成没转的。 */
+        pushUndo({
+          kind: "note",
+          note: { ...victim, rot: rotRef.current.get(-nid) ?? victim.rot },
+          links: attached.map((L) => ({ ...L })),
+        });
       }
       notesRef.current = notesRef.current.filter((n) => n.nid !== nid);
       setNotes(notesRef.current);
       pos.current.delete(-nid);
+      /* AM-0020：角度账一起清（nid 会按 MAX+1 复用，留着旧条目新便签就会继承旧角度） */
+      rotRef.current.delete(-nid);
+      rotSaved.current.delete(-nid);
       setEditId((cur) => (cur === nid ? null : cur));
       const board = boot?.board;
       if (board) void source.boardNoteDel(board, nid).catch(() => {});
@@ -2092,16 +2244,33 @@ export function Board() {
     void (async () => {
       try {
         const n = e.note;
-        const nid = await source.boardNotePut(board, null, n.x, n.y, n.w, n.h, n.text, {
-          font: n.font,
-          fs: n.fs,
-          color: n.color,
-          bold: n.bold,
-          vert: n.vert,
-        });
+        /* AM-0020：撤销重建的新 nid 要**带着原角度**回来（后端 `rot = None` 是"保留"，
+           新行走 DEFAULT 0 —— 所以这里必须显式把角度发下去）。 */
+        const rot = n.rot ?? 0;
+        const nid = await source.boardNotePut(
+          board,
+          null,
+          n.x,
+          n.y,
+          n.w,
+          n.h,
+          n.text,
+          {
+            font: n.font,
+            fs: n.fs,
+            color: n.color,
+            bold: n.bold,
+            vert: n.vert,
+          },
+          rot
+        );
         notesRef.current = [...notesRef.current, { ...n, nid }];
         setNotes(notesRef.current);
         pos.current.set(-nid, { x: n.x, y: n.y, w: n.w, h: n.h });
+        /* 角度账回填：不回填的话下一次"改字 / 拖移"会拿 0 当已落库值，
+           以为差量存在而把 0 写回库（或反过来永不落库）。 */
+        if (rot) rotRef.current.set(-nid, rot);
+        rotSaved.current.set(-nid, rot);
         for (const L of e.links) {
           const aKey = L.aKey === -n.nid ? -nid : L.aKey;
           const bKey = L.bKey === -n.nid ? -nid : L.bKey;
@@ -2381,6 +2550,9 @@ export function Board() {
     el: HTMLElement | null;
     /** 便签的起始字号（缩放时按比例乘） */
     fs: number;
+    /** 起手时这一员自己的旋转角（AM-0020：组旋转要按它累加 —— `rotRef` 每帧都变，
+     *  所以每帧都以"起手角 + 增量"重算，不做累计，也就不会漂）。 */
+    rot0: number;
   }
   /**
    * 框选（0.4.23）：**左键在空白处拖出的矩形**（中键才是平移）。
@@ -2389,8 +2561,9 @@ export function Board() {
   const marq = useRef<{ sx: number; sy: number; add: boolean; active: boolean } | null>(null);
   const marqRef = useRef<HTMLDivElement | null>(null);
   const drag = useRef<{
-    /** move/size = 单张；gmove/gsize = 整组（`members` 是所有成员）；rotate = 单张旋转（AM-0014） */
-    kind: "move" | "size" | "gmove" | "gsize" | "rotate";
+    /** move/size = 单张；gmove/gsize = 整组（`members` 是所有成员）；rotate = 单张旋转（AM-0014）；
+     *  grot = 整组绕选区包围盒中心旋转（AM-0020，`members` 是所有成员） */
+    kind: "move" | "size" | "gmove" | "gsize" | "rotate" | "grot";
     id: number;
     sx: number;
     sy: number;
@@ -2428,6 +2601,19 @@ export function Board() {
   const rotCss = (id: number): string | undefined => {
     const r = rotRef.current.get(id) ?? 0;
     return r ? `rotate(${r}deg)` : undefined;
+  };
+
+  /** AM-0020：旋转区/旋转起手用的"现货盒"。**便签的盒以 DOM 实测为准** ——
+   *  `pos` 里的 `w/h` 可能是上一轮字号留下的旧值（文字变了框就变了），
+   *  拿旧宽高算"四角外侧环带"会整体偏掉。图片没有这个问题，原样返回。 */
+  const rotBoxOf = (key: number): Box | null => {
+    const raw = pos.current.get(key);
+    if (!raw) return null;
+    if (key < 0) {
+      const el = elOf(key);
+      if (el?.offsetWidth) return { ...raw, w: el.offsetWidth, h: el.offsetHeight };
+    }
+    return raw;
   };
 
   /** 一组 key 的包围盒（不在 `pos` 里的忽略）。组框、整组缩放都靠它。
@@ -2587,7 +2773,42 @@ export function Board() {
         drag.current = null;
         rootRef.current?.classList.remove("dragging-img");
         rootRef.current?.classList.remove("rot-hot");
-        remember(d.id);
+        if (d.id > 0) {
+          remember(d.id);
+        } else {
+          /* AM-0020：便签旋转收尾 —— 落库前量一次 DOM（框是文字撑出来的，与主 settle 同口径），
+             再交给 `noteRemember`（它按 rot 差量决定带不带角度）。 */
+          const el = elOf(d.id);
+          const b = pos.current.get(d.id);
+          if (el && b) pos.current.set(d.id, { ...b, w: el.offsetWidth, h: el.offsetHeight });
+          noteRemember(-d.id);
+        }
+        syncSelBox();
+        recompute();
+        return;
+      }
+      /* 整组绕选区中心旋转收尾（AM-0020）：角度与位置在 `onMove` 里已经每帧写进
+         `pos`/`rotRef` 并改了 DOM，这里只做「便签实测尺寸 + 落库 + 收紧组框 + 让 React 追一次」。 */
+      if (d.kind === "grot") {
+        for (const m of d.members) {
+          if (m.key < 0 && m.el) {
+            const b = pos.current.get(m.key);
+            if (b) {
+              pos.current.set(m.key, { ...b, w: m.el.offsetWidth, h: m.el.offsetHeight });
+              syncLinksOf(m.key);
+            }
+          }
+        }
+        rememberMany(d.members.map((m) => m.key));
+        if (d.members.some((m) => m.key < 0)) setNotes(notesRef.current);
+        setHiTick((n) => n + 1);
+        drag.current = null;
+        rootRef.current?.classList.remove("dragging-img");
+        rootRef.current?.classList.remove("rot-hot");
+        /* 组旋转拖动期间 `.board-selbox` **冻结在起手位置**（不逐帧 syncSelBox）：
+           旋转中"未旋转盒的并集"会随轨道漂移、忽大忽小，逐帧更新只会让框抖。
+           松手这一下才按新的 `bboxOf` 收紧一次（验收口径，见 design §0-1）。 */
+        syncSelBox();
         recompute();
         return;
       }
@@ -2701,7 +2922,50 @@ export function Board() {
         if (e.ctrlKey) rot = Math.round(rot / 15) * 15;
         rotRef.current.set(d.id, rot);
         const el = elOf(d.id);
-        if (el) el.style.transform = `rotate(${rot}deg)`;
+        if (el) {
+          el.style.transform = `rotate(${rot}deg)`;
+          /* AM-0020：四角（便签则是那只单手柄）的缩放光标跟着角度转。只刷**这一张**的
+             ≤4 只，5° 量化后桶没变就一个属性都不写（拖动中每帧都调）。 */
+          paintHandleCursors(el, rot);
+        }
+        return;
+      }
+
+      if (d.kind === "grot") {
+        /* 整组绕选区包围盒中心刚性旋转（AM-0020）。口径见 `rotateMembers`：
+           成员中心绕枢轴转 Δθ、自身角 `+= Δθ`、`w/h` 不变。
+           每帧零 setState / 零落库：只写 `pos` / `rotRef` + 成员的 `style` + 关联线，
+           松手才 `rememberMany`（见 settle 的 grot 分支）。 */
+        const cc = d.c;
+        const root = rootRef.current;
+        const r = root?.getBoundingClientRect();
+        if (!cc || !root || !r) return;
+        const v = vp.current;
+        const cx = (e.clientX - r.left - v.x) / v.k;
+        const cy = (e.clientY - r.top - v.y) / v.k;
+        let dDeg = ((Math.atan2(cy - cc.y, cx - cc.x) - (d.a0 ?? 0)) * 180) / Math.PI;
+        /* ★ 吸附口径（与单张不同，别抄错）：单张吸附**绝对角**，整组吸附**增量 Δθ** ——
+           成员之间的角度差必须保持，否则"整组刚体转一下"就散架了。 */
+        if (e.ctrlKey) dDeg = Math.round(dDeg / 15) * 15;
+        const moved = rotateMembers(
+          d.members.map((m) => ({ key: m.key, box: m.box, rot0: m.rot0 })),
+          cc,
+          dDeg
+        );
+        for (let i = 0; i < moved.length; i++) {
+          const mv = moved[i];
+          const m = d.members[i];
+          pos.current.set(mv.key, mv.box);
+          rotRef.current.set(mv.key, mv.rot);
+          if (!m.el) continue;
+          m.el.style.left = `${mv.box.x}px`;
+          m.el.style.top = `${mv.box.y}px`;
+          m.el.style.transform = mv.rot ? `rotate(${mv.rot}deg)` : "";
+          paintHandleCursors(m.el, mv.rot);
+          /* 线端按新位置现算（只改 SVG DOM，不走 React） */
+          syncLinksOf(mv.key);
+        }
+        /* 注意：**不动 `.board-selbox`**（冻结在起手位置，松手才 `syncSelBox()`） */
         return;
       }
 
@@ -2784,7 +3048,7 @@ export function Board() {
       window.removeEventListener("mouseup", settle);
       window.removeEventListener("blur", settle);
     };
-  }, [applyVp, recompute, remember, rememberMany, syncLinksOf]);
+  }, [applyVp, recompute, remember, rememberMany, noteRemember, syncLinksOf]);
 
   /* ---------------- 关联线：拉线 / 改挂的手势（AM-0008） ----------------
      结构和 `annBegin` 一致：状态住在 ref、监听挂在 window、**拖动期间零 setState**。
@@ -3053,12 +3317,13 @@ export function Board() {
     window.addEventListener("blur", stop);
   };
 
-  /* ---------------- 旋转区（AM-0014）：光标 + 起手 ----------------
-     单张选中的**图片**，指针落在它四角外侧的环形带里（`rotZoneCorner`，屏幕像素
-     12–30px、且不在旋转后的框内）→ 根元素加 `.rot-hot`（CSS 出旋转光标）。
-     为什么用 `selRef`（单张选中）而不是 `active`（悬停）：旋转区在图**外**，
-     指针一离开 `.board-cell` 就触发 `onMouseLeave` 把 `active` 清零 —— 靠 `active`
-     判的话光标永远亮不起来。
+  /* ---------------- 旋转区（AM-0014 / AM-0020）：光标 + 起手 ----------------
+     单张选中的**图片或便签**，以及**多选/组选区**（`sel.size > 1`）的包围盒，
+     指针落在四角外侧的环形带里（`rotZoneCorner`，屏幕像素 12–30px、且不在框内）
+     → 根元素加 `.rot-hot`（CSS 出旋转光标）。
+     为什么用 `selRef`（选中集）而不是 `active`（悬停）：旋转区在框**外**，
+     指针一离开节点就触发 `onMouseLeave` 把 `active` 清零 —— 靠 `active` 判的话
+     光标永远亮不起来。
      这里只 toggle 一个 class（**不 setState**）：mousemove 每帧都跑。 */
   useEffect(() => {
     /* 刚打开标注工具条：上一帧留下的旋转光标立刻收掉（不等下一次 mousemove） */
@@ -3066,8 +3331,8 @@ export function Board() {
     const move = (ev: MouseEvent) => {
       const root = rootRef.current;
       if (!root) return;
-      /* 正在旋转：光标保持旋转态（此时 `buttons` 非 0，不能按"没按键"那条判） */
-      if (drag.current?.kind === "rotate") {
+      /* 正在旋转（单张 / 整组）：光标保持旋转态（此时 `buttons` 非 0，不能按"没按键"那条判） */
+      if (drag.current?.kind === "rotate" || drag.current?.kind === "grot") {
         root.classList.add("rot-hot");
         return;
       }
@@ -3080,21 +3345,44 @@ export function Board() {
         !drag.current &&
         !pan.current &&
         !marq.current &&
-        !linking.current
+        !linking.current &&
+        /* AM-0020：标注/关联线为选中态时不出旋转区（互斥口径，AC-5）。
+           选中线/标注时 `sel` 本是空的，这里是双保险。 */
+        annSelRef.current == null &&
+        linkSelRef.current == null
       ) {
+        const rr = root.getBoundingClientRect();
+        const tgt = ev.target instanceof HTMLElement ? ev.target : null;
+        /* AM-0020 · DEF-1：**压在手柄（`[data-handle]`）上不算旋转区** ——
+           短元素（默认单行便签只有 ~23px 高）的相邻角离得很近：手柄那几个点距 `br` 只有
+           0–6px（被 [12,30] 排除），却距 **`tr` 23–28px（在环带里）** → 会被判成 `tr` 的环区。
+           手柄本来长在框上（拖它是缩放），这一判就会让"拖手柄缩放"变成"旋转"（AM-0014 的
+           便签缩放因此回退过）。和 `grot` 的 `!ghandle` 是同一条口径：手柄优先。 */
+        const onHandle = !!tgt?.closest("[data-handle]");
         if (selRef.current.size === 1) {
           const key = selRef.current.values().next().value as number;
-          const b = key > 0 ? pos.current.get(key) : null;
+          /* AM-0020：便签（负 key）也能转；但**编辑态**不算旋转区（那一层的按下归 textarea） */
+          const editing = key < 0 && !!elOf(key)?.classList.contains("editing");
+          const b = editing || onHandle ? null : rotBoxOf(key);
           if (b) {
             hot =
               rotZoneCorner(
                 b,
                 rotRef.current.get(key) ?? 0,
-                root.getBoundingClientRect(),
+                rr,
                 vp.current,
                 ev.clientX,
                 ev.clientY
               ) != null;
+          }
+        } else if (selRef.current.size > 1) {
+          /* AM-0020：多选/组选区的旋转区 = **选区包围盒**（`bboxOf`，轴对齐、未旋转盒并集）
+             四角外侧的同一环带（`rot=0`）。指针压在节点/组框手柄上时不算 ——
+             旋转过的成员视觉上可能凸出到包围盒之外，压着它必须还是"拖这个节点"。 */
+          const onNode = !!tgt?.closest("[data-img],[data-note],[data-group-handle]");
+          const bb = onNode ? null : bboxOf(selRef.current);
+          if (bb) {
+            hot = rotZoneCorner(bb, 0, rr, vp.current, ev.clientX, ev.clientY) != null;
           }
         }
       }
@@ -3133,6 +3421,34 @@ export function Board() {
       c,
       a0: Math.atan2(cy - c.y, cx - c.x),
       rot0: rotRef.current.get(id) ?? 0,
+    };
+    root.classList.add("dragging-img", "rot-hot");
+  };
+
+  /** 进入**整组旋转**手势（AM-0020）：枢轴 = 选区包围盒（`bboxOf`）的中心；
+   *  记下"起手方位角"，之后由窗口 onMove 接管（每帧只改 `pos`/`rotRef` + 成员 DOM）。
+   *  和 `beginRotate` 一样：只写 ref + 根元素 class，**不 setState**。 */
+  const beginGroupRotate = (e: React.MouseEvent, gbox: Box, members: DragMember[]) => {
+    const root = rootRef.current;
+    const r = root?.getBoundingClientRect();
+    if (!root || !r || !members.length) return;
+    const v = vp.current;
+    const cx = (e.clientX - r.left - v.x) / v.k;
+    const cy = (e.clientY - r.top - v.y) / v.k;
+    const c = centerOf(gbox);
+    /* 成员都要绕**自己的中心**转：`.board-cell` 的 CSS 已经写了 center，便签这一版补上（app.css），
+       这里再给每个成员的内联一把，保证"刚建出来还没进样式表"的那一帧也是对的。 */
+    for (const m of members) if (m.el) m.el.style.transformOrigin = "center";
+    drag.current = {
+      kind: "grot",
+      id: members[0].key,
+      sx: e.clientX,
+      sy: e.clientY,
+      box: gbox,
+      members,
+      mask: 1,
+      c,
+      a0: Math.atan2(cy - c.y, cx - c.x),
     };
     root.classList.add("dragging-img", "rot-hot");
   };
@@ -3307,9 +3623,19 @@ export function Board() {
        组框手柄在 `data-group-handle` 上、命中的是包围盒角，那时 size > 1，走不到这里。 */
     if (e.button === 0 && selRef.current.size === 1) {
       const key = selRef.current.values().next().value as number;
-      const rb = key > 0 ? pos.current.get(key) : null;
       const root = rootRef.current;
       const rr = root?.getBoundingClientRect();
+      /* AM-0020：**便签（负 key）也能转**（以前这里写死 `key > 0`，只有图片能转）；
+         但便签在**编辑态**（textarea 开着）时不算 —— 那一层的按下归输入框，
+         而且编辑态本来就把手柄摘掉了（`.board-note.editing`）。 */
+      const editing = key < 0 && !!elOf(key)?.classList.contains("editing");
+      /* AM-0020 · DEF-1（P0 回退）：**压在手柄上的这一下永远归缩放，不归旋转。**
+         默认单行便签只有 ~23px 高，它的缩放手柄（9×9，偏移 −4px）伸出右下角外侧那几个点
+         距 `br` 只有 0–6px（被 [12,30] 排除），却距 **`tr` 23–28px —— 正好落进环带** →
+         于是"拖手柄改字号"会被判成 `tr` 角的环区、起手旋转（QA 实测 `fs 16→16` +
+         `rotate(-2.6deg)`）。手柄本来就长在框上、拖它就该缩放；图片的手柄虽然因为大
+         从没踩到这条，但同一条口径不差分毫 —— 和 `grot` 的 `!ghandle` 是一回事。 */
+      const rb = editing || handle ? null : rotBoxOf(key);
       if (
         rb &&
         root &&
@@ -3340,7 +3666,7 @@ export function Board() {
         /* 便签的宽高跟着文字走：以 DOM 当前量为准，`pos` 里的可能是上一轮字号留下的 */
         const box =
           k < 0 && el?.offsetWidth ? { ...raw, w: el.offsetWidth, h: el.offsetHeight } : raw;
-        out.push({ key: k, box, el, fs });
+        out.push({ key: k, box, el, fs, rot0: rotRef.current.get(k) ?? 0 });
       }
       return out;
     };
@@ -3363,6 +3689,41 @@ export function Board() {
         rootRef.current?.classList.add("dragging-img");
         e.preventDefault();
         return;
+      }
+    }
+
+    /* ---------------- 组旋转区（AM-0020）：多选/组选区绕包围盒中心转动 ----------------
+       顺序：**拉线 > gsize（上面那段）> grot（这一段）> gmove（下面成员体）> 空白**。
+       · 必须在 gsize **之后**：组框手柄就在包围盒角上，先让"缩放"问一遍（几何上手柄离角
+         6px < `ROT_ZONE_IN`=12 本来就进不了环带，这是顺序上的双保险）；
+       · 必须在成员体**之前**：环带在框**外**，`!cell && !noteEl` 保证"压在任何节点上"
+         都不算组旋转 —— 旋转过的成员视觉上会凸出到未旋转包围盒外，压着它必须是"拖这个节点"；
+       · `!ghandle`：组框手柄那一下归 gsize；
+       · 标注工具开着 / 标注或关联线选中态：不出（互斥口径 AC-5）。 */
+    if (
+      e.button === 0 &&
+      selRef.current.size > 1 &&
+      !cell &&
+      !noteEl &&
+      !ghandle &&
+      annSelRef.current == null &&
+      linkSelRef.current == null
+    ) {
+      const bb = bboxOf(selRef.current);
+      const root = rootRef.current;
+      const rr = root?.getBoundingClientRect();
+      if (
+        bb &&
+        root &&
+        rr &&
+        rotZoneCorner(bb, 0, rr, vp.current, e.clientX, e.clientY) != null
+      ) {
+        const members = buildMembers([...selRef.current]);
+        if (members.length) {
+          e.preventDefault();
+          beginGroupRotate(e, bb, members);
+          return;
+        }
       }
     }
 
@@ -4106,7 +4467,15 @@ export function Board() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [annLayers]);
   /* 选区包围盒：只在"多选 / 选中了组"时显示。拖动中由 `syncSelBox` 直接改 DOM */
-  const selBox = sel.size > 1 ? bboxOf(sel) : null;
+  /* AM-0020：整组旋转**拖动中**组框要冻结在起手位置 —— 旋转中"未旋转盒的并集"会沿轨道
+     漂移、忽大忽小，跟着它走框就在抖（松手时 settle 里 `syncSelBox()` 一次收紧）。
+     平时（含 gmove/gsize）仍按 `bboxOf` 现算，口径一点没变。 */
+  const selBox =
+    sel.size > 1
+      ? drag.current?.kind === "grot"
+        ? drag.current.box
+        : bboxOf(sel)
+      : null;
   /* 底部字体工具条作用的那张便签：正在编辑的那张优先，否则选区里只有一张便签时 */
   const lookNote = (() => {
     if (editId != null) return notes.find((n) => n.nid === editId) ?? null;
@@ -4361,6 +4730,9 @@ export function Board() {
                   key={cn}
                   className="board-handle"
                   data-handle={cn}
+                  /* AM-0020：四角缩放光标随角度转（`handleCursor` 返回 `undefined` 时不写内联
+                     → 回落 CSS 里的 `nwse-resize` / `nesw-resize`，0° 与 AM-0014 逐字相同） */
+                  style={{ cursor: handleCursor(cn, rotRef.current.get(it.id) ?? 0) }}
                   title={t("board.handle_resize")}
                 />
               ))}
@@ -4593,6 +4965,9 @@ export function Board() {
                 fontFamily: fontCss(n.font),
                 color: n.color || undefined,
                 fontWeight: n.bold ? 700 : 400,
+                /* AM-0020：便签也绕自己的中心转（`rotCss` 0° 返回 `undefined` → 不写，
+                   老便签逐像素不变）。`transform-origin: center` 见 app.css `.board-note`。 */
+                transform: rotCss(-n.nid),
               }}
               title={editing ? undefined : t("board.note_tip")}
               onDoubleClick={(e) => {
@@ -4630,7 +5005,14 @@ export function Board() {
               {/* 缩放手柄：编辑时藏起来（用户只要一根光标，不要任何框/角标） */}
               {!editing && (
                 <>
-                  <span className="board-handle" data-handle title={t("board.note_handle")} />
+                  <span
+                    className="board-handle"
+                    data-handle
+                    /* AM-0020：便签这只单手柄 `data-handle` 无值 → `asCorner` 一律回落 `br`
+                       （nwse 基准），光标同样随角度转；0° 不写内联 → 系统 `nwse-resize` */
+                    style={{ cursor: handleCursor("br", rotRef.current.get(-n.nid) ?? 0) }}
+                    title={t("board.note_handle")}
+                  />
                   {/* 拉线点：编辑态一律不露（A4：编辑时只留光标）。
                       `!editing` 与 CSS 里那条 `.board-note.editing .board-linkdot` 是双保险。 */}
                   {SIDES.map((s) => (

@@ -338,6 +338,9 @@ export interface BoardNote {
   vert: boolean;
   /** 所属组（0 = 没打组；同一块板上相同的非零值 = 同一组） */
   grp: number;
+  /** 旋转角（AM-0020）：绕便签盒子中心的度数（正 = 顺时针，CSS `rotate(deg)` 同义）；
+   *  0 = 不旋转。老库补列后读出来就是 0。 */
+  rot: number;
 }
 
 /** 关联线的端点挂在节点的哪条边上（字面量与 core 的 `LinkSide` 一一对应） */
@@ -1211,7 +1214,9 @@ export interface Source {
   boardNotes(board: string): Promise<BoardNote[]>;
   /**
    * 灵感板便签：新建（`nid = null`）或更新一张，返回 nid。
-   * `look = null` 保留原字体外观（含横竖排）
+   * `look = null` 保留原字体外观（含横竖排）。
+   * `rot`（AM-0020）：`undefined / null` = **保留库里原值**（新建的行吃 `DEFAULT 0`），
+   * 只有"旋转落手"才传一个角度过来。
    */
   boardNotePut(
     board: string,
@@ -1229,6 +1234,7 @@ export interface Source {
       /** 竖排（Photoshop 直排文字）：回车往左开新列 */
       vert: boolean;
     } | null,
+    rot?: number | null,
   ): Promise<number>;
   /** 灵感板便签：删一张 */
   boardNoteDel(board: string, nid: number): Promise<number>;

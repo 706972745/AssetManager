@@ -11,6 +11,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { source } from "../data/source";
+import { useEscLayer } from "../lib/escStack";
 import { useT } from "../lib/i18n";
 import type { ResetPlan, ResetScope } from "../types";
 
@@ -59,6 +60,15 @@ export function ResetDialog({ open, onClose, onDone }: ResetDialogProps) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  /* Esc = **只关这个框**（AM-0018 / OBS-1 / AC-2）：「重置分类数据」框叠在设置面板上时，
+     那一下 Esc 由本层消费（`lib/escStack` 的栈顶），设置保持打开、原 section 与滚动位置不变；
+     再按一次 Esc 才轮到设置。等价于点「取消」——**即使确认词已经输入了也不调 `run()`**、
+     不写库、不触发 `onDone`（`run()` 只由「确认重置」按钮触发，且仍需确认词「清空」）。
+     不跟 `busy` 绑：预览还在算时按 Esc 也必须能关，否则表现为"Esc 没反应"。
+     确认词输入框聚焦时按 Esc 也走这里（关框优先）；输入法组合态里的那一下 Esc 由
+     `lib/escStack` 挡掉，不会把「取消候选词」当成关框。 */
+  useEscLayer(open, onClose);
 
   if (!open) return null;
 

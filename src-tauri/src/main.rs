@@ -5146,6 +5146,10 @@ fn am_board_notes(
 ///
 /// `font / fs / color / bold / vert` 传 `null` 表示**保留原样**（只挪位置时用）：
 /// 否则拖动一下就把用户设的字体（和横竖排）冲回默认值。
+///
+/// `rot`（AM-0020）**同样传 `null` = 保留原样**：新建的便签吃 `DEFAULT 0`，
+/// 改字/改外观/拖移/整理都不带它 → 已经转好的角度不会被冲回 0；只有"旋转落手"
+/// 才带一个值过来（角度按 5° 归一等都在 `core::reg::board_note_put` 里做）。
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn am_board_note_put(
@@ -5162,6 +5166,7 @@ fn am_board_note_put(
     color: Option<String>,
     bold: Option<bool>,
     vert: Option<bool>,
+    rot: Option<f64>,
 ) -> Result<i64, String> {
     /* 外观字段要么一起给、要么一起不给：拆开传会让"改了字号但字体被冲掉"
        这种半截状态有机会出现。任何一个缺了就当没给。
@@ -5171,11 +5176,24 @@ fn am_board_note_put(
         (Some(f), Some(s), Some(c), Some(b), Some(v)) => Some((f, s, c, b, v)),
         _ => None,
     };
+    let g = lock(&state);
+    /* 直接调 `reg::board_note_put_ex`（`App.reg` 是 pub 的）：`App::board_note_put` 是
+       9 参薄封装，本轮 allowed_paths 不含 `core/src/lib.rs`，而这条命令只多做一件事
+       —— 把 `rot` 原样透传下去。语义与走封装完全一致（同一条 SQL 分支）。 */
     match look {
-        Some((f, s, c, b, v)) => {
-            lock(&state).board_note_put(&board, nid, x, y, w, h, &text, Some((&f, s, &c, b, v)))
-        }
-        None => lock(&state).board_note_put(&board, nid, x, y, w, h, &text, None),
+        Some((f, s, c, b, v)) => am_core::reg::board_note_put_ex(
+            &g.reg,
+            &board,
+            nid,
+            x,
+            y,
+            w,
+            h,
+            &text,
+            Some((&f, s, &c, b, v)),
+            rot,
+        ),
+        None => am_core::reg::board_note_put_ex(&g.reg, &board, nid, x, y, w, h, &text, None, rot),
     }
 }
 

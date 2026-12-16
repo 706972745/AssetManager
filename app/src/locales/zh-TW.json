@@ -560,7 +560,7 @@
   "settings.tileName": "懸停時顯示檔名",
   "settings.tileNameHint": "關閉後只顯示縮圖與格式徽章——格狀更清爽",
   "settings.autoTags": "顯示自動標籤",
-  "settings.autoTagsHint": "由原始檔的格式／類型／像素／比例／大小推導；關閉後只保留你手動輸入的標籤",
+  "settings.autoTagsHint": "由原始檔的格式／類型／像素／比例／大小推導；關閉後側欄「自動標籤」、篩選選單的「標籤」與詳情都不再顯示它們，只留你手動輸入的標籤與規則標籤（類型／形狀／格式篩選照常可用）",
   "settings.resetDenied": "恢復被拒絕的自動標籤",
   "settings.resetDeniedHint": "對自動標籤按「不再建議」只會存在本機；在這裡全部清除",
   "settings.restore": "恢復",

@@ -560,7 +560,7 @@
   "settings.tileName": "悬停显示文件名",
   "settings.tileNameHint": "关闭后只显示缩略图与格式徽标，界面更干净",
   "settings.autoTags": "显示自动标签",
-  "settings.autoTagsHint": "按原始文件的格式 / 类型 / 像素 / 比例 / 体积推导；关掉后详情只留你手打的标签",
+  "settings.autoTagsHint": "按原始文件的格式 / 类型 / 像素 / 比例 / 体积推导；关掉后侧栏「自动标签」、筛选菜单的「标签」与详情都不再显示它们，只留你手打的标签与规则标签（类型 / 形状 / 格式筛选照常可用）",
   "settings.resetDenied": "恢复被否决的自动标签",
   "settings.resetDeniedHint": "在自动标签上右键「不再建议」只记在本机，这里一次性清空",
   "settings.restore": "恢复",

@@ -573,7 +573,7 @@
   "settings.tileName": "Afficher les noms de fichiers au survol",
   "settings.tileNameHint": "Désactivé, seules la vignette et le badge de format s'affichent — une grille plus épurée",
   "settings.autoTags": "Afficher les étiquettes automatiques",
-  "settings.autoTagsHint": "Déduites du format / type / pixels / ratio / taille du fichier original ; désactivez pour ne garder que vos étiquettes",
+  "settings.autoTagsHint": "Déduites du format / type / pixels / ratio / taille du fichier original ; désactivées, elles disparaissent de la barre latérale (Étiquettes automatiques), du menu Filtrer (Étiquettes) et du détail — il ne reste que vos étiquettes saisies et vos propres étiquettes automatiques à règle (Filtrer : type / forme / format fonctionnent toujours)",
   "settings.resetDenied": "Restaurer les étiquettes automatiques refusées",
   "settings.resetDeniedHint": "« Ne pas suggérer » sur une étiquette automatique n'est stocké qu'en local ; effacez-les toutes ici",
   "settings.restore": "Restaurer",

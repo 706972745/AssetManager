@@ -560,7 +560,7 @@
   "settings.tileName": "Show file names on hover",
   "settings.tileNameHint": "When off, only the thumbnail and format badge show — a cleaner grid",
   "settings.autoTags": "Show auto tags",
-  "settings.autoTagsHint": "Derived from the original file's format / type / pixels / ratio / size; turn it off to keep only tags you typed",
+  "settings.autoTagsHint": "Derived from the original file's format / type / pixels / ratio / size; when off, they are hidden in the sidebar's Auto tags, the filter menu's Tags and the detail panel — only tags you typed and your own rule-based auto tags remain (Filter: Type / Shape / Format keep working)",
   "settings.resetDenied": "Restore rejected auto tags",
   "settings.resetDeniedHint": "“Don't suggest” on an auto tag is only stored locally; clear them all here",
   "settings.restore": "Restore",

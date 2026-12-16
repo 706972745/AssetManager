@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useEscLayer } from "../lib/escStack";
 import { accelOf } from "../lib/hotkeys";
 import { useT } from "../lib/i18n";
 
@@ -22,12 +23,19 @@ export function HotkeyField({
   const [rec, setRec] = useState(false);
   const box = useRef<HTMLButtonElement>(null);
 
+  /* 录制态作为一层入栈（AM-0018 / OBS-1 / AC-5）：它比设置面板晚入栈，所以按 Esc 时
+     是它先吃到 —— **只取消录制**（恢复原键位、不调 `onChange` → 不写 localStorage、
+     不调 `hotkeysSet`），设置保持打开；再按一次 Esc 才轮到设置。 */
+  useEscLayer(rec, () => setRec(false));
+
   useEffect(() => {
     if (!rec) return;
     const onKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
       if (e.key === "Escape") {
+        /* 本地兜底：正常情况下这一下 Esc 已被 `lib/escStack` 的栈顶拿走（本监听根本不会
+           被调到）。留一份是为了「监听注册顺序」极端情况下仍然只退出录制、不吃别的。 */
         setRec(false);
         return;
       }

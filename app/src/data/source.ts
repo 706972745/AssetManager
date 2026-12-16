@@ -348,7 +348,7 @@ export const tauriSource: Source = {
   boardRotPut: (board, rows) => invoke!<number>("am_board_rot_put", { board, rows }),
   boardNotes: (board) => invoke!<BoardNote[]>("am_board_notes", { board }),
   /** 便签落库。`look` 传 null = 只挪位置，保留库里原有字体外观 */
-  boardNotePut: (board, nid, x, y, w, h, text, look) =>
+  boardNotePut: (board, nid, x, y, w, h, text, look, rot) =>
     invoke!<number>("am_board_note_put", {
       board,
       nid,
@@ -362,6 +362,10 @@ export const tauriSource: Source = {
       color: look ? look.color : null,
       bold: look ? look.bold : null,
       vert: look ? look.vert : null,
+      /* AM-0020：必须**显式给 null**（`rot ?? null`）—— `undefined` 在 IPC 序列化里
+         会被整条丢掉，Rust 侧就成了"缺参数"而不是 `None`（同本文件 `boardLinkPut` 的坑）。
+         `null` = 保留库里原值（新建的行吃 DEFAULT 0）。 */
+      rot: rot ?? null,
     }),
   boardNoteDel: (board, nid) => invoke!<number>("am_board_note_del", { board, nid }),
   boardLinks: (board) => invoke!<BoardLink[]>("am_board_links", { board }),

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { HotkeyField } from "./HotkeyField";
 import { hotkeyBindings, loadHotkeys, saveHotkeys, type HotkeySet } from "../lib/hotkeys";
+import { useEscLayer } from "../lib/escStack";
 import { fmtCount, fmtSize, MAIN_BORDER_DEFAULT, MAIN_BORDER_NONE, type Prefs, type Source, type WarmProgress } from "../types";
 import { Icon } from "./ui";
 import { DataFolderCard } from "./DataFolderCard";
@@ -370,22 +371,25 @@ export function Settings({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  /* Esc 关闭；「应用 / 关闭」都走这里之前的手动调用 */
-  useEffect(() => {
-    if (!open) return;
-    const h = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        // 两个监听都挂在 window 上：stopPropagation 只挡「传播到别的节点」，
-        // 挡不住同一节点上后注册的冒泡监听（App 的全局快捷键）。必须 immediate，
-        // 否则一次 Esc 会既关设置、又把详情面板也收掉。
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", h, true);
-    return () => window.removeEventListener("keydown", h, true);
-  }, [open, onClose]);
+  /* Esc：**只关最上层**（AM-0018 / OBS-1）。
+     以前这里无条件 `preventDefault + stopImmediatePropagation + onClose`，不看上面还叠着谁
+     —— 于是「清理无主占位 / 重置分类数据」的确认框孤悬屏上、再按 Esc 也关不掉。
+     现在设置自己也只是 `lib/escStack` 里的一层：比它晚入栈的叠层（维护框 / 选库选择器 /
+     语言下拉 / 快捷键录制 / 一句话确认框）才是那一下 Esc 的第一顺位；**只要上面还有层，
+     这一下就轮不到设置**（`isTop()` 为假直接返回），设置保持打开、原 section 与滚动位置不变。
+     没有叠层时行为与从前完全一致：一次 Esc 关设置。
+     另：`onClose` 是 App 每次渲染新造的箭头函数，`useEscLayer` 走 latest-ref，
+     不会因为重渲而重新入栈（重新入栈会把设置顶到栈顶，栈序就乱了）。 */
+  const escLayer = useEscLayer(open, () => {
+    if (!escLayer.isTop()) return;
+    onClose();
+  });
+
+  /* 设置里的「选择要导出的库」选择器（`libPick`，下面 `.dlg-scrim` 那一块）也入栈：
+     Esc 只关它 —— 等价于点「取消」：不选库、不发起导出、无 toast / 无新文件；
+     设置面板保持打开在同一位置。`open &&` 是为了「设置已经关了、选择器状态还没清」
+     这种边角情况不会在栈里留一个看不见的层（否则 Esc 会被它白吃一次）。 */
+  useEscLayer(open && libPick !== null, () => setLibPick(null));
 
   useEffect(() => {
     bodyRef.current?.scrollTo({ top: 0 });

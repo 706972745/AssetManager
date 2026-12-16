@@ -573,7 +573,7 @@
   "settings.tileName": "Mostrar nombres de archivo al pasar el cursor",
   "settings.tileNameHint": "Si está desactivado, solo se ven la miniatura y la insignia de formato: una cuadrícula más limpia",
   "settings.autoTags": "Mostrar etiquetas automáticas",
-  "settings.autoTagsHint": "Derivadas del formato / tipo / píxeles / proporción / tamaño del archivo original; desactívalo para conservar solo las etiquetas que escribas",
+  "settings.autoTagsHint": "Derivadas del formato / tipo / píxeles / proporción / tamaño del archivo original; al desactivarlas se ocultan en la barra lateral (Etiquetas automáticas), en el menú de filtros (Etiquetas) y en el detalle — solo quedan las etiquetas que escribas y tus propias etiquetas automáticas por regla (Filtrar: tipo / forma / formato siguen funcionando)",
   "settings.resetDenied": "Restaurar etiquetas automáticas rechazadas",
   "settings.resetDeniedHint": "«No sugerir» en una etiqueta automática solo se guarda en local; bórralas todas aquí",
   "settings.restore": "Restaurar",

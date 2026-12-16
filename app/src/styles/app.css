@@ -6313,6 +6313,10 @@ body.board-body #root {
   -webkit-user-select: none;
   /* 选中/悬停只是给文字底下垫一层淡色，**不画框** —— 画框就会出现"大框套一行字" */
   transition: background-color var(--t-quick) var(--ease-std);
+  /* AM-0020：便签也能旋转（绕**盒子中心**）。CSS `rotate()` 的默认原点在**左上角**，
+     不写这一条就会绕错点转。和 `.board-cell` 同一个口径；不写 `transition: transform`
+     —— 拖动中每帧都在改 transform，带过渡就是"果冻"手感（参考 pitfalls 里那条）。 */
+  transform-origin: center;
 }
 .board-note:hover {
   background: rgba(255, 255, 255, 0.06);

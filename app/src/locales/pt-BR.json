@@ -572,7 +572,7 @@
   "settings.tileName": "Mostrar nomes de arquivo ao passar o mouse",
   "settings.tileNameHint": "Quando desligado, só a miniatura e o selo de formato aparecem — uma grade mais limpa",
   "settings.autoTags": "Mostrar tags automáticas",
-  "settings.autoTagsHint": "Derivadas do formato / tipo / pixels / proporção / tamanho do arquivo original; desligue para manter apenas as tags que você digitou",
+  "settings.autoTagsHint": "Derivadas do formato / tipo / pixels / proporção / tamanho do arquivo original; desligadas, elas somem da barra lateral (Tags automáticas), do menu Filtrar (Tags) e dos detalhes — restam apenas as tags que você digitou e suas próprias tags automáticas por regra (Filtrar: tipo / forma / formato continuam funcionando)",
   "settings.resetDenied": "Restaurar tags automáticas rejeitadas",
   "settings.resetDeniedHint": "“Não sugerir” em uma tag automática fica salvo só localmente; limpe todas aqui",
   "settings.restore": "Restaurar",
