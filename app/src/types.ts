@@ -72,6 +72,15 @@ export interface Query {
   color?: string | null;
   /** 评分下限（1–5）：只列 n 星及以上；空 = 不筛 */
   minRating?: number | null;
+  /**
+   * **内置自动标签**筛选（AM-0015）：`fmt:jpg` / `kind:image` / `place:4k` /
+   * `orient:landscape` / `size:md`。空 = 不筛。
+   *
+   * 它**不是**分类（不进 `shelves`、不建手工标签）：后端拿 `autotag::parse_filter`
+   * 翻成列条件直接在 SQL 里筛，所以跨库、能排序、能和搜索/颜色/评分叠加。
+   * 认不出来的写法后端给空结果（不是"不筛"）。
+   */
+  autoTag?: string | null;
 }
 
 
@@ -352,6 +361,11 @@ export interface BoardLink {
   bKey: number;
   bSide: LinkSide;
   bT: number | null;
+  /**
+   * 线色（AM-0014）：`""` = 默认（`var(--accent)`）；`"#rrggbb"` = 用户自选。
+   * 只影响描边与箭头；`--link-hot-*` 反向入边高亮仍然优先覆盖它（见 Board.tsx 渲染）。
+   */
+  color: string;
 }
 
 /** 灵感板上的一层标注（截图工具条画上去的那一笔）。
@@ -844,6 +858,28 @@ export interface Source {
    */
   setCurrentLib(path: string): Promise<boolean>;
   children(parent: number | null): Promise<DirNode[]>;
+  /**
+   * **内置默认自动标签** + 使用数（AM-0015）：`fmt:` / `kind:` / `place:` / `orient:` /
+   * `size:` 五个维度，**跨库相加**（点开它也是跨库筛，数字必须对得上）。
+   *
+   * 与 `shelfTagTree` 里的 `kind='rule'` 用户规则 shelf 是**两套东西**：
+   * 内置的不写库、不进 `shelves`，随时按素材列重算；计数为 0 的桶不返回。
+   */
+  autoTags(): Promise<TagCount[]>;
+  /**
+   * 某个素材的自动标签推导（AM-0015）：`autotag::derive` + 「手工优先」。
+   *
+   * `manual` = 这个素材已有的手工标签 —— 同一维度手打过任意值，该维度的自动值让位。
+   * 带 `reason`（"凭什么"），详情面板悬停要看。
+   */
+  autoTagsFor(a: Asset, manual: string[]): Promise<AutoTag[]>;
+  /**
+   * 按目录 id 取一个节点（AM-0017）。行不在了（外部删了这个文件夹）→ `null`。
+   *
+   * 只用来回答一个问题：「我当前选中的那个目录还在不在？」——
+   * 不在了就回退到父目录 / 库根，别让列表对着一个已经不存在的目录发查询。
+   */
+  dirNode(id: number): Promise<DirNode | null>;
   list(q: Query): Promise<Asset[]>;
   total(): Promise<number>;
   thumb(a: Asset, px: number): string;
@@ -1142,8 +1178,8 @@ export interface Source {
    * 文件名带年月日；超过单包上限自动分片。`path` 用来定位库，取消 = null。
    */
   exportLibraryZip(path?: string | null): Promise<LibraryZipOut | null>;
-  /** 灵感板摆位：读上次摆的位置/尺寸/组（`[gid,x,y,w,h,grp]`）。读不到就空 */
-  boardLayout(board: string): Promise<[number, number, number, number, number, number][]>;
+  /** 灵感板摆位：读上次摆的位置/尺寸/组/**旋转角**（`[gid,x,y,w,h,grp,rot]`）。读不到就空 */
+  boardLayout(board: string): Promise<[number, number, number, number, number, number, number][]>;
   /**
    * 往板上**拖文件进来**：只收已入库的（不在库里的如实报原因，不静默丢）。
    * 返回 `[能上板的条目, 不能上板的原因]`
@@ -1154,6 +1190,11 @@ export interface Source {
     board: string,
     rows: [number, number, number, number, number][],
   ): Promise<number>;
+  /**
+   * 灵感板旋转角（AM-0014）：`rows = [[gid, rot_deg], …]`，只写 `board_items.rot`。
+   * 只更新已摆位的行（返回受影响行数）—— **不改 x/y/w/h**（绕盒子中心转）。
+   */
+  boardRotPut(board: string, rows: [number, number][]): Promise<number>;
   /** 灵感板便签：读这块板上所有文字注释（含字体外观与组号） */
   boardNotes(board: string): Promise<BoardNote[]>;
   /**
@@ -1198,6 +1239,11 @@ export interface Source {
   ): Promise<number>;
   /** 灵感板关联线：删一条 */
   boardLinkDel(board: string, lid: number): Promise<number>;
+  /**
+   * 灵感板关联线：改颜色（AM-0014）。`color = ""` 恢复默认（`var(--accent)`），
+   * 否则必须 `#rrggbb`（非法值后端拒绝 → Promise reject，调用方要回滚）。
+   */
+  boardLinkColor(board: string, lid: number, color: string): Promise<number>;
   /** 灵感板打组 / 解组：`grp = -1` 新建（后端发号并返回），`0` 解组 */
   boardGroup(board: string, keys: number[], grp: number): Promise<number>;
   /** 本机已安装的字体族名（灵感板文本框的字体下拉） */

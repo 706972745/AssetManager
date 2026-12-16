@@ -22,20 +22,23 @@ export function installScrollHot(): () => void {
   let lastY = 0;
   /** 指针已经离开窗口（或窗口失焦）：停止一切计算，直到下次真的进来 */
   let idle = false;
-  /* P1-6：`overflowY` 几乎不变，按元素缓存判定结果 —— 以前每一帧对祖先链上每个节点
-     都调一次 `getComputedStyle`（强制样式解析），这是鼠标移动时的固定开销。
+  /* P1-6：按元素缓存判定结果 —— 以前每一帧对祖先链上每个节点都调一次
+     `getComputedStyle`（强制样式解析），这是鼠标移动时的固定开销。
+     只缓存正结果（可滚）：不可滚的容器会在内容变多 / 切页签 / 设置页换分类后变成可滚，
+     若把 false 也缓存住，热区就会一直失效到下次窗口 resize；而 `pick` 只在指针已经贴近
+     某个元素右缘时才查它，负结果每帧只重算 1–2 个元素，不会退化成整条祖先链都读样式。
      窗口尺寸变化会让「能不能滚」变，那时整体作废（WeakMap 没有 clear）。 */
   let cache = new WeakMap<HTMLElement, boolean>();
 
   const scrollsY = (el: HTMLElement): boolean => {
     const hit = cache.get(el);
-    if (hit !== undefined) return hit;
+    if (hit === true) return true;
     let ok = false;
     if (el.scrollHeight - el.clientHeight > 1) {
       const oy = getComputedStyle(el).overflowY;
       ok = oy === "auto" || oy === "scroll" || oy === "overlay";
+      if (ok) cache.set(el, true);
     }
-    cache.set(el, ok);
     return ok;
   };
 

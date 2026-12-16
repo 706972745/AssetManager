@@ -443,7 +443,7 @@ export function AssetView({
      内层四周有 14/16px 的内距，从那条缝起手是很自然的动作，
      挂在内层会让「从边距拖」完全没反应（2026-11-16 实测踩到）。 */
   return (
-    <div className="viewport scroll-hot" ref={scrollRef} onScroll={onScroll} onMouseDown={onBlankDown}>
+    <div className="viewport" ref={scrollRef} onScroll={onScroll} onMouseDown={onBlankDown}>
       {items.length === 0 ? (
         <Empty
           onImport={onImport}

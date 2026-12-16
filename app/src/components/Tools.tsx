@@ -256,7 +256,7 @@ export function Tools({
               </button>
             </header>
 
-            <div className="tool-body scroll-hot">
+            <div className="tool-body">
               {cur === "dupes" && (
                 <>
                   <div className="tool-bar">

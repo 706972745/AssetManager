@@ -216,7 +216,7 @@ export function TrashDetail({
   const t = useT();
   return (
     <aside className="detail trash-detail" style={{ width: 348 }} aria-label={t("trash.detailAria")}>
-      <div className="detail-inner scroll-hot">
+      <div className="detail-inner">
         <header className="detail-head">
           <span className="detail-badge mono">{extOf(entry.name)}</span>
           <span className="detail-title" title={entry.name}>

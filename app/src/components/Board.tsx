@@ -291,6 +291,227 @@ function layout(sizes: { w: number; h: number }[]): { boxes: Box[]; width: numbe
   };
 }
 
+/* ================================================================================
+   AM-0014：图片的四角等比缩放 + 旋转（纯函数；拖动中每帧都调，必须只吃普通对象）
+   ================================================================================
+
+   几何口径（**一条，全文件共用**）：
+   · 盒子的 `x/y/w/h` 永远是**未旋转**的轴对齐盒（左上角 + 宽高）；`rot` 是**绕盒子中心**的角度
+     （度；屏幕坐标：正 = 顺时针，与 CSS `rotate(deg)` 完全同义）。
+   · 世界（画布）坐标：中心 `C = (x + w/2, y + h/2)`；
+     相对中心的局部点 `(lx, ly)` 的世界位置 = `C + R(θ)·(lx, ly)`。
+   · 四角手柄 `tl/tr/br/bl`：拖哪一角，**对角是锚点**（它的世界坐标不许动），
+     位移投到**旋转后的局部轴**上取主导轴 → 等比系数 `k`（宽高比不变）。
+   · 旋转不改 `x/y/w/h`：只改 `rot`（绕中心转，所以盒子在的地方没变）。 */
+
+/** 四个角（同时也是 `data-handle` 的取值）。顺序固定：左上 / 右上 / 右下 / 左下 */
+type Corner = "tl" | "tr" | "br" | "bl";
+const CORNERS: Corner[] = ["tl", "tr", "br", "bl"];
+
+/** `data-handle` 的值 → 角（**缺省/不认识一律 br**：老 DOM、便签那只单手柄都是右下角语义） */
+function asCorner(v: string | undefined): Corner {
+  return v === "tl" || v === "tr" || v === "bl" ? v : "br";
+}
+
+/** 世界向量 → 旋转后的局部向量：`R(-θ)·(dx, dy)`（θ 用度） */
+function toLocal(dx: number, dy: number, deg: number): { x: number; y: number } {
+  const r = (deg * Math.PI) / 180;
+  const c = Math.cos(r);
+  const s = Math.sin(r);
+  return { x: dx * c + dy * s, y: -dx * s + dy * c };
+}
+
+/** 局部向量 → 世界向量：`R(θ)·(lx, ly)`（θ 用度） */
+function toWorld(lx: number, ly: number, deg: number): { x: number; y: number } {
+  const r = (deg * Math.PI) / 180;
+  const c = Math.cos(r);
+  const s = Math.sin(r);
+  return { x: lx * c - ly * s, y: lx * s + ly * c };
+}
+
+/**
+ * 拖某个角做**等比**缩放，返回新的未旋转盒（`x/y/w/h`）。`dx/dy` 是画布单位的拖拽位移。
+ *
+ * 推导（旋转局部系，θ = `rot` 度）：
+ *   ① `sx = 角含 "l" ? -1 : +1`、`sy = 角含 "t" ? -1 : +1` —— 被拖角相对中心的局部方向。
+ *   ② 锚点 A（**对角**，世界坐标固定）：`A = C0 + R(θ)·(-sx·w0/2, -sy·h0/2)`。
+ *   ③ 位移 → 局部：`dLocal = R(-θ)·(dx, dy)`。
+ *      `kx = (w0 + sx·dLocal.x) / w0`，`ky = (h0 + sy·dLocal.y) / h0`；
+ *      取位移主导轴 `k = |dLocal.x| > |dLocal.y| ? kx : ky`（**等比**：另一轴按同一个 k 缩）。
+ *   ④ `k` 夹到 `[MIN_W / w0, MAX_W / w0]`（沿用既有最小/最大宽，不放宽也不收紧）。
+ *   ⑤ 新中心：`C' = A + R(θ)·(sx·w/2, sy·h/2)`（从锚点出发，沿被拖角方向走新半条对角线）。
+ *   ⑥ `x = C'.x - w/2`、`y = C'.y - h/2`（`x/y` 是**未旋转盒**的左上角）。
+ *
+ * θ = 0 时逐项退化：A = 对角，k 由被拖方向决定，C' 就是"从锚点把新尺寸摊开" ——
+ * 与 AM-0014 之前"只能拖右下角"的手感逐像素一致（`br` 时 `kx = (w0+dx)/w0`）。
+ */
+function scaleFromCorner(box: Box, rot: number, corner: Corner, dx: number, dy: number): Box {
+  const w0 = Math.max(1e-6, box.w);
+  const h0 = Math.max(1e-6, box.h);
+  const sx = corner.includes("l") ? -1 : 1;
+  const sy = corner.includes("t") ? -1 : 1;
+  const c0 = { x: box.x + w0 / 2, y: box.y + h0 / 2 };
+  const off = toWorld((-sx * w0) / 2, (-sy * h0) / 2, rot);
+  const a = { x: c0.x + off.x, y: c0.y + off.y };
+  const dl = toLocal(dx, dy, rot);
+  const kx = (w0 + sx * dl.x) / w0;
+  const ky = (h0 + sy * dl.y) / h0;
+  const kRaw = Math.abs(dl.x) > Math.abs(dl.y) ? kx : ky;
+  const k = Math.min(MAX_W / w0, Math.max(MIN_W / w0, kRaw));
+  const w = w0 * k;
+  const h = h0 * k;
+  const back = toWorld((sx * w) / 2, (sy * h) / 2, rot);
+  const c = { x: a.x + back.x, y: a.y + back.y };
+  return { x: c.x - w / 2, y: c.y - h / 2, w, h };
+}
+
+/** 旋转区（"四角外侧的环形带"）的屏幕像素带宽。**屏幕像素**而不是画布单位：
+ *  缩放画布时手感带宽必须一样（画布单位会跟着放大/缩小，缩到 20% 就变成点不中）。 */
+const ROT_ZONE_IN = 12;
+const ROT_ZONE_OUT = 30;
+
+/**
+ * 屏幕上 `(px, py)` 是不是落在某张（可旋转的）图片的**四角外侧旋转区**里。
+ * 是 → 返回最近的那个角；不是 → `null`。
+ *
+ * 判据（全部在屏幕像素里量，见 `ROT_ZONE_IN`）：
+ *  ① 点在**旋转后的矩形内**不算（图内是拖图 / 点选的手势地盘）；
+ *  ② 到四个**旋转后的角点**的屏幕距离 ∈ `[ROT_ZONE_IN, ROT_ZONE_OUT]`，取最近的那个角。
+ *
+ * 为什么按角算而不是"沿法线外扩一圈"：旋转手势在角**外侧**（Adobe AI 的同款位置），
+ * 四角各有一块环形带，用户从哪个角起手都行；贴边中点外侧留给"拉线点 / 侧边"。
+ */
+function rotZoneCorner(
+  box: Box,
+  rotDeg: number,
+  rootRect: { left: number; top: number },
+  v: { x: number; y: number; k: number },
+  px: number,
+  py: number,
+): Corner | null {
+  const k = v.k > 0 && Number.isFinite(v.k) ? v.k : 1;
+  const hx = box.w / 2;
+  const hy = box.h / 2;
+  const c = { x: box.x + hx, y: box.y + hy };
+  /* 指针 → 画布坐标 → 旋转局部系（相对中心） */
+  const p = { x: (px - rootRect.left - v.x) / k, y: (py - rootRect.top - v.y) / k };
+  const local = toLocal(p.x - c.x, p.y - c.y, rotDeg);
+  /* ① 落在（旋转后的）框里 → 不是旋转区 */
+  if (local.x >= -hx && local.x <= hx && local.y >= -hy && local.y <= hy) return null;
+  /* ② 到四个角点的**屏幕**距离 */
+  let best: Corner | null = null;
+  let bestD = Infinity;
+  for (const cn of CORNERS) {
+    const w = toWorld(cn.includes("l") ? -hx : hx, cn.includes("t") ? -hy : hy, rotDeg);
+    const qx = rootRect.left + v.x + (c.x + w.x) * k;
+    const qy = rootRect.top + v.y + (c.y + w.y) * k;
+    const d = Math.hypot(px - qx, py - qy);
+    if (d >= ROT_ZONE_IN && d <= ROT_ZONE_OUT && d < bestD) {
+      bestD = d;
+      best = cn;
+    }
+  }
+  return best;
+}
+
+/**
+ * 一键整理的**排序**（AM-0014：整理要考虑关联线）。纯函数，确定性。
+ *
+ * 入参 `keys` 是按**当前阅读序**（从上到下、从左到右）排好的节点 key（图 = gid 正 / 便签 = -nid），
+ * `links` 是本板所有关联线（只看两端 key，不看颜色/锚点）。
+ *
+ * 算法：
+ *   ① 以 `keys` 里的位置为下标建无向图；**两端都得在 `keys` 里**的边才算（悬空线忽略）；
+ *   ② 求连通分量，分量按「成员里最小的 baseline 下标」升序排；
+ *   ③ 分量内从 baseline 最小那个节点起 BFS，邻居按 baseline 下标升序入队 → 该分量的输出顺序；
+ *   ④ 分量拼起来。
+ *
+ * 为什么这样：相连的节点在最终顺序里**连续**（不会被无关素材插到中间），交给瀑布流 `layout`
+ * 之后它们就会落在相邻/同列的位置，线不会被拉成跨整块板的长线。
+ * 没有连线时每个分量都是单点、按 baseline 下标排 → 输出与输入**逐项相同**（老整理行为不变）。
+ */
+function tidyOrder(keys: number[], links: BoardLink[]): number[] {
+  const n = keys.length;
+  if (n === 0) return [];
+  const at = new Map<number, number>();
+  keys.forEach((k, i) => at.set(k, i));
+  const adj: number[][] = Array.from({ length: n }, () => []);
+  for (const L of links) {
+    const a = at.get(L.aKey);
+    const b = at.get(L.bKey);
+    if (a == null || b == null || a === b) continue;
+    adj[a].push(b);
+    adj[b].push(a);
+  }
+  for (const nb of adj) nb.sort((x, y) => x - y);
+
+  /* 连通分量（普通 DFS；分量的成员顺序不参与排序，只用成员集合与最小下标） */
+  const seen = new Array<boolean>(n).fill(false);
+  const comps: number[][] = [];
+  for (let s = 0; s < n; s++) {
+    if (seen[s]) continue;
+    const comp: number[] = [];
+    const stack = [s];
+    seen[s] = true;
+    while (stack.length) {
+      const vtx = stack.pop() as number;
+      comp.push(vtx);
+      for (const w of adj[vtx]) {
+        if (!seen[w]) {
+          seen[w] = true;
+          stack.push(w);
+        }
+      }
+    }
+    comps.push(comp);
+  }
+  comps.sort((a, b) => Math.min(...a) - Math.min(...b));
+
+  const out: number[] = [];
+  for (const comp of comps) {
+    const start = Math.min(...comp);
+    const inComp = new Set(comp);
+    const vis = new Set<number>([start]);
+    const q: number[] = [start];
+    for (let h = 0; h < q.length; h++) {
+      const vtx = q[h];
+      out.push(keys[vtx]);
+      for (const w of adj[vtx]) {
+        if (inComp.has(w) && !vis.has(w)) {
+          vis.add(w);
+          q.push(w);
+        }
+      }
+    }
+    /* 防御：BFS 本该覆盖整个连通分量。真漏了（数据异常）就按下标补在末尾 —— 绝不丢节点 */
+    if (q.length !== comp.length) {
+      for (const vtx of [...comp].sort((x, y) => x - y)) {
+        if (!vis.has(vtx)) {
+          vis.add(vtx);
+          out.push(keys[vtx]);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** 关联线的预设色板（AM-0014）：第一项 `""` = 默认强调色（色块用 CSS 变量显示，不写死值）。
+ *  其余为 `#rrggbb`（后端 `board_link_color` 只收这一种写法）。
+ *  挑的是深色板底 + 浅色主题都能分辨、且与 `--link-hot-*` 那 6 个反向高亮色明显不同的颜色。 */
+const LINK_PALETTE: { value: string; css: string }[] = [
+  { value: "", css: "var(--accent)" },
+  { value: "#A78BFA", css: "#A78BFA" },
+  { value: "#5B8CFF", css: "#5B8CFF" },
+  { value: "#2EC4B6", css: "#2EC4B6" },
+  { value: "#5FD37A", css: "#5FD37A" },
+  { value: "#FFC93C", css: "#FFC93C" },
+  { value: "#FF8F5A", css: "#FF8F5A" },
+  { value: "#FF6B6B", css: "#FF6B6B" },
+  { value: "#E879F9", css: "#E879F9" },
+  { value: "#9A9A94", css: "#9A9A94" },
+];
+
 export function Board() {
   const t = useT();
   const boot = useMemo(bootData, []);
@@ -348,6 +569,14 @@ export function Board() {
   const canvasRef = useRef<HTMLDivElement>(null);
   /** 每张图当前的位置与尺寸（画布坐标）。拖动时只改这张的 DOM，松手才写回这里 */
   const pos = useRef<Map<number, Box>>(new Map());
+  /** 每张图的旋转角（度，绕盒子中心；AM-0014）。**不进 React state**：
+   *  旋转手势每帧改它 + 直接改那一张的 `style.transform`，拖动中零 re-render。
+   *  缺省（不在表里）= 0 = 不旋转；键是图片 gid（便签不旋转，没有条目）。 */
+  const rotRef = useRef<Map<number, number>>(new Map());
+  /** 已经**落库**的旋转角（`gid → rot`；AM-0014）。
+   *  只在"角度真的变了"的时候才发 `am_board_rot_put`：每次拖图/缩放都白写一次 IPC 没必要。
+   *  也正因为有它，"从 45° 转回 0°"才写得下去 —— 只看 `if (rot)` 会把 0 当成"不用写"漏掉。 */
+  const rotSaved = useRef<Map<number, number>>(new Map());
   const vp = useRef({ x: 0, y: 0, k: 1 });
   const [zoom, setZoom] = useState(1);
   const [vis, setVis] = useState<Set<number>>(new Set());
@@ -643,7 +872,11 @@ export function Board() {
         const realLid = await source.boardLinkPut(board, lid, aKey, aSide, aT, bKey, bSide, bT);
         const next =
           lid == null
-            ? [...linksRef.current, { lid: realLid, aKey, aSide, aT, bKey, bSide, bT }]
+            ? [
+                ...linksRef.current,
+                /* AM-0014：新线默认 `color: ""`（= 默认强调色），与库里那列的 `DEFAULT ''` 同口径 */
+                { lid: realLid, aKey, aSide, aT, bKey, bSide, bT, color: "" },
+              ]
             : linksRef.current.map((L) =>
                 L.lid === lid ? { ...L, aKey, aSide, aT, bKey, bSide, bT } : L
               );
@@ -705,6 +938,34 @@ export function Board() {
       }
     },
     [boot?.board, pushUndo]
+  );
+
+  /** 给一条关联线改颜色（AM-0014）：`color = ""` 恢复默认（`var(--accent)`）。
+   *
+   *  乐观更新 + 失败回滚（和顶栏 `toggleTop` 同一套）：先改 `linksRef` / state →
+   *  线**立刻**变色（颜色是纯视觉属性，没有几何依赖，不会牵动别的线）；
+   *  后端 `am_board_link_color` 失败（非法色 / 板已关）就只把**这一条**写回旧色并报错。
+   *  为什么乐观：点一下色块就期待马上看到颜色；等一次 IPC 往返才变色像卡了一下。
+   *  回滚是"按 lid 写回 prev.color"而不是整表快照还原 —— 期间的其它改动不会被吃掉。 */
+  const setLinkColor = useCallback(
+    (lid: number, color: string) => {
+      const prev = linksRef.current.find((L) => L.lid === lid);
+      if (!prev || prev.color === color) return;
+      const next = linksRef.current.map((L) => (L.lid === lid ? { ...L, color } : L));
+      linksRef.current = next;
+      setLinks(next);
+      const board = boot?.board;
+      if (!board) return;
+      void source.boardLinkColor(board, lid, color).catch((e) => {
+        const back = linksRef.current.map((L) =>
+          L.lid === lid ? { ...L, color: prev.color } : L
+        );
+        linksRef.current = back;
+        setLinks(back);
+        setHint({ text: String(e), bad: true });
+      });
+    },
+    [boot?.board]
   );
 
   /** 选中/取消选中一条线。
@@ -1419,7 +1680,9 @@ export function Board() {
     }
     let alive = true;
     void Promise.all([
-      source.boardLayout(board).catch(() => [] as [number, number, number, number, number, number][]),
+      source.boardLayout(board).catch(
+        () => [] as [number, number, number, number, number, number, number][],
+      ),
       source.boardNotes(board).catch(() => [] as BoardNote[]),
       /* 标注读不回来（老注册库没有这张表 / JSON 坏了）就当这块板没有标注：
          一层坏数据不该让整块板打不开 */
@@ -1429,8 +1692,14 @@ export function Board() {
     ]).then(([rows, ns, anns, lns]) => {
       if (!alive) return;
       const groups = new Map<number, number>();
-      for (const [g, x, y, w, h, grp] of rows) {
+      /* AM-0014：第 7 位是 `rot`（绕盒子中心的旋转角，度；老库补出来的 0 = 不旋转）。
+         读回来的角度**原样放进 `rotRef`**（不写 0 条目：`rotRef` 里没有 = 0）；
+         下面那次 `setItems([...old])` 会触发一次重渲染，渲染里按 `rot` 才写 `transform`。 */
+      for (const [g, x, y, w, h, grp, rot] of rows) {
         pos.current.set(g, { x, y, w, h });
+        if (rot) rotRef.current.set(g, rot);
+        /* 读回来的就是"库里当前的值"：记进 `rotSaved`，没转过的图之后拖一下也不必白写 rot */
+        rotSaved.current.set(g, rot);
         if (grp) groups.set(g, grp);
       }
       /* 便签的坐标进同一个 `pos`，key 用 `-nid`：图片 id 是正数，两边永不相撞 */
@@ -1481,9 +1750,24 @@ export function Board() {
       const board = boot?.board;
       const b = pos.current.get(id);
       if (!board || !b) return;
+      const rot = rotRef.current.get(id) ?? 0;
+      const savedRot = rotSaved.current.get(id) ?? 0;
       void source
         .boardPlace(board, [[id, Math.round(b.x), Math.round(b.y), Math.round(b.w), Math.round(b.h)]])
-        .catch(() => {});
+        .catch(() => {})
+        /* AM-0014：旋转角**接在摆位之后**写（`board_rot_put` 只 UPDATE 已有行 —— 顺序反了，
+           第一次上板的那张图会因为"行还没建"被更新掉 0 行，角度就丢了）。
+           只在角度真变了的时候发这一次 IPC：拖图/缩放不白写；转回 0° 也能落库。
+           `board_place` 的 UPSERT 本来就不碰 `rot`，所以两条命令互不干扰。 */
+        .then(() => {
+          if (rot === savedRot) return;
+          return source
+            .boardRotPut(board, [[id, rot]])
+            .then(() => {
+              rotSaved.current.set(id, rot);
+            })
+            .catch(() => {});
+        });
     },
     [boot?.board]
   );
@@ -1518,16 +1802,34 @@ export function Board() {
       if (!board) return;
       const rows: [number, number, number, number, number][] = [];
       const nids: number[] = [];
+      /** AM-0014：这一批里**角度变了**的图（`rot ≠ 已落库的 rot`）单独再写一次 `board_items.rot` */
+      const rots: [number, number][] = [];
       for (const k of keys) {
         const b = pos.current.get(k);
         if (!b) continue;
         if (k > 0) {
           rows.push([k, Math.round(b.x), Math.round(b.y), Math.round(b.w), Math.round(b.h)]);
+          const rot = rotRef.current.get(k) ?? 0;
+          if (rot !== (rotSaved.current.get(k) ?? 0)) rots.push([k, rot]);
         } else {
           nids.push(-k);
         }
       }
-      if (rows.length) void source.boardPlace(board, rows).catch(() => {});
+      if (rows.length) {
+        void source
+          .boardPlace(board, rows)
+          .catch(() => {})
+          /* 同 `remember`：rot 必须排在摆位之后（`board_rot_put` 只 UPDATE 已有行） */
+          .then(() => {
+            if (!rots.length) return;
+            return source
+              .boardRotPut(board, rots)
+              .then(() => {
+                for (const [k, r] of rots) rotSaved.current.set(k, r);
+              })
+              .catch(() => {});
+          });
+      }
       for (const nid of nids) noteRemember(nid);
     },
     [boot?.board, noteRemember]
@@ -1935,12 +2237,30 @@ export function Board() {
       const rb = Math.round(b.y / 80);
       return ra - rb || a.x - b.x;
     });
-    const { boxes: bx, width, height } = layout(units.map((u) => ({ w: u.w, h: u.h })));
+    /* AM-0014：**整理要考虑关联线** —— 把上面按阅读序排好的 units 再按"连通块连续"重排
+       （算法与理由见 `tidyOrder`）。有关联的节点在最终顺序里相邻 → 瀑布流落位也相邻，
+       线不会被无关素材插到中间拉成长线；**没有连线时它是恒等变换**（老整理行为逐项不变）。 */
+    const unitKey = (u: Unit): number => (u.kind === "img" ? u.id : -u.nid);
+    const unitByKey = new Map<number, Unit>();
+    for (const u of units) unitByKey.set(unitKey(u), u);
+    const linked: Unit[] = [];
+    for (const k of tidyOrder(units.map(unitKey), linksRef.current)) {
+      const u = unitByKey.get(k);
+      if (u) linked.push(u);
+    }
+    /* 防御：`tidyOrder` 输出必是入参的一个排列。真漏了（不该发生）按原阅读序补到末尾 ——
+       整理绝不能丢节点。 */
+    if (linked.length !== units.length) {
+      const have = new Set(linked.map(unitKey));
+      for (const u of units) if (!have.has(unitKey(u))) linked.push(u);
+    }
+    const ordered = linked;
+    const { boxes: bx, width, height } = layout(ordered.map((u) => ({ w: u.w, h: u.h })));
 
     const rows: [number, number, number, number, number][] = [];
     const noteNext = notes.map((n) => ({ ...n }));
     const imgOrder: BoardItem[] = [];
-    units.forEach((u, i) => {
+    ordered.forEach((u, i) => {
       const b = { ...bx[i] };
       if (u.kind === "img") {
         const it = items.find((x) => x.id === u.id);
@@ -1984,7 +2304,7 @@ export function Board() {
       }
     }
     fitTo(width, height);
-    setHint({ text: t("board.tidy_done", { n: units.length }), bad: false });
+    setHint({ text: t("board.tidy_done", { n: ordered.length }), bad: false });
   }, [items, notes, boxById, boot?.board, fitTo]);
 
   useEffect(() => {
@@ -2069,8 +2389,8 @@ export function Board() {
   const marq = useRef<{ sx: number; sy: number; add: boolean; active: boolean } | null>(null);
   const marqRef = useRef<HTMLDivElement | null>(null);
   const drag = useRef<{
-    /** move/size = 单张；gmove/gsize = 整组（`members` 是所有成员） */
-    kind: "move" | "size" | "gmove" | "gsize";
+    /** move/size = 单张；gmove/gsize = 整组（`members` 是所有成员）；rotate = 单张旋转（AM-0014） */
+    kind: "move" | "size" | "gmove" | "gsize" | "rotate";
     id: number;
     sx: number;
     sy: number;
@@ -2082,6 +2402,14 @@ export function Board() {
     note?: boolean;
     /** 拖图只认左键（下面的 `e.button === 0` 已限定），所以恒为 1 —— 见 onDown 里的说明 */
     mask: number;
+    /** size（AM-0014）：拖的是哪一个角。缺省 = `br`（老行为 = 只拖右下角） */
+    corner?: Corner;
+    /** rotate（AM-0014）：旋转中心（画布坐标） */
+    c?: { x: number; y: number };
+    /** rotate：按下那一刻的「指针 → 中心」方位角（弧度） */
+    a0?: number;
+    /** rotate：按下那一刻的旋转角（度） */
+    rot0?: number;
   } | null>(null);
   const tick = useRef(0);
   /** Alt+滚轮改大小的落库定时器（停止滚动 400ms 后写一次） */
@@ -2092,6 +2420,15 @@ export function Board() {
     canvasRef.current?.querySelector<HTMLElement>(
       key > 0 ? `[data-img="${key}"]` : `[data-note="${-key}"]`
     ) ?? null;
+
+  /** 一张图的 `transform` 值（AM-0014）：0° 返回 `undefined`（不写 = 老图逐像素不变）。
+   *  渲染里读 `rotRef` 与读 `pos.current` 是同一套惯例（两个都是 ref，布局回灌后由
+   *  `setItems([...old])` 那一次渲染带过来）；旋转拖动中 `rotRef` 每帧都在更新，
+   *  所以中途若因别的原因（悬停换 `active`）重渲染，这一份也是最新的。 */
+  const rotCss = (id: number): string | undefined => {
+    const r = rotRef.current.get(id) ?? 0;
+    return r ? `rotate(${r}deg)` : undefined;
+  };
 
   /** 一组 key 的包围盒（不在 `pos` 里的忽略）。组框、整组缩放都靠它。
    *  便签的 `pos.w/h` 是上一次量的，可能刚改过字体还没更新 —— 直接从 DOM 取当前值。 */
@@ -2243,6 +2580,17 @@ export function Board() {
       }
       const d = drag.current;
       if (!d) return;
+      /* 旋转收尾（AM-0014）：角度在 `onMove` 里已经每帧写进 `rotRef` 并改了 `transform`，
+         这里只落库 + 收尾（不改任何位置/尺寸）。`remember` 会把 `rot` 一起写回
+         `board_items.rot`（见那里的说明）。 */
+      if (d.kind === "rotate") {
+        drag.current = null;
+        rootRef.current?.classList.remove("dragging-img");
+        rootRef.current?.classList.remove("rot-hot");
+        remember(d.id);
+        recompute();
+        return;
+      }
       /* 位置在 `onMove` 里已经逐个写进 `pos` 了，这里只做两件事：落库 + 让 React 追一次 */
       for (const m of d.members) {
         /* 便签的尺寸是文字决定的：落库前量一次，别把上一轮字号留下的旧宽高写进去 */
@@ -2337,6 +2685,26 @@ export function Board() {
       const dx = (e.clientX - d.sx) / vp.current.k;
       const dy = (e.clientY - d.sy) / vp.current.k;
 
+      if (d.kind === "rotate") {
+        /* 绕中心自由旋转（AM-0014）：方位角差 = 角度增量（屏幕 → 画布 → 相对旋转中心）。
+           按住 **Ctrl 吸附 15°**（判据就是这一帧的 `e.ctrlKey`，随时按下/松开都立刻生效）。
+           每帧只改这一张的 `transform`（+ `rotRef` 记账）—— **不 setState、不落库**，
+           松手才 `remember`（见 `settle` 的 rotate 分支）。 */
+        const cc = d.c;
+        const root = rootRef.current;
+        const r = root?.getBoundingClientRect();
+        if (!cc || !root || !r) return;
+        const v = vp.current;
+        const cx = (e.clientX - r.left - v.x) / v.k;
+        const cy = (e.clientY - r.top - v.y) / v.k;
+        let rot = (d.rot0 ?? 0) + ((Math.atan2(cy - cc.y, cx - cc.x) - (d.a0 ?? 0)) * 180) / Math.PI;
+        if (e.ctrlKey) rot = Math.round(rot / 15) * 15;
+        rotRef.current.set(d.id, rot);
+        const el = elOf(d.id);
+        if (el) el.style.transform = `rotate(${rot}deg)`;
+        return;
+      }
+
       if (d.kind === "gmove") {
         /* 整组移动：每个成员各加同一份位移（各自起点 + 位移，不做累计 —— 不会漂） */
         for (const m of d.members) {
@@ -2394,11 +2762,17 @@ export function Board() {
         applyMember(m, d.box, m.fs * s);
         return;
       }
-      const byW = d.box.w + dx;
-      const byH = (d.box.h + dy) * (d.box.w / d.box.h);
-      const w = Math.min(MAX_W, Math.max(MIN_W, Math.abs(dx) > Math.abs(dy) ? byW : byH));
-      const s = w / d.box.w;
-      applyMember(m, { x: d.box.x, y: d.box.y, w, h: d.box.h * s });
+      /* 改大小（AM-0014）：**拖任意一个角**都按原宽高比等比缩，**对角是锚点**（它不许动）。
+         几何在 `scaleFromCorner` 里（旋转局部系）：θ = 0 时退化成原来的"右下角缩放"
+         （`br` 的 k 就是 `(w+dx)/w`），所以老手感一点没变，只是另外三个角现在也能拖。 */
+      const nb = scaleFromCorner(
+        d.box,
+        rotRef.current.get(d.id) ?? 0,
+        d.corner ?? "br",
+        dx,
+        dy
+      );
+      applyMember(m, nb);
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", settle);
@@ -2410,7 +2784,7 @@ export function Board() {
       window.removeEventListener("mouseup", settle);
       window.removeEventListener("blur", settle);
     };
-  }, [applyVp, recompute, rememberMany, syncLinksOf]);
+  }, [applyVp, recompute, remember, rememberMany, syncLinksOf]);
 
   /* ---------------- 关联线：拉线 / 改挂的手势（AM-0008） ----------------
      结构和 `annBegin` 一致：状态住在 ref、监听挂在 window、**拖动期间零 setState**。
@@ -2679,6 +3053,90 @@ export function Board() {
     window.addEventListener("blur", stop);
   };
 
+  /* ---------------- 旋转区（AM-0014）：光标 + 起手 ----------------
+     单张选中的**图片**，指针落在它四角外侧的环形带里（`rotZoneCorner`，屏幕像素
+     12–30px、且不在旋转后的框内）→ 根元素加 `.rot-hot`（CSS 出旋转光标）。
+     为什么用 `selRef`（单张选中）而不是 `active`（悬停）：旋转区在图**外**，
+     指针一离开 `.board-cell` 就触发 `onMouseLeave` 把 `active` 清零 —— 靠 `active`
+     判的话光标永远亮不起来。
+     这里只 toggle 一个 class（**不 setState**）：mousemove 每帧都跑。 */
+  useEffect(() => {
+    /* 刚打开标注工具条：上一帧留下的旋转光标立刻收掉（不等下一次 mousemove） */
+    if (annOpen) rootRef.current?.classList.remove("rot-hot");
+    const move = (ev: MouseEvent) => {
+      const root = rootRef.current;
+      if (!root) return;
+      /* 正在旋转：光标保持旋转态（此时 `buttons` 非 0，不能按"没按键"那条判） */
+      if (drag.current?.kind === "rotate") {
+        root.classList.add("rot-hot");
+        return;
+      }
+      let hot = false;
+      /* 标注工具开着的时候不亮旋转光标：那时按下是"画一笔 / 选标注"，光标该跟着工具走
+         （`annOpen` 进依赖数组 —— 它一变就重挂监听，一次 toggle 一次，可以忽略） */
+      if (
+        !annOpen &&
+        !ev.buttons &&
+        !drag.current &&
+        !pan.current &&
+        !marq.current &&
+        !linking.current
+      ) {
+        if (selRef.current.size === 1) {
+          const key = selRef.current.values().next().value as number;
+          const b = key > 0 ? pos.current.get(key) : null;
+          if (b) {
+            hot =
+              rotZoneCorner(
+                b,
+                rotRef.current.get(key) ?? 0,
+                root.getBoundingClientRect(),
+                vp.current,
+                ev.clientX,
+                ev.clientY
+              ) != null;
+          }
+        }
+      }
+      root.classList.toggle("rot-hot", hot);
+    };
+    const leave = () => rootRef.current?.classList.remove("rot-hot");
+    window.addEventListener("mousemove", move);
+    window.addEventListener("blur", leave);
+    return () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("blur", leave);
+    };
+  }, [annOpen]);
+
+  /** 进入旋转手势：记下中心（画布坐标）/ 起始方位角 / 起始角度，之后由窗口 onMove 接管。
+   *  只写 `drag` ref + 根元素 class，**不 setState**（拖动中零 re-render）。 */
+  const beginRotate = (e: React.MouseEvent, id: number, box: Box) => {
+    const root = rootRef.current;
+    const r = root?.getBoundingClientRect();
+    if (!root || !r) return;
+    const v = vp.current;
+    const cx = (e.clientX - r.left - v.x) / v.k;
+    const cy = (e.clientY - r.top - v.y) / v.k;
+    const c = { x: box.x + box.w / 2, y: box.y + box.h / 2 };
+    const el = elOf(id);
+    /* `transform-origin: center` 先写死在这张 DOM 上（旋转绕中心，不是绕左上角） */
+    if (el) el.style.transformOrigin = "center";
+    drag.current = {
+      kind: "rotate",
+      id,
+      sx: e.clientX,
+      sy: e.clientY,
+      box,
+      members: [],
+      mask: 1,
+      c,
+      a0: Math.atan2(cy - c.y, cx - c.x),
+      rot0: rotRef.current.get(id) ?? 0,
+    };
+    root.classList.add("dragging-img", "rot-hot");
+  };
+
   const onDown = (e: React.MouseEvent) => {
     if (e.button === 2) return; // 右键交给菜单
     const t = e.target as HTMLElement;
@@ -2840,6 +3298,37 @@ export function Board() {
       }
     }
 
+    /* ---------------- 旋转区（AM-0014）：按下起手 ----------------
+       指针落在**单张选中**的图片四角外侧的环形带里（`rotZoneCorner`，屏幕像素 12–30px
+       且不在旋转后的框内）→ 起旋转手势，**不是**框选/拖图。
+       必须排在"空白处左键拉蓝框"之前：旋转区在图**外**，`t.closest("[data-img]")` 是 null，
+       晚一步这一下就被框选吃掉了。
+       只认单张（`selRef.current.size === 1`）—— 多选/组不旋转（硬约束 4）；
+       组框手柄在 `data-group-handle` 上、命中的是包围盒角，那时 size > 1，走不到这里。 */
+    if (e.button === 0 && selRef.current.size === 1) {
+      const key = selRef.current.values().next().value as number;
+      const rb = key > 0 ? pos.current.get(key) : null;
+      const root = rootRef.current;
+      const rr = root?.getBoundingClientRect();
+      if (
+        rb &&
+        root &&
+        rr &&
+        rotZoneCorner(
+          rb,
+          rotRef.current.get(key) ?? 0,
+          rr,
+          vp.current,
+          e.clientX,
+          e.clientY
+        ) != null
+      ) {
+        e.preventDefault();
+        beginRotate(e, key, rb);
+        return;
+      }
+    }
+
     /** 按 key 收集要一起动的成员。DOM 可能还没有（视口外的成员），照样进列表 */
     const buildMembers = (keys: number[]): DragMember[] => {
       const out: DragMember[] = [];
@@ -2923,6 +3412,9 @@ export function Board() {
         box: at(key),
         members,
         note: key < 0,
+        /* AM-0014：拖的是**哪一个角**（`data-handle` 的取值）。便签那只单手柄没有值 →
+           `asCorner` 一律回落 `br` = 老行为（右下角 + 改字号）。 */
+        corner: handle ? asCorner(handle.dataset.handle) : undefined,
         /* 恒为 1：拖图只认左键（上面的 `e.button === 0` 已经限定），收尾判断只需问
            "左键还在不在"。这里**不能**照 pan 那样写 `e.buttons` —— 中键+左键和弦时
            会记成 5，之后只松开左键（buttons=4）时 `4 & 5 = 4 ≠ 0`，"还在按着"，
@@ -3311,6 +3803,17 @@ export function Board() {
       const isAuto = L != null && L.aT == null && L.bT == null;
       return [
         { kind: "heading", label: t("board.link_menu_title") },
+        /* AM-0014：线色色块行。第一块是「默认」（`""` → 走 `var(--accent)`，预览色也写 CSS 变量
+           —— 色块跟着主题换，不写死值）。点一下立刻变色 + 落库（`setLinkColor` 里是乐观更新 +
+           失败回滚）。标签复用既有的 `board.ann.color`（"颜色"），不为这一处新增 i18n key。 */
+        {
+          kind: "swatches",
+          label: t("board.ann.color"),
+          value: L?.color ?? "",
+          options: LINK_PALETTE,
+          pick: (color: string) => setLinkColor(lid, color),
+        },
+        { kind: "separator" },
         {
           label: t("board.link_menu_auto"),
           icon: "link",
@@ -3483,6 +3986,8 @@ export function Board() {
     links,
     resetLinkAuto,
     removeImages,
+    /* AM-0014：色块行要用它落库 */
+    setLinkColor,
   ]);
 
   if (!boot) {
@@ -3502,6 +4007,19 @@ export function Board() {
      便签不做虚拟化，`notes` 就是全部便签。改动这一段前请先把上面三条读完。 */
   const nodeKeySet = new Set<number>([...items.map((i) => i.id), ...notes.map((n) => -n.nid)]);
   const liveLinks = links.filter((L) => nodeKeySet.has(L.aKey) && nodeKeySet.has(L.bKey));
+  /* AM-0014：这块板上**实际出现的自选线色**（去重、按首次出现顺序）。
+     箭头是 `<defs>` 里固定 `fill` 的 `<marker>`，没法跟着 `stroke` 走 —— 所以每种自选色
+     各生成一个 marker。id 用**下标**而不是色值：色值带 `#`，塞进 id 会把 `url(#…)` 弄坏。 */
+  const linkColors: string[] = [];
+  for (const L of liveLinks) {
+    if (L.color && !linkColors.includes(L.color)) linkColors.push(L.color);
+  }
+  /** 这条线的箭头 marker：`--link-hot-*` 高亮优先 → 自选色 → 默认强调色 */
+  const linkArrow = (L: BoardLink, hot: number | undefined): string => {
+    if (hot) return `url(#am-link-arrow-h${hot})`;
+    const i = L.color ? linkColors.indexOf(L.color) : -1;
+    return i >= 0 ? `url(#am-link-arrow-c${i})` : "url(#am-link-arrow)";
+  };
   /* SVG 的视口 = 这些线的包围盒（详见 `linkBoxOf` 上的说明：交互内容必须落在真实视口里） */
   const lbox = linkBoxOf(liveLinks);
   /* **反向入边高亮**：只亮"指向当前选中节点"的线 —— `bKey` 是箭头那一端，所以命中 `bKey`
@@ -3757,7 +4275,15 @@ export function Board() {
               key={it.id}
               data-img={it.id}
               className={`board-cell ${active === it.id ? "on" : ""} ${topId === it.id ? "top" : ""} ${sel.has(it.id) ? "sel" : ""} ${grpMap.get(it.id) ? "in-group" : ""} ${broken.has(it.id) ? "broken" : ""}`}
-              style={{ left: b.x, top: b.y, width: b.w, height: b.h }}
+              style={{
+                left: b.x,
+                top: b.y,
+                width: b.w,
+                height: b.h,
+                /* AM-0014：绕**盒子中心**的旋转（`transform-origin` 在 CSS 里写死成 center，
+                   见 `.board-cell`）。0° 时不写这一项 → 老图一点不变。 */
+                transform: rotCss(it.id),
+              }}
               title={it.name}
               onMouseEnter={() => setActive(it.id)}
               onMouseLeave={() => setActive((v) => (v === it.id ? null : v))}
@@ -3825,7 +4351,19 @@ export function Board() {
                   )}
                 </>
               )}
-              <span className="board-handle" data-handle title={t("board.handle_resize")} />
+              {/* 四角缩放手柄（AM-0014）：四个角各一只，拖任意一角都等比缩放、**对角是锚点**
+                  （几何在 `scaleFromCorner`，按旋转局部系算）。`data-handle` 的取值就是
+                  `CORNERS` 那四个，`onDown` 用 `asCorner` 读回来。
+                  显隐由 CSS `.board-cell.on .board-handle` 管；便签仍是右下角那一只
+                  （见下面 `.board-note` 的渲染），组框手柄在 `.board-selbox` 上。 */}
+              {CORNERS.map((cn) => (
+                <span
+                  key={cn}
+                  className="board-handle"
+                  data-handle={cn}
+                  title={t("board.handle_resize")}
+                />
+              ))}
               {/* 拉线点（AM-0008）：这张图被选中/悬停时贴着四条边框露出 4 个点。
                   显隐由 CSS `.board-cell.on .board-linkdot` 管，这里只管挂上去。 */}
               {active === it.id &&
@@ -3907,6 +4445,23 @@ export function Board() {
                 <path d="M 0 0 L 10 5 L 0 10 z" style={{ fill: `var(--link-hot-${i + 1})` }} />
               </marker>
             ))}
+            {/* AM-0014：自选线色的箭头。和上面高亮箭头同一个套路（按色预生成，一条线不塞一个 defs），
+                只是颜色来自用户选的那个 `#rrggbb`。 */}
+            {linkColors.map((col, i) => (
+              <marker
+                key={col}
+                id={`am-link-arrow-c${i}`}
+                viewBox="0 0 10 10"
+                refX="10"
+                refY="5"
+                markerWidth="10"
+                markerHeight="10"
+                markerUnits="userSpaceOnUse"
+                orient="auto"
+              >
+                <path d="M 0 0 L 10 5 L 0 10 z" style={{ fill: col }} />
+              </marker>
+            ))}
           </defs>
           {liveLinks.map((L) => {
             /* 两端锚点**由几何层解析**（自动端可能落在角上），渲染只消费结果：
@@ -3926,9 +4481,18 @@ export function Board() {
                 <path
                   className={`board-link ${on ? "on" : ""} ${hot ? "in-hot" : ""}`}
                   d={c.d}
-                  markerEnd={hot ? `url(#am-link-arrow-h${hot})` : "url(#am-link-arrow)"}
-                  /* 颜色写在 inline style 上（不是 class）：一条入边一种色，class 做不到按条区分 */
-                  style={hot ? { stroke: `var(--link-hot-${hot})` } : undefined}
+                  markerEnd={linkArrow(L, hot)}
+                  /* 颜色写在 inline style 上（不是 class）：一条入边一种色，class 做不到按条区分。
+                     AM-0014：优先级 **`--link-hot-*` 反向高亮 > 用户自选色 > 默认 `var(--accent)`**
+                     —— 高亮是"这条线指向我选中的东西"的即时反馈，不能被用户配色盖掉；
+                     没选色时**不写**这一项，让 `.board-link` 的 `stroke: var(--accent)` 照旧生效。 */
+                  style={
+                    hot
+                      ? { stroke: `var(--link-hot-${hot})` }
+                      : L.color
+                        ? { stroke: L.color }
+                        : undefined
+                  }
                 />
                 {/* 透明命中带（12 画布单位）：线本身只有 1.6 宽，点不中 */}
                 <path className="board-link-hit" data-link={L.lid} d={c.d} />

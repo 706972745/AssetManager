@@ -404,6 +404,20 @@ export const mockSource: Source = {
     return tree.nodes.filter((n) => n.parentId === parent);
   },
 
+  /** AM-0017：预览里的假树不会凭空少一行，查不到就如实给 null（和真后端同一个语义） */
+  async dirNode(id) {
+    return tree.nodes.find((n) => n.id === id) ?? null;
+  },
+
+  /* AM-0015：浏览器预览不做自动标签聚合（后端那条是 SQL 按列 SUM），给空数组：
+     侧栏「自动标签」段自然不出现，详情也不会推出一条假标签。 */
+  async autoTags() {
+    return [];
+  },
+  async autoTagsFor() {
+    return [];
+  },
+
   async list(q) {
     let rows = assets;
     if (q.dirId != null) {
@@ -988,6 +1002,10 @@ export const mockSource: Source = {
   async boardPlace() {
     return 0;
   },
+  /** AM-0014：预览没有注册库 —— 旋转角与摆位一样"刷新即丢"，这里什么都不写 */
+  async boardRotPut() {
+    return 0;
+  },
   async boardNotes() {
     return [];
   },
@@ -1009,6 +1027,10 @@ export const mockSource: Source = {
     return 0;
   },
   async boardLinkDel() {
+    return 0;
+  },
+  /** AM-0014：预览没有关联线（`boardLinks` 恒空），改颜色也只是空操作 */
+  async boardLinkColor() {
     return 0;
   },
   async boardGroup() {

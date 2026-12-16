@@ -182,6 +182,7 @@ function TopBarImpl({
   dirNode,
   onDir,
   autoTags,
+  ruleTags,
   rating,
   onRating,
   trashMode,
@@ -214,8 +215,13 @@ function TopBarImpl({
   source: Source;
   dirNode: DirNode | null;
   onDir: (n: DirNode | null) => void;
-  /** 形状 / 格式段用现成的自动标签（`orient:*` / `fmt:*`），不另造口径 */
+  /** **内置**自动标签（`fmt:` / `kind:` / `place:` / `orient:` / `size:`）：
+   *  类型行的计数、形状段（`orient:*`）、格式段（`fmt:*`）都读它（AM-0015 起恢复）。
+   *  它不写库、不是 shelf —— 点它只是按列条件筛（`AssetQuery.autoTag`）。 */
   autoTags: TagCount[];
+  /** 用户自建的规则 shelf（`kind='rule'`）：只在「标签」子菜单里跟着列出来
+   *  （和内置自动标签是两套东西，不能混在一个数组里 —— 它们点开的路径不同）。 */
+  ruleTags?: TagCount[];
   /** 评分下限（1–5 星；null = 不筛） */
   rating: number | null;
   onRating: (n: number | null) => void;
@@ -413,6 +419,19 @@ function TopBarImpl({
           .sort((a, b) => a.name.localeCompare(b.name))
           .map((tag) => ({
             label: autoTagLabel(tag.name),
+            icon: ICO_AUTO,
+            meta: fmtCount(tag.count),
+            on: activeTag === tag.name,
+            check: activeTag === tag.name,
+            onPick: () => pickTag(tag.name),
+          })),
+        /* AM-0015：用户自建的规则 shelf（`kind='rule'`）也列在这里 —— 名字是用户起的，
+           原样显示（不套 `autoTagLabel`），点开走 ShelfView 的 rule 分支。
+           排在**最后**：手工标签 > 内置自动标签 > 用户规则，主次不反。 */
+        ...[...(ruleTags ?? [])]
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((tag) => ({
+            label: tag.name,
             icon: ICO_AUTO,
             meta: fmtCount(tag.count),
             on: activeTag === tag.name,
@@ -1310,7 +1329,7 @@ export function Detail({
         <GripVertical size={12} strokeWidth={1.5} />
       </div>
 
-      <div className="detail-inner scroll-hot">
+      <div className="detail-inner">
         {asset ? (
           <>
             {/* 顶栏：格式徽标 + 文件名 + 评分 + 关闭。**吸附在顶部**，往下滚也不走 */}

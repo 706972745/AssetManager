@@ -83,6 +83,13 @@ pub struct AssetQuery {
     /// 取出来，用下面的 `ids`（按库拆好）传下来。
     /// 颜色筛选（T24）：色桶名（red / orange / …）。空 = 不筛
     pub color: Option<String>,
+    /// **内置自动标签**筛选（AM-0015）：`fmt:jpg` / `kind:image` / `place:4k` /
+    /// `orient:landscape` / `size:md` 之一。空 = 不筛。
+    ///
+    /// 它**不是**分类：不进 `shelves`、不写 `asset_tags`、不建手工标签。
+    /// 由 `autotag::parse_filter` 翻译成列条件在 SQL 里筛（`db::list_assets`），
+    /// 所以百万级库照样走索引，也不需要先算出成员集合。认不出来的写法 = 空结果。
+    pub auto_tag: Option<String>,
     /// **评分下限**（0.1.11）：Some(n) = 只列 n 星及以上。None = 不筛
     pub min_rating: Option<i32>,
     /// **后端填的**：跨库合并分页时，`name_asc` 排序的游标（名字, 库内 id 或 ±调整值）。

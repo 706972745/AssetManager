@@ -1400,7 +1400,7 @@ export function Settings({
             </button>
           </header>
 
-          <div className="set-body scroll-hot" ref={bodyRef}>
+          <div className="set-body" ref={bodyRef}>
             {shown.length === 0 ? (
               <p className="set-empty">{t("settings.empty", { query: q.trim() })}</p>
             ) : (

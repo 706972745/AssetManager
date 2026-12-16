@@ -2,7 +2,7 @@ import { memo, useRef, useEffect, useState, type ReactNode } from "react";
 import { motion } from "motion/react";
 import type { DirNode, Source } from "../types";
 import { fmtCount } from "../types";
-import { BlinkCaretInput, Icon } from "./ui";
+import { Icon } from "./ui";
 import { useT } from "../lib/i18n";
 import { setActiveDock } from "../lib/dockHover";
 import { clearSideReveal, useSideHeld, useSideReveal } from "../lib/sideReveal";
@@ -133,12 +133,27 @@ interface Props {
   onDropTo: (target: DirNode) => void;
   /** 拖动一个文件夹行（源文件级）：由 App 接管为应用内拖拽，出窗才交系统 */
   onDragDir: (path: string, x: number, y: number) => void;
-  /** 出错/成功要说话（新建文件夹这类"真的动了磁盘"的动作不能静默） */
-  onToast: (msg: string, err?: boolean, detail?: string) => void;
   onOpenLibrary: () => void;
   onTrash: () => void;
   onAbout: () => void;
   onShortcuts: () => void;
+  /**
+   * 「素材库」标题行的 `+` = **添加素材库**（AM-0017，owner 2026-12-16）。
+   *
+   * 以前这里是「在当前库里新建文件夹」（`am_mkdir`）：用户心智里标题行的 `+`
+   * 是"再加一个库"，结果却在他正看的那个库里凭空多出一个空文件夹 ——
+   * 两个语义都不是错的，但放在同一个按钮上必然互相误伤。现在 `+` 只做添加素材库，
+   * 新建文件夹留给目录行的右键「新建文件夹」（`App.onNewSubfolder`）与命令面板。
+   */
+  onAddLib: () => void;
+  /**
+   * 把「该盯哪些目录」上报给 App（AM-0017）：**库根 + 当前展开的目录**。
+   *
+   * 为什么不在这里直接调 `source.watch`：`am_watch` 是**整批替换**语义，App 那边还要
+   * 并上"当前选中的目录"（用户可能选中一个没展开的目录在看），两处各调一次就会互相把
+   * 对方刚挂上的监听顶掉。所以清单在 App 收口成一份，只发一次。
+   */
+  onWatchDirs?: (paths: string[]) => void;
   refreshKey: number;
   /** 快照面板（0.12.0）：常驻在标签面板上方一行行列出快照 */
   snapshotDock?: ReactNode;
@@ -159,11 +174,12 @@ function TreeImpl({
   onSelect,
   onDropTo,
   onDragDir,
-  onToast,
   onOpenLibrary,
   onTrash,
   onAbout,
   onShortcuts,
+  onAddLib,
+  onWatchDirs,
   refreshKey,
   snapshotDock,
   collDock,
@@ -315,12 +331,6 @@ function TreeImpl({
   const nodesRef = useRef<Map<number, DirNode>>(new Map());
   const [sectionOpen, setSectionOpen] = useState(true);
   const [hover, setHover] = useState<number | null>(null);
-  /* 侧栏 + = **在当前库里就地新建文件夹**（owner 2026-11-17：
-     "现在选中哪个文件库，就在哪个文件库下面创建文件夹，系统级的、库地址下也真实创建"）。
-     交互照 FontManager 的「+ 新建分组」：原地长出一行输入框，回车提交 / Esc 取消 / 失焦提交。 */
-  const [creating, setCreating] = useState<{ id: number; path: string } | null>(null);
-  const [newName, setNewName] = useState("");
-  const closedRef = useRef(false);
   /* 内置库（软件自己的截图目录）：不占名额、不能移除、永远在列表里 */
   const [builtin, setBuiltin] = useState<string[]>([]);
 
@@ -376,70 +386,6 @@ function TreeImpl({
     };
   }, [onDragDir]);
 
-  /** 「+」：在当前库里新建文件夹。
-   *
-   * 建在哪：**当前选中的目录**（它属于当前库时）→ 否则**当前库根**。
-   * 为什么不是一律建在库根：用户点选的是某个子目录时，把新文件夹建到库根
-   * 等于"我明明站在这个文件夹里，你却跑到最上层建"。两种选择都限制在
-   * **当前这个库**之内 —— 绝不会跑到别的库或库外去。 */
-  const startCreate = () => {
-    const root = activeRoot;
-    if (!root) {
-      onToast(t("tree.no_library"), true);
-      return;
-    }
-    const sel = selected != null ? nodesRef.current.get(selected) : null;
-    let parent = root;
-    if (sel) {
-      const r = rootOf(sel.id);
-      if (r && r.path === root.path) parent = sel;
-    }
-    closedRef.current = false;
-    setNewName(t("tree.new_folder"));
-    setCreating({ id: parent.id, path: parent.path });
-    /* 输入行画在父行下面：父目录没展开就先把展开/子目录准备好，否则输入框看不见 */
-    void (async () => {
-      if (!open.has(parent.id)) {
-        await load(parent.id);
-        setOpen((prev) => new Set(prev).add(parent.id));
-        const paths = openSet();
-        paths.add(parent.path);
-        saveOpenPaths(paths);
-      }
-    })();
-  };
-
-  const cancelCreate = () => {
-    closedRef.current = true;
-    setCreating(null);
-    setNewName("");
-  };
-
-  /** 回车/失焦提交：真的在磁盘上建（`am_mkdir` 走 core::fsops，同名会自动加 (2)） */
-  const commitCreate = async () => {
-    if (closedRef.current) return;
-    closedRef.current = true;
-    const target = creating;
-    const name = newName.trim();
-    setCreating(null);
-    setNewName("");
-    if (!target || !name) return;
-    try {
-      const made = await source.mkdir(target.path, name);
-      /* 建完立刻把这个父目录的子列表拉一遍（不重扫全库：新建的空文件夹没有素材，
-         索引里补上目录行就够，下一次增量扫描会自然对齐） */
-      const ch = await source.children(target.id);
-      remember(ch);
-      loaded.current.add(target.id);
-      setKids((m) => new Map(m).set(target.id, ch));
-      const created = ch.find((c) => c.path === made) ?? ch.find((c) => c.name === name);
-      if (created) onSelect(created);
-      onToast(t("tree.folder_created"), false, made);
-    } catch (e) {
-      onToast(String(e), true);
-    }
-  };
-
   const remember = (list: DirNode[]) => {
     for (const n of list) nodesRef.current.set(n.id, n);
   };
@@ -463,8 +409,15 @@ function TreeImpl({
       return;
     }
     const next = new Set<number>();
+    /* AM-0017：走到的路径才算数 —— 走不到的（被外部删了 / 移走了）从持久化里清掉。
+       不清的话：`openPaths` 越攒越多死路径，每次刷新都要为它们白跑一次 `children` 查询；
+       而且"被删的目录还留在展开集里"，新出现的同名目录会莫名处于展开态。 */
+    const found = new Set<string>();
     let level = roots.filter((r) => want.has(r.path));
-    for (const n of level) next.add(n.id);
+    for (const n of level) {
+      next.add(n.id);
+      found.add(n.path);
+    }
     for (let depth = 0; depth < 6 && level.length; depth++) {
       const kidsList = await Promise.all(level.map((n) => source.children(n.id).catch(() => [])));
       const merged = new Map<number, DirNode[]>();
@@ -479,7 +432,15 @@ function TreeImpl({
       /* 恢复树时已经拉过这些层的子列表 → 记下来，免得用户点开时再拉一遍 */
       for (const n of level) loaded.current.add(n.id);
       level = flat.filter((c) => want.has(c.path));
-      for (const n of level) next.add(n.id);
+      for (const n of level) {
+        next.add(n.id);
+        found.add(n.path);
+      }
+    }
+    /* `found` 恒是 `want` 的子集（只从 want 里挑），所以"数量变了"就等于"内容少了" */
+    if (found.size !== want.size) {
+      openPaths.current = found;
+      saveOpenPaths(found);
     }
     setOpen(next);
   };
@@ -498,6 +459,23 @@ function TreeImpl({
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [source, refreshKey]);
+
+  /* 把「该盯哪些目录」上报给 App（AM-0017）：**所有库根 + 当前展开的目录**。
+     为什么要把展开目录也算上：外部删文件夹时 notify 报的是**变化所在的那一层**，
+     只盯当前选中目录的话，用户在库根删掉一个文件夹、而当时选中的是某个子目录 ——
+     事件根本不会来（这是 owner 报"删了不刷新"的直接原因之一）。
+     仍然**不递归全库**：只挂根 + 展开的那几十个，跟 T06 的口径一致。
+     `open` / `roots` 都是 state，变了就重算；用拼接后的字符串当依赖（数组每次都是新引用）。 */
+  const watchPaths: string[] = [...roots.map((r) => r.path)];
+  for (const id of open) {
+    const n = nodesRef.current.get(id);
+    if (n) watchPaths.push(n.path);
+  }
+  const watchSig = watchPaths.join("\n");
+  useEffect(() => {
+    onWatchDirs?.(watchPaths);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchSig]);
 
   const load = async (id: number, force = false) => {
     if (!force && loaded.current.has(id)) return;
@@ -666,35 +644,6 @@ function TreeImpl({
     );
   };
 
-  /** 新建文件夹的行内输入：紧跟在父行下面，缩进 = 父 + 1 层 */
-  const createRow = (parentId: number, depth: number) =>
-    creating?.id === parentId ? (
-      <div className="tree-input-row" style={{ paddingLeft: ROW_PAD + depth * DEPTH_STEP }}>
-        <span className="nav-icon">
-          <Icon name="folder" size={15} stroke={1.5} />
-        </span>
-        <BlinkCaretInput
-          autoFocus
-          value={newName}
-          onChange={setNewName}
-          placeholder={t("tree.new_folder_placeholder")}
-          inputClassName="tree-input"
-          ariaLabel={t("tree.new_folder_aria")}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              void commitCreate();
-            } else if (e.key === "Escape") {
-              e.preventDefault();
-              e.stopPropagation();
-              cancelCreate();
-            }
-          }}
-          onBlur={() => void commitCreate()}
-        />
-      </div>
-    ) : null;
-
   /** 一行目录（**只画自己这一行**；子目录由 row / libBlock 铺） */
   const rowSelf = (n: DirNode, depth: number) => {
     const isOpen = open.has(n.id);
@@ -758,7 +707,6 @@ function TreeImpl({
     return (
       <div key={n.id}>
         {rowSelf(n, depth)}
-        {createRow(n.id, depth + 1)}
         <div className={`tree-kids ${isOpen ? "open" : ""}`}>
           <div className="tree-kids-in">{list?.map((c) => row(c, depth + 1))}</div>
         </div>
@@ -786,7 +734,6 @@ function TreeImpl({
         style={{ position: "relative" }}
       >
         {isActive ? rowSelf(r, 0) : libRow(r)}
-        {createRow(r.id, 1)}
         <div className={`tree-kids ${isActive && open.has(r.id) ? "open" : ""}`}>
           <div className="tree-kids-in">{kids.get(r.id)?.map((c) => row(c, 1))}</div>
         </div>
@@ -806,7 +753,7 @@ function TreeImpl({
 
   return (
       <aside className={`tree ${railOpen || sideReveal ? "is-open" : ""}`}>
-      <div className="tree-scroll scroll-hot">
+      <div className="tree-scroll">
         <div className="tree-section">
           <div className="tree-heading-row">
             <span
@@ -825,13 +772,17 @@ function TreeImpl({
             >
               {userLibCount}/{MAX_LIBS}
             </span>
+            {/* AM-0017：标题行的 `+` = **添加素材库**（原生选文件夹 → 建索引登记）。
+                以前它是"在当前库里新建文件夹"，和这个按钮的用户预期正好相反 ——
+                点一下会在正看的库里凭空多出一个空文件夹。新建文件夹改由目录行右键
+                「新建文件夹」（`App.onNewSubfolder`）与命令面板承担，能力一点没少。 */}
             <button
               className="side-add"
-              title={t("tree.new_folder_tip")}
-              aria-label={t("tree.new_folder_short")}
+              title={t("lib.addTip")}
+              aria-label={t("app.cmd.add_lib")}
               onClick={(e) => {
                 e.stopPropagation();
-                startCreate();
+                onAddLib();
               }}
             >
               <Icon name="plus" size={12} stroke={1.8} />

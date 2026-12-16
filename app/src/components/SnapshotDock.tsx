@@ -205,7 +205,7 @@ function SnapshotDockImpl({
       </div>
 
       {expanded && (
-        <div className="snap-list scroll-hot">
+        <div className="snap-list">
           {creating && (
             <SnapshotInput
               placeholder={t("dock.snap.create_placeholder")}

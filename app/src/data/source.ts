@@ -2,6 +2,7 @@ import type {
   AssetShelves,
   Asset,
   AutoRule,
+  AutoTag,
   BackupEntry,
   BoardAnnRow,
   BoardItemDto,
@@ -50,6 +51,7 @@ import type {
   ShelfTagTree,
   SimilarPair,
   Source,
+  TagCount,
   TrashEntry,
   UpdateInfo,
   WarmProgress,
@@ -95,6 +97,11 @@ export const tauriSource: Source = {
   removeLib: (path: string) => invoke!<number>("am_remove_lib", { path }),
   setCurrentLib: (path: string) => invoke!<boolean>("am_set_current_lib", { path }),
   children: (parent) => invoke!<DirNode[]>("am_children", { parent }),
+  /* AM-0015：内置默认自动标签（跨库聚合的计数 / 单个素材的推导） */
+  autoTags: () => invoke!<TagCount[]>("am_auto_tags"),
+  autoTagsFor: (a, manual) => invoke!<AutoTag[]>("am_auto_tags_for", { asset: a, manual }),
+  /* AM-0017：外部删文件夹后确认「选中的目录还在不在」（不在了 → 回退父目录 / 库根） */
+  dirNode: (id) => invoke!<DirNode | null>("am_dir_node", { id }),
   list: (q: Query) => invoke!<Asset[]>("am_list", { q }),
   total: () => invoke!<number>("am_total"),
   thumb: (a: Asset, px: number) => thumbUrl(a, px),
@@ -333,8 +340,12 @@ export const tauriSource: Source = {
   exportLibraryZip: (path) =>
     invoke!<LibraryZipOut | null>("am_export_library_zip", { path: path ?? null }),
   boardLayout: (board) =>
-    invoke!<[number, number, number, number, number, number][]>("am_board_layout", { board }),
+    invoke!<[number, number, number, number, number, number, number][]>("am_board_layout", {
+      board,
+    }),
   boardPlace: (board, rows) => invoke!<number>("am_board_place", { board, rows }),
+  /* AM-0014：旋转角只写（`rows = [[gid, rot_deg], …]`，只改 `board_items.rot`） */
+  boardRotPut: (board, rows) => invoke!<number>("am_board_rot_put", { board, rows }),
   boardNotes: (board) => invoke!<BoardNote[]>("am_board_notes", { board }),
   /** 便签落库。`look` 传 null = 只挪位置，保留库里原有字体外观 */
   boardNotePut: (board, nid, x, y, w, h, text, look) =>
@@ -370,6 +381,9 @@ export const tauriSource: Source = {
       bT: bT ?? null,
     }),
   boardLinkDel: (board, lid) => invoke!<number>("am_board_link_del", { board, lid }),
+  /* AM-0014：关联线改色。`color` 必须是 `""` 或 `#rrggbb`（后端拒绝非法值） */
+  boardLinkColor: (board, lid, color) =>
+    invoke!<number>("am_board_link_color", { board, lid, color }),
   /** 打组 / 解组：`grp = -1` 新建（后端发号并返回），`0` 解组 */
   boardGroup: (board, keys, grp) => invoke!<number>("am_board_group", { board, keys, grp }),
   systemFonts: () => invoke!<string[]>("am_system_fonts"),

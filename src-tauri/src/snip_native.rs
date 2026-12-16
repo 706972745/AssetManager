@@ -1551,10 +1551,25 @@ impl Palette {
 
    **`BTN_W` 是绘制与命中共用的步长**（`bar_item_x` / `bar_hit` 都靠它算），
    改的时候必须一起改：只改绘制不改命中，用户看到的就是"点上去没反应"，
-   而这类偏差在离屏预览里完全看不出来。 */
+   而这类偏差在离屏预览里完全看不出来。
+
+   AM-0013：**复制格是唯一的例外** —— 它是一格两用（左复制 / 右展开输出菜单），
+   宽度 = `COPY_CELL_W`（`BTN_W × 2` = 80），其余 13 格仍是 `BTN_W`，
+   于是总宽 = 13×40 + 80 + 2×5 = **610**。宽度一律走 `bar_w(k)`，别再写死 40。 */
 const BTN_W: i32 = 40;
 /// 分隔槽宽度：槽里画 1px 竖线，两边各留 2px —— 实拍 1300..1304
 const SEP_W: i32 = 5;
+/// **复制分裂格**的总宽（AM-0013 · owner 2026-12-16 09:10）。
+///
+/// 原来这一格和别的格一样宽（40）：左 26 复制 + 右 14 ▾，窄到用户以为"只能点一下"，
+/// 而且 ▾ 有时只在悬停时才画（见 `draw_bar`），更难发现"还能展开更多输出"。
+/// 加一倍到 80（左 52 / 右 28）之后 ▾ 与分隔竖线**常态可见**。
+///
+/// 绘制与命中共用这一份：`bar_w` 返回它，`copy_more_hit` 用它算右段起点，
+/// `draw_bar` / `draw_tip` 用它算两段的中心。
+const COPY_CELL_W: i32 = BTN_W * 2;
+/// 复制格**右段**（展开输出菜单那一块）的宽度（AM-0013：14 → 28）。
+const COPY_MORE_W: i32 = 28;
 /// 箭头二级条上**样式下拉格**的宽度（R10）：图标 20 + 缝 4 + ▾ 10 + 右内距 12。
 ///
 /// 为什么比 `BTN_W`(40) 宽 6px：这一格是"图标 + ▾"两件东西，40 会把图标压到 14px，
@@ -1598,6 +1613,8 @@ fn bar_gap(_prev: BarKind, _cur: BarKind) -> i32 {
 fn bar_w(k: BarKind) -> i32 {
     match k {
         BarKind::Sep => SEP_W,
+        /* AM-0013：复制分裂格是整条里唯一 2× 宽的格（左 52 复制 / 右 28 展开菜单） */
+        BarKind::Act("copy") => COPY_CELL_W,
         _ => BTN_W,
     }
 }
@@ -1633,7 +1650,9 @@ fn bar_label(k: BarKind) -> (&'static str, &'static str) {
             "undo" => ("撤销", "Ctrl+Z"),
             "redo" => ("重做", "Ctrl+Y"),
             "cancel" => ("取消", "Esc"),
-            "pin" => ("贴图", "Ctrl+P"),
+            /* AM-0013：中键（`WM_MBUTTONDOWN`）也是贴图 —— 快捷键面板里那行
+               「中键 贴图」随 `Esc` 行一起撤掉之后，这个提示就靠这里保住。 */
+            "pin" => ("贴图", "Ctrl+P · 中键"),
             "save" => ("保存到截图库", "Ctrl+S"),
             /* 「更多」格里没有快捷键可写，写清楚里面有什么（draw_tip 的 key 槽
                本来就承担"补充说明"的职责，见形状格的「二级条可切形状」） */
@@ -1641,7 +1660,11 @@ fn bar_label(k: BarKind) -> (&'static str, &'static str) {
             /* 长截图专用格：只出现在 `LONG_BAR`。键位写「Esc」—— 与提示条
                「Esc 结束」同一句话，两个入口一个说法。 */
             "longdone" => ("结束长截图", "Esc · 中键直接贴图"),
-            _ => ("复制到剪贴板", "Ctrl+C · 右侧 ▾ 更多输出"),
+            /* AM-0013：复制分裂格（80 宽）= 左 52 复制（本行就是左段气泡）/
+               右 28 展开输出菜单（`draw_tip` 在 `more_hover` 时换成「更多输出」）。
+               ▾ 与分隔竖线现在**常态可见**，所以这里不再写"点右侧 ▾"那种旧提示。 */
+            "copy" => ("复制到剪贴板", "Ctrl+C"),
+            _ => ("", ""),
         },
         BarKind::Sep => ("", ""),
     }
@@ -5443,9 +5466,13 @@ enum TextDbl {
 /// · `Ctrl+R` 旋转 → `WM_KEYDOWN 0x52 if ctrl` → `Ctx::rotate_enter`
 /// · `Del` 删除选中元素 → `WM_KEYDOWN 0x2E` → `Ctx::delete_edit_op`
 /// · `Ctrl+A` / `Ctrl+C` / `Ctrl+S` / `Ctrl+Z` / `Esc` / 中键 → 老键位，未改
+///   （AM-0013：`Ctrl+C` 与 `Esc` 两行**已从本表移除** —— 它们的键位在控件悬停气泡里
+///   就写着：复制格「复制到剪贴板 Ctrl+C」、取消格「取消 Esc」、贴图格
+///   「贴图 Ctrl+P · 中键」、保存格「保存到截图库 Ctrl+S」、撤销格「撤销 Ctrl+Z」。
+///   面板上再列一遍 = 同一句废话占两行，还挤掉真正只能在这里查的键位）
 /// · `C` 复制色值并退出 → `WM_KEYDOWN 0x43 if !ctrl` → `finish_after_color_copy`
 /// · `O` 显示/隐藏鼠标指针 → `WM_KEYDOWN 0x4F if !ctrl` → `Ctx::show_cursor`
-const KEYS_ROWS: [(&[&str], &str, &str); 17] = [
+const KEYS_ROWS: [(&[&str], &str, &str); 15] = [
     (&["框外拖"], "再框一块（多框选）", "拼接方向 Shift+Tab"),
     (&["再点工具"], "回到选框（可拖选区）", "二级条里改样式"),
     (&["滚轮"], "线条粗细（Shift 4px）", "[ ] 也能调"),
@@ -5456,9 +5483,12 @@ const KEYS_ROWS: [(&[&str], &str, &str); 17] = [
     (&["Ctrl", "R"], "旋转选中的文本框", "拖动调角度 · Esc 取消"),
     (&["Del"], "删除选中的元素", "Ctrl+Z 可撤销"),
     (&["Ctrl", "A"], "选中整屏", "↑↓←→ 微调"),
-    (&["Ctrl", "C"], "复制到剪贴板", "Ctrl+S 存到截图库"),
+    /* AM-0013：原第 11 行「Ctrl+C 复制到剪贴板 · Ctrl+S 存到截图库」撤掉 ——
+       两颗键在复制格 / 保存格的悬停气泡里都写着（`bar_label`）。 */
     (&["C"], "复制色值并退出", "放大镜可见时才有"),
-    (&["Esc"], "取消", "中键 贴图　　Ctrl+Z 撤销"),
+    /* AM-0013：原「Esc 取消 · 中键 贴图 · Ctrl+Z 撤销」整行撤掉 ——
+       Esc / Ctrl+Z 在取消格 / 撤销格气泡里，中键贴图补进了贴图格气泡
+       （`bar_label("pin")` = 「贴图 Ctrl+P · 中键」）。 */
     (&["O"], "显示 / 隐藏鼠标指针", "默认隐藏"),
     /* 0.7.0 三条：历史回溯 / 检测档 / 指针微调（owner 2026-12-11） */
     (&[",", "."], "回溯 / 前进框选历史", "回到上一次的框选"),
@@ -8582,10 +8612,12 @@ impl Ctx {
         }
     }
 
-    /// 复制格右段的宽度（点它 = 展开输出菜单）。
-    const COPY_MORE_W: i32 = 14;
-
-    /// 这个点是不是落在复制格的"右段"（展开菜单的那一小块）
+    /// 这个点是不是落在复制格的"右段"（展开菜单的那一块）。
+    ///
+    /// AM-0013：右段 = 复制格**右缘往左数 `COPY_MORE_W`（28）**那一块，
+    /// 左段（`[ix, ix + COPY_CELL_W - COPY_MORE_W)` = 52px）仍然是"直接复制"。
+    /// 边界像素归右段（`>=`），与 `draw_bar` 画的 1px 分隔竖线同源 ——
+    /// 那条线画在 `ix + (COPY_CELL_W - COPY_MORE_W)`，也就是右段的第一个像素列。
     fn copy_more_hit(&self, x: i32, y: i32) -> bool {
         let Some(i) = self.bar_hit(x, y) else {
             return false;
@@ -8594,7 +8626,7 @@ impl Ctx {
             return false;
         }
         let ix = self.bar_item_x(i);
-        x >= ix + BTN_W - Self::COPY_MORE_W
+        x >= ix + COPY_CELL_W - COPY_MORE_W
     }
 
     /// 切到某个工具（**只改状态，不重绘**，重绘由调用方负责）
@@ -9530,7 +9562,8 @@ impl Ctx {
             self.hover = hit;
             changed = true;
         }
-        /* 复制格右段：悬停时才会画 ▾（实拍常态没有 ▾，所以只在悬停时出现） */
+        /* 复制格右段：AM-0013 起 ▾ 与分隔线**常态可见**，这个标志只决定
+           ① 气泡说的是左段（复制 Ctrl+C）还是右段（更多输出）② 悬停底画在哪一段。 */
         let more = self.copy_more_hit(x, y);
         if self.more_hover != more {
             self.more_hover = more;
@@ -10126,58 +10159,89 @@ impl Ctx {
                     }
                 }
                 BarKind::Act(a) => {
-                    if press {
-                        self.pfill(ix + 2, y + 2, ix + iw - 2, y + h - 2, self.pal.press);
-                    } else if hover {
-                        if a == "cancel" {
-                            /* 取消是唯一带危险色的格子：悬停 = danger 14% */
-                            self.pfill_round_a(
-                                ix + 2,
-                                y + 2,
-                                ix + iw - 2,
-                                y + h - 2,
-                                BTN_RADIUS,
-                                self.pal.danger,
-                                0.14,
-                            );
-                        } else {
+                    if a == "copy" {
+                        /* **复制分裂格**（AM-0013）：整格 80 = 左 52「复制到剪贴板」
+                           + 右 28「展开输出菜单」。两段是**两个入口**，所以：
+                           · 悬停底**按段画**（鼠标在哪段只亮哪段，整格一起亮会又糊回一格）；
+                           · 分隔竖线 + ▾ **常态可见**（不再只在悬停时才出现）——
+                             这是这一轮的目的：让"还能展开更多输出"一眼看得见。 */
+                        let lw = iw - COPY_MORE_W;
+                        if press {
                             self.pfill_round(
                                 ix + 2,
                                 y + 2,
                                 ix + iw - 2,
                                 y + h - 2,
                                 BTN_RADIUS,
+                                self.pal.press,
+                            );
+                        } else if hover && self.more_hover {
+                            /* 右段自己的悬停底（与分隔线各留 1px 缝，不压到左段） */
+                            self.pfill_round(
+                                ix + lw + 1,
+                                y + 2,
+                                ix + iw - 2,
+                                y + h - 2,
+                                BTN_RADIUS,
+                                self.pal.hover,
+                            );
+                        } else if hover {
+                            self.pfill_round(
+                                ix + 2,
+                                y + 2,
+                                ix + lw - 1,
+                                y + h - 2,
+                                BTN_RADIUS,
                                 self.pal.hover,
                             );
                         }
-                    }
-                    if a == "copy" {
-                        /* 复制格**一格两用**：左 26px = 复制到剪贴板，右 14px = 展开输出菜单。
-                           实拍里这一格没有 ▾，所以 ▾ 与那条 1px 分隔线**只在悬停时画** ——
-                           常态像素与 Snipaste 一致，悬停时才多出"还能展开"的提示。 */
-                        let lw = iw - Self::COPY_MORE_W;
+                        /* 复制图标画在**左段中心**（`lw / 2` = 26），不是整格中心 */
                         self.act_px(
                             ix + lw / 2,
                             y + h / 2 + i32::from(press),
                             "copy",
                             self.pal.icon,
                         );
-                        if hover || self.more_hover {
-                            let sx = ix + lw;
-                            self.pfill(sx, y + 11, sx + 1, y + h - 11, self.pal.sep);
-                            /* 中点 = `y + h/2`。**别写成 `(y + h)/2`** —— 那算的是
-                               "条顶与条高之和的一半"（绝对坐标混进高度），
-                               会把 ▾ 画到条上方一百多像素的截图内容里（QA 2026-12 抓到的真 bug：
-                               离屏预览里 ▾ 出现在 y≈143，而条在 y=250）。 */
-                            self.draw_icon(
-                                (sx + Self::COPY_MORE_W / 2) as f32,
-                                (y + h / 2) as f32,
-                                10.0,
-                                "chevron",
-                                self.pal.icon,
-                            );
-                        }
+                        let sx = ix + lw;
+                        /* 1px 分隔竖线（右段的第一个像素列就是它） */
+                        self.pfill(sx, y + 11, sx + 1, y + h - 11, self.pal.sep);
+                        /* 中点 = `y + h/2`。**别写成 `(y + h)/2`** —— 那算的是
+                           "条顶与条高之和的一半"（绝对坐标混进高度），
+                           会把 ▾ 画到条上方一百多像素的截图内容里（QA 2026-12 抓到的真 bug：
+                           离屏预览里 ▾ 出现在 y≈143，而条在 y=250）。 */
+                        self.draw_icon(
+                            (sx + COPY_MORE_W / 2) as f32,
+                            (y + h / 2) as f32,
+                            10.0,
+                            "chevron",
+                            self.pal.icon,
+                        );
                     } else {
+                        if press {
+                            self.pfill(ix + 2, y + 2, ix + iw - 2, y + h - 2, self.pal.press);
+                        } else if hover {
+                            if a == "cancel" {
+                                /* 取消是唯一带危险色的格子：悬停 = danger 14% */
+                                self.pfill_round_a(
+                                    ix + 2,
+                                    y + 2,
+                                    ix + iw - 2,
+                                    y + h - 2,
+                                    BTN_RADIUS,
+                                    self.pal.danger,
+                                    0.14,
+                                );
+                            } else {
+                                self.pfill_round(
+                                    ix + 2,
+                                    y + 2,
+                                    ix + iw - 2,
+                                    y + h - 2,
+                                    BTN_RADIUS,
+                                    self.pal.hover,
+                                );
+                            }
+                        }
                         /* 没有可撤/可重做的操作时图标**置灰**（实拍 `s-right.png` 里
                            撤销/重做就是灰的）。只改墨色，不改"能不能点"——
                            点一下仍然是无害的空操作。 */
@@ -11446,11 +11510,13 @@ impl Ctx {
                 key = "二级条可切形态";
             }
             BarKind::Act("copy") => {
-                key = if self.more_hover {
-                    "点右侧 ▾ 更多输出"
-                } else {
-                    "Ctrl+C"
-                };
+                /* AM-0013：分裂格两段各说各的 —— 左段沿用 `bar_label` 的
+                   「复制到剪贴板 Ctrl+C」；右段（`more_hover`）说清里面有哪几样输出。
+                   默认文案不再写"点右侧 ▾ 更多输出"：▾ 现在已经常态可见。 */
+                if self.more_hover {
+                    label = "更多输出";
+                    key = "保存 / 另存为 / 贴图 / 加入灵感板";
+                }
             }
             _ => {}
         }
@@ -11506,9 +11572,24 @@ impl Ctx {
     /// 再叠一层气泡会压住主条本身；必要的数值已经在 `draw_notice` 里报过）。
     fn draw_bar_tip(&mut self) {
         if let Some(i) = self.hover {
-            let cx = self.bar_item_x(i) + bar_w(self.bar_item(i)) / 2;
+            let k = self.bar_item(i);
+            let ix = self.bar_item_x(i);
+            let cx = match k {
+                /* AM-0013：复制分裂格的气泡要贴在**鼠标所在那一段**的上方
+                   （左 52 的复制 / 右 28 的更多输出），不贴在整格中心 ——
+                   否则右段的气泡会偏到左段头顶去。 */
+                BarKind::Act("copy") => {
+                    let lw = bar_w(k) - COPY_MORE_W;
+                    if self.more_hover {
+                        ix + lw + COPY_MORE_W / 2
+                    } else {
+                        ix + lw / 2
+                    }
+                }
+                _ => ix + bar_w(k) / 2,
+            };
             /* 二级条在下方时，气泡贴**主条上沿**，否则会被二级条顶掉 */
-            self.draw_tip(self.bar_item(i), cx, self.bar[1]);
+            self.draw_tip(k, cx, self.bar[1]);
         }
     }
 
@@ -12746,15 +12827,26 @@ extern "system" {
 /* ---------------- 窗口识别（光标下的顶层窗口） ----------------
 
    为什么不能只调一次 `WindowFromPoint`：覆盖层本身是整屏 topmost 的 layered 窗口，
-   那个 API 永远返回它自己。本进程的窗口要**排除**（截图覆盖层 / 贴图窗 / 托盘菜单 /
-   启动页），于是拿到本进程句柄后必须沿 z 序往下找第一个"别人的、可见的、含这个点"的窗口。
+   那个 API 永远返回它自己。所以 `WindowFromPoint` 命中不算数时，必须沿 z 序往下找
+   第一个"可见的、含这个点、且不是截图覆盖层自己"的窗口。
+
+   AM-0013（owner 2026-12-16 09:10）：**本进程不再一刀切排除**。以前 `pid == 自己`
+   就 return false，于是"截 AssetManager 自己的主窗 / 看图 / 灵感板 / 命令面板"统统一块
+   都框不出来（只能手拉矩形）。现在允许本进程窗口，但**覆盖层自身与它的 owned 辅助弹窗**
+   必须排除（见 `snip_self_window`）—— 否则 `GetTopWindow(0)` 第一轮就会把覆盖层自己
+   当成目标，窗口识别就变成"整屏一块"。
 
    `GetAncestor(GA_ROOT)` 把子控件（按钮、输入框）归到顶层窗；窗口矩形优先用
    `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` —— 它不含 Win10+ 那圈
    不可见的 8px 缩放边框，截出来才是用户眼睛看到的窗口。 */
 
 const GA_ROOT: u32 = 2;
+/// `GetAncestor(h, GA_ROOTOWNER)`：沿 owner 链拿到**最顶层那个 owner**。
+/// 覆盖层的 `EDIT` 输入框（`WS_POPUP`，owner = 覆盖层）靠它认出来。
+const GA_ROOTOWNER: u32 = 3;
 const GW_HWNDNEXT: u32 = 2;
+/// `GetWindow(h, GW_OWNER)`：**直接** owner（一层）。弹菜单 / owned 弹窗只有一层时靠它。
+const GW_OWNER: u32 = 4;
 const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
 /// 虚拟桌面 / UWP 挂起窗口会被 DWM "cloaked"：`IsWindowVisible` 仍为真，但用户看不见。
 const DWMWA_CLOAKED: u32 = 14;
@@ -12770,15 +12862,72 @@ fn is_desktop_shell(h: Hwnd) -> bool {
     matches!(name.as_str(), "Progman" | "WorkerW")
 }
 
-/// 这个窗口能不能被"识别"：别人家的、可见、没最小化、有尺寸、包含测试点。
+/// **本进程**窗口里哪些类名一定不是截图目标（AM-0013，纯函数，可单测）：
+///
+/// · `AMSnip*` —— 截图覆盖层的窗口类（`cls()` = `AMSnipNative`）以及以后可能加的
+///   snip 辅助类（同一前缀）；
+/// · `#32768` —— Win32 的系统菜单类（`TrackPopupMenu` 弹出的那种）。snip 的下拉 / 右键
+///   菜单是自绘在覆盖层画布上的，但万一路径上建出真菜单窗，它也是"我们自己的浮层"。
+///
+/// 这两个判据只在 **pid == 本进程** 时用得上：别的程序的 `#32768` 属于它自己，
+/// 依旧按原规则（可见 / 未最小化 / 含测试点）判定，口径没变。
+fn own_window_class_excluded(name: &str) -> bool {
+    name.starts_with("AMSnip") || name == "#32768"
+}
+
+/// 本进程窗口是不是"截图覆盖层自己 / 它的 owned 辅助弹窗"（AM-0013）。
+///
+/// 三条判据，任一命中就算 —— 覆盖层绝不能当截图目标：
+/// ① 就是覆盖层：`h == CUR`（`CUR` 存的是 `CreateWindowExW` 那个句柄，`pick_window_hwnd`
+///    本来就读它）；
+/// ② owner 链指向覆盖层：`GetAncestor(h, GA_ROOTOWNER) == CUR`（文字输入 `EDIT`
+///    就是 `CreateWindowExW(..., hwnd /* owner */, ...)` 建出来的）或
+///    `GetWindow(h, GW_OWNER) == CUR`（单层 owner 的弹出窗）；
+/// ③ 类名命中 `own_window_class_excluded`：`CUR` 还没写进去（`CUR == 0` 时 ①② 是空判据）
+///    或反过来 `CUR` 已清而窗口还没销毁时的兜底。
+///
+/// 注意：**不排除本进程的其它窗口**（主窗 / 看图 / 灵感板 / 命令面板 / 贴图窗）——
+/// 那是这一轮要能识别出来的东西。贴图窗本进程 topmost，`TopmostGuard::demote` 在
+/// 会话期间已经把它降到非 topmost，所以不会盖在覆盖层之上抢 z 序。
+unsafe fn snip_self_window(h: Hwnd) -> bool {
+    let cur = CUR.load(std::sync::atomic::Ordering::SeqCst);
+    if cur != 0 {
+        if h == cur {
+            return true;
+        }
+        if GetAncestor(h, GA_ROOTOWNER) == cur {
+            return true;
+        }
+        if GetWindow(h, GW_OWNER) == cur {
+            return true;
+        }
+    }
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
+    if n <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&buf[..n as usize]);
+    own_window_class_excluded(&name)
+}
+
+/// 这个窗口能不能被"识别"：可见、没最小化、不 cloaked、有尺寸、含测试点，
+/// 且不是（覆盖层自己 / 它的 owned 辅助弹窗）/ 桌面壳。
+///
+/// AM-0013：**本进程的正常窗口现在可以识别**（AssetManager 主窗 / 看图 / 灵感板 /
+/// 命令面板 —— 长截图滚动目标走同一个 `pick_window_hwnd`，滚自己窗口也合理）。
 unsafe fn window_ok(h: Hwnd, sx: i32, sy: i32) -> bool {
     if h == 0 {
         return false;
     }
-    /* 排除本进程：覆盖层、贴图窗、托盘菜单、启动页全是我们的 */
     let mut pid = 0u32;
     GetWindowThreadProcessId(h, &mut pid);
-    if pid == 0 || pid == std::process::id() {
+    if pid == 0 {
+        return false;
+    }
+    /* AM-0013：以前这里是 `pid == 0 || pid == 自己` → 一律 false。
+       现在只排除"覆盖层自己 + 它的 owned 辅助弹窗"，本进程的 app 窗口放行。 */
+    if pid == std::process::id() && snip_self_window(h) {
         return false;
     }
     if IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
@@ -12867,7 +13016,11 @@ unsafe fn force_foreground(h: Hwnd) {
     }
 }
 
-/// 屏幕坐标 (sx, sy) 下最顶层的"别人的窗口"句柄。
+/// 屏幕坐标 (sx, sy) 下最顶层的"可截图窗口"句柄。
+///
+/// AM-0013 起：**本进程的普通窗口也算**（AssetManager 主窗 / 看图 / 灵感板 / 命令面板），
+/// 只有覆盖层自身与它的 owned 辅助弹窗被 `window_ok` → `snip_self_window` 挡掉。
+/// 所以这条路径同时服务"窗口截图"和"长截图滚动目标"（后者滚自己窗口也合理）。
 unsafe fn pick_window_hwnd(sx: i32, sy: i32) -> Hwnd {
     let hit = WindowFromPoint(PointI { x: sx, y: sy });
     if hit != 0 {
@@ -15676,8 +15829,9 @@ unsafe fn long_deepest_child(top: Hwnd, sx: i32, sy: i32) -> Hwnd {
 /// 真实输入时，它还有一线机会；而且它对**同进程 / 老式 win32 控件**其实是有效的。
 ///
 /// 目标窗口用 `pick_window_hwnd` 找 —— 它已经解决了"覆盖层整屏 topmost，
-/// `WindowFromPoint` 只会命中自己"这个坑（沿 z 序往下找第一个"别人的、可见的、
-/// 含这个点的"顶层窗）。**不能再走"先 SW_HIDE 再 WindowFromPoint"**：
+/// `WindowFromPoint` 只会命中自己"这个坑（沿 z 序往下找第一个可见的、含这个点、
+/// AM-0013 起也认本进程 app 窗、但排除覆盖层与 owned 辅助弹窗的顶层窗）。
+/// **不能再走"先 SW_HIDE 再 WindowFromPoint"**：
 /// 那正是闪烁的来源，何况现在已经不藏窗口了，那个顺序根本拿不到目标。
 /// 拿到顶层窗之后再 `long_deepest_child` 往内容层里钻。
 #[cfg(not(test))]
@@ -15769,8 +15923,9 @@ unsafe fn long_scroll_target(sx: i32, sy: i32) -> u32 {
        但要现读而不是写死 `cur`：真机上别的程序可能在这一滚的间隙抢走前台。 */
     let prev = GetForegroundWindow();
     /* ② 找出这一滚该交给谁。`pick_window_hwnd` 已经解决了"覆盖层整屏 topmost，
-       `WindowFromPoint` 只会命中自己"这个坑（沿 z 序往下找第一个"别人的、可见的、
-       含这个点的"顶层窗），兜底路径 `long_post_scroll` 用的也是它。 */
+       `WindowFromPoint` 只会命中自己"这个坑（沿 z 序往下找第一个可见的、含这个点、
+       AM-0013 起也认本进程 app 窗、但排除覆盖层与 owned 辅助弹窗的顶层窗），
+       兜底路径 `long_post_scroll` 用的也是它。 */
     let target = pick_window_hwnd(sx, sy);
     /* ③ **先激活，再注入**。顺序颠倒（先注入后激活）等于白滚：未激活的
        Chromium 收到滚轮当场丢掉，不会"等激活了再补处理"。
@@ -18943,14 +19098,15 @@ mod bar_preview {
                 c.tool = Tool::Pen;
                 /* 悬停落在**取消**那一格上（最右第二个，放大后能看清 danger 悬停底） */
                 c.hover = Some(bar_index(|k| matches!(k, BarKind::Act("cancel"))));
-                /* 复制格的 ▾ 只在悬停时出现，这里强制打开以便核对 */
+                /* AM-0013：复制格的 ▾ 与分隔线现在**常态可见**，`more_hover` 只影响
+                   气泡文案与右段 hover 底 —— 这里仍强制打开，好让预览里两段都验到 */
                 c.more_hover = true;
                 c.draw_bar();
                 c.draw_bar_tip();
 
                 /* 命中几何对账表：x 相对 `bar[0]`、宽、以及条总宽。
-                   只打印一次（dark 那轮），QA 拿它逐格比对实拍（`.workbuddy/s-bar.png`：
-                   13 个格子步长 40、两个分隔槽 5、总宽 530）。 */
+                   只打印一次（dark 那轮），QA 拿它逐格比对（AM-0013 起：
+                   13 个普通格步长 40、复制分裂格 80、两个分隔槽 5、总宽 610）。 */
                 if tag == "dark" {
                     let mut line = String::from("bar_item_x:");
                     for i in 0..c.bar_len() {
@@ -18971,14 +19127,14 @@ mod bar_preview {
                 write_bmp(&out, w, h, px);
                 println!("preview: {}", out.display());
 
-                /* 放大复制格（一格两用：左段复制 / 右段 ▾） */
+                /* 放大复制分裂格（AM-0013：整格 80 = 左 52 复制 / 右 28 ▾） */
                 let (zy, zh) = (c.bar[1] - 6, BAR_H + 12);
                 write_zoom(
                     &c,
                     &format!("am-zoom-copy-{tag}-v3.bmp"),
                     c.bar_item_x(bar_index(|k| matches!(k, BarKind::Act("copy")))) - 6,
                     zy,
-                    BTN_W + 12,
+                    COPY_CELL_W + 12,
                     zh,
                     8,
                     w,
@@ -21501,8 +21657,13 @@ mod bar_preview {
                 2,
                 "分隔线必须是 2 条（实拍在'橡皮擦之后'与'重做之后'）"
             );
-            /* 布局宽度必须等于 14×40 + 2×5（实拍 530 + 「更多」格的 40） */
-            assert_eq!(bar_total_w(), 14 * 40 + 2 * 5, "主条总宽要与实拍一致");
+            /* 布局宽度必须等于 13×40 + 复制分裂格 80 + 2×5（AM-0013：复制格 2× 宽之后
+               总宽 = 610；其余 13 格与 2 个分隔槽的几何一个像素没动） */
+            assert_eq!(
+                bar_total_w(),
+                13 * BTN_W + COPY_CELL_W + 2 * SEP_W,
+                "主条总宽必须是 13 个普通格 + 1 个复制分裂格(80) + 2 个分隔槽"
+            );
 
             /* ② 主条第 i 项中心必须命回第 i 项 */
             for i in 0..c.bar_len() {
@@ -21692,7 +21853,7 @@ mod bar_preview {
     #[test]
     fn toolbar_only_appears_with_selection() {
         unsafe {
-            /* 画布要够宽：工具栏约 570px，提示面板又在右下角，
+            /* 画布要够宽：工具栏约 610px（AM-0013 复制格加宽 +40），提示面板又在右下角，
                两者在窄画布上会重叠，数出来的像素就分不清是谁画的。 */
             let (mut c, bmp) = mk_ctx(1700, 500, Palette::dark());
 
@@ -21861,14 +22022,23 @@ mod bar_preview {
             c.tool = Tool::Select;
 
             assert_eq!(c.bar_len(), 16, "主条必须是 16 格");
-            assert_eq!(bw, 14 * BTN_W + 2 * SEP_W, "总宽必须等于 14 格 + 2 槽");
+            assert_eq!(
+                bw,
+                13 * BTN_W + COPY_CELL_W + 2 * SEP_W,
+                "总宽必须等于 13 个普通格 + 复制分裂格 80 + 2 槽"
+            );
 
             let my = c.bar[1] + BAR_H / 2;
             for i in 0..c.bar_len() {
                 let k = c.bar_item(i);
                 let ix = c.bar_item_x(i);
                 let iw = bar_w(k);
-                let want_w = if matches!(k, BarKind::Sep) { SEP_W } else { BTN_W };
+                /* AM-0013：只有复制格是 80（左 52 / 右 28），其余非分隔格仍是 40 */
+                let want_w = match k {
+                    BarKind::Sep => SEP_W,
+                    BarKind::Act("copy") => COPY_CELL_W,
+                    _ => BTN_W,
+                };
                 assert_eq!(iw, want_w, "第 {i} 格（{k:?}）宽度不对");
 
                 /* 中心 + 左右最内侧一个像素：三处都必须是它自己 */
@@ -22065,10 +22235,16 @@ mod bar_preview {
         }
     }
 
-    /// ④ 复制格：热区是右侧 14px（左段 = 直接复制），▾ **必须画在这一格里面**。
+    /// ④ 复制分裂格（AM-0013）：整格 80 = 左 52 复制 + 右 28 展开输出菜单；
+    /// 命中边界、菜单锚点、**常态可见的分隔竖线 + ▾**、以及两段各自的悬停底。
     ///
-    /// 后半句是这条测试的重点：只验"点右段能展开菜单"会漏掉"▾ 画到别处去了"——
-    /// 那种错在离屏预览里是一颗飘在截图上的小箭头，肉眼像噪点。
+    /// 原来这条是"右段 14px、▾ 只在悬停时才画"的口径（owner 2026-12-16 反馈：
+    /// 太窄 + ▾ 看不见 = 用户以为这一格只能点一下）。现在反过来钉死：
+    /// · 宽度 80 / 左 52 / 右 28 —— 常量与 `bar_w` 同源；
+    /// · 点左段 = 复制、点右段 = 展开菜单，边界像素归右段（与画出来的竖线同一列）；
+    /// · **不悬停时**右段就已经画着 ▾、分隔竖线整条都在（"可展开"一眼可见）；
+    /// · 悬停哪一段只亮哪一段（两段是两个入口）；
+    /// · ▾ 只许画在这一格里面（行长错了会变成飘在截图上的小箭头）。
     #[test]
     fn copy_chevron_lives_inside_the_copy_cell() {
         unsafe {
@@ -22087,24 +22263,56 @@ mod bar_preview {
             let top = c.bar[1];
             let mid = top + BAR_H / 2;
 
-            /* 热区：右 14px 展开菜单，左 26px 直接复制 */
-            assert!(
-                c.copy_more_hit(ix + BTN_W - Ctx::COPY_MORE_W, mid),
-                "右段起点必须展开菜单"
+            /* ---- 几何：80 = 左 52 + 右 28（绘制、命中、气泡全读这一份） ---- */
+            assert_eq!(COPY_CELL_W, 80, "复制分裂格总宽必须是 80（BTN_W × 2）");
+            assert_eq!(COPY_MORE_W, 28, "右段（展开输出菜单）必须是 28");
+            assert_eq!(COPY_CELL_W - COPY_MORE_W, 52, "左段（复制）必须是 52");
+            assert_eq!(bar_w(BarKind::Act("copy")), COPY_CELL_W, "bar_w 必须走 COPY_CELL_W");
+            assert_eq!(
+                bar_w(BarKind::Act("save")),
+                BTN_W,
+                "其它动作格仍是 BTN_W（只有复制格变宽）"
             );
-            assert!(c.copy_more_hit(ix + BTN_W - 1, mid), "右段最后一个像素也是热区");
+
+            /* ---- 命中：右 28px 展开菜单，左 52px 直接复制 ---- */
             assert!(
-                !c.copy_more_hit(ix + BTN_W - Ctx::COPY_MORE_W - 1, mid),
+                c.copy_more_hit(ix + COPY_CELL_W - COPY_MORE_W, mid),
+                "右段起点必须展开菜单（边界像素归右段）"
+            );
+            assert!(
+                c.copy_more_hit(ix + COPY_CELL_W - 1, mid),
+                "右段最后一个像素也是热区"
+            );
+            assert!(
+                !c.copy_more_hit(ix + COPY_CELL_W - COPY_MORE_W - 1, mid),
                 "左段最后一像素必须还是「直接复制」，不许被 ▾ 抢走"
             );
             assert!(!c.copy_more_hit(ix + 4, mid), "左段不该是展开菜单");
-            assert!(!c.copy_more_hit(ix + BTN_W - 2, top - 1), "条外不算热区");
-            assert!(!c.copy_more_hit(ix + BTN_W - 2, top + BAR_H), "条外不算热区");
+            /* 复制图标画在左段中心（`lw / 2` = 26）：点图标 = 复制，不许变成"展开菜单" */
+            assert!(
+                !c.copy_more_hit(ix + (COPY_CELL_W - COPY_MORE_W) / 2, mid),
+                "复制图标中心必须属于左段"
+            );
+            assert!(!c.copy_more_hit(ix + COPY_CELL_W - 2, top - 1), "条外不算热区");
+            assert!(!c.copy_more_hit(ix + COPY_CELL_W - 2, top + BAR_H), "条外不算热区");
+            /* 右缘之外（下一格）不归它 */
+            assert!(!c.copy_more_hit(ix + COPY_CELL_W, mid), "复制格右缘外是「更多」格");
 
-            /* 常态（不悬停、不悬停右段）：右段必须是干净的面板底 —— 实拍里没有 ▾。
-               取样区避开条**自身的圆角**（复制格在最右端，3px 圆角会削掉 2 个像素）：
-               横向让到右边界内 2px、纵向让到上下各 4px，中间那块必须与面板底一致。 */
-            let (rx0, rx1) = (ix + BTN_W - Ctx::COPY_MORE_W + 2, ix + BTN_W - 2);
+            /* ---- 菜单右缘仍然贴复制格右缘（`menu_layout` 的 `right` 锚点） ---- */
+            c.menu_open = true;
+            c.menu_layout();
+            assert!(c.menu[2] > 0, "菜单没算出来");
+            assert_eq!(
+                c.menu[0] + c.menu[2],
+                ix + COPY_CELL_W,
+                "输出菜单右缘必须贴复制分裂格右缘（宽了之后锚点要跟着右移）"
+            );
+            c.menu_open = false;
+            c.menu = [0; 4];
+
+            /* ---- 像素：分隔竖线 + ▾ **常态可见** ---- */
+            let lw = COPY_CELL_W - COPY_MORE_W; // 52
+            let (rx0, rx1) = (ix + lw + 2, ix + COPY_CELL_W - 2); // 右段内部（避开竖线与圆角）
             let (ry0, ry1) = (top + 4, top + BAR_H - 4);
             fill_solid(&c, w, h, 0x808080);
             c.hover = None;
@@ -22112,43 +22320,90 @@ mod bar_preview {
             c.draw_bar();
             let cell_bg = bgr(&c, ix + 2, top + 2);
             let mut ink0 = 0;
+            let mut min_y0 = i32::MAX;
+            let mut max_y0 = i32::MIN;
             for y in ry0..ry1 {
                 for x in rx0..rx1 {
                     if bgr(&c, x, y) != cell_bg {
                         ink0 += 1;
+                        min_y0 = min_y0.min(y);
+                        max_y0 = max_y0.max(y);
                     }
                 }
             }
-            assert_eq!(ink0, 0, "常态下复制格右段不该有任何像素（实拍没有 ▾）");
-
-            /* 悬停右段：▾ 必须出现在**这一格**的右段里 */
-            c.more_hover = true;
-            c.draw_bar();
-            let cell_bg = bgr(&c, ix + 2, top + 2);
-            let mut ink = 0;
-            let mut min_y = i32::MAX;
-            let mut max_y = i32::MIN;
-            for y in ry0..ry1 {
-                for x in rx0..rx1 {
-                    if bgr(&c, x, y) != cell_bg {
-                        ink += 1;
-                        min_y = min_y.min(y);
-                        max_y = max_y.max(y);
-                    }
-                }
-            }
-            assert!(ink >= 6, "悬停右段时 ▾ 没画出来（只画了 {ink} 个像素）");
             assert!(
-                min_y >= top && max_y < top + BAR_H,
-                "▾ 画出了复制格（y ∈ {min_y}..={max_y}，格子是 {top}..{}）",
+                ink0 >= 6,
+                "常态（不悬停）下右段就必须画着 ▾ —— 这一轮的目的就是让它常态可见（只画了 {ink0} 个像素）"
+            );
+            assert!(
+                min_y0 >= top && max_y0 < top + BAR_H,
+                "▾ 画出了复制格（y ∈ {min_y0}..={max_y0}，格子是 {top}..{}）",
                 top + BAR_H
             );
+            /* 分隔竖线：`ix + lw` 那一列，上下各内缩 11（18 行全在） */
+            let mut seps = 0;
+            for y in top + 11..top + BAR_H - 11 {
+                if bgr(&c, ix + lw, y) != cell_bg {
+                    seps += 1;
+                }
+            }
+            assert_eq!(
+                seps,
+                BAR_H - 22,
+                "常态下分隔竖线必须整条可见（只量到 {seps}/{} 个像素）",
+                BAR_H - 22
+            );
+            /* 竖线左边那一列仍是干净底：命中边界（`>= ix + lw`）与画出来的线同一列 */
+            assert_eq!(
+                bgr(&c, ix + lw - 1, top + 12),
+                cell_bg,
+                "分隔线不许侵占左段"
+            );
+
+            /* ---- 两段各自的悬停底（整格一起亮会又糊回"一个入口"） ---- */
+            /* `bgr()` 返回的是 **B, G, R**（`bits` 的字节序），别按 RGB 比 */
+            let bgr_of = |v: u32| {
+                (
+                    (v & 0xFF) as u8,
+                    ((v >> 8) & 0xFF) as u8,
+                    ((v >> 16) & 0xFF) as u8,
+                )
+            };
+            let hov = bgr_of(pal.hover);
+            c.hover = Some(i);
+            c.more_hover = false;
+            c.draw_bar();
+            assert_eq!(bgr(&c, ix + 4, top + 8), hov, "悬停左段时左段要有 hover 底");
+            assert_eq!(
+                bgr(&c, ix + lw + 4, top + 20),
+                cell_bg,
+                "悬停左段时右段不该跟着亮"
+            );
+            c.more_hover = true;
+            c.draw_bar();
+            assert_eq!(bgr(&c, ix + lw + 4, top + 8), hov, "悬停右段时右段要自己亮");
+            assert_eq!(
+                bgr(&c, ix + 4, top + 8),
+                cell_bg,
+                "悬停右段时左段不该亮（两段是两个入口）"
+            );
+            /* 悬停右段时 ▾ 仍在格子里面（悬停底不许把它盖掉）。
+               ▾ 是抗锯齿画的：只量"与悬停底不同的像素"，别拿纯墨色做等值比较。 */
+            let mut ink1 = 0;
+            for y in ry0..ry1 {
+                for x in rx0..rx1 {
+                    if bgr(&c, x, y) != hov {
+                        ink1 += 1;
+                    }
+                }
+            }
+            assert!(ink1 >= 6, "悬停右段时 ▾ 被 hover 底盖掉了（只量到 {ink1} 个图标像素）");
 
             /* 更关键的一条：**主条以外的区域一个像素都不许被画**。
                `(y + h) / 2` 这类"取中点"写错时，▾ 会跑到条外的画面上。 */
             let above_y = (top + BAR_H) / 2; // 写错时的落点（正中偏上）
             for y in above_y - 8..above_y + 8 {
-                for x in ix..ix + BTN_W {
+                for x in ix..ix + COPY_CELL_W {
                     assert_eq!(
                         bgr(&c, x, y),
                         (0x80, 0x80, 0x80),
@@ -29947,18 +30202,23 @@ mod am0007_qa_tests {
         }
     }
 
-    /* ==================== R7：面板 12 行逐条钉住 ==================== */
+    /* ==================== R7：面板 15 行逐条钉住 ==================== */
     /// 工程师的 `keys_panel_lists_every_new_shortcut` 只验"面板里有这五个词"。
-    /// 这里把 12 行**整表钉死**（双记帐）：谁把 F1 / Del / Ctrl+R / A 删掉，
+    /// 这里把整表**钉死**（双记帐）：谁把 F1 / Del / Ctrl+R / A 删掉，
     /// 或把键帽改成代码里没人接的东西，都必须先改这张表。
     ///
     /// ⚠ 诚实边界：本条只覆盖"面板这一侧"。另一侧（`WM_KEYDOWN` /
     /// `WM_RBUTTONDOWN` / `wheel_at` 真有没有接）**机器验不了** ——
     /// 除非把键盘分派抽成纯函数。本轮由 QA 人工逐条核对（见验收报告）。
+    ///
+    /// AM-0013：**17 → 15 行** —— 撤掉「Ctrl+C 复制到剪贴板」与「Esc 取消」两行
+    /// （它们的键位已在复制格 / 取消格 / 贴图格 / 保存格 / 撤销格的悬停气泡里，
+    /// 见 `bar_label`；面板再列一遍是重复信息）。
     #[test]
     fn qa_keys_panel_is_pinned_to_the_twelve_documented_rows() {
-        /* T1 加 `C`（复制色值并退出）、T2 加 `O`（显示/隐藏指针）→ 12 条变 14 条；0.7.0 加 `, .` / `Tab` / `WASD` → 17 条 */
-        let want: [(&str, &str); 17] = [
+        /* T1 加 `C`（复制色值并退出）、T2 加 `O`（显示/隐藏指针）→ 12 条变 14 条；
+           0.7.0 加 `, .` / `Tab` / `WASD` → 17 条；AM-0013 撤掉 Ctrl+C 与 Esc 两行 → 15 条 */
+        let want: [(&str, &str); 15] = [
             ("框外拖", "再框一块"),
             ("再点工具", "回到选框"),
             ("滚轮", "线条粗细"),
@@ -29969,15 +30229,17 @@ mod am0007_qa_tests {
             ("Ctrl+R", "旋转"),
             ("Del", "删除"),
             ("Ctrl+A", "选中整屏"),
-            ("Ctrl+C", "复制到剪贴板"),
             ("C", "复制色值并退出"),
-            ("Esc", "取消"),
             ("O", "隐藏鼠标指针"),
             (",+.", "回溯"),
             ("Tab", "检测"),
             ("W+A+S+D", "指针移动"),
         ];
-        assert_eq!(KEYS_ROWS.len(), 17, "面板行数必须是 17（0.7.0 加 , . / Tab / WASD）");
+        assert_eq!(
+            KEYS_ROWS.len(),
+            15,
+            "面板行数必须是 15（AM-0013：Ctrl+C / Esc 两行已由控件气泡承载）"
+        );
         for (i, (keys, desc)) in want.iter().enumerate() {
             let joined = KEYS_ROWS[i].0.join("+");
             assert_eq!(joined, *keys, "第 {i} 行的键帽变了：{joined} != {keys}");
@@ -29997,7 +30259,16 @@ mod am0007_qa_tests {
                 keys.join("+")
             );
         }
-        assert_eq!(keys_panel_h(17), 24 + 24 * 17);
+        /* AM-0013：这两行撤掉之后**不许再回来**（再回来 = 又和控件气泡重复） */
+        for gone in ["Ctrl+C", "Esc", "Ctrl+S", "Ctrl+Z"] {
+            assert!(
+                !KEYS_ROWS.iter().any(|(keys, _, _)| keys.join("+") == gone),
+                "「{gone}」已由控件悬停气泡承载（`bar_label`），面板不许再列一遍"
+            );
+        }
+        /* 面板高度跟着行数走（15 行） */
+        assert_eq!(keys_panel_h(15), 24 + 24 * 15);
+        assert_eq!(keys_panel_h(KEYS_ROWS.len()), 24 + 24 * 15);
     }
 
     /* ================================================================================
@@ -34331,5 +34602,124 @@ mod cursor_tests {
             DeleteDC(c.mem);
             DeleteObject(bmp);
         }
+    }
+}
+
+/* ================================================================================
+   AM-0013 · 截图 UX 三项（owner 2026-12-16 09:10 截图反馈）的**纯函数侧**回归锁
+
+   只钉"不用真窗口 / 真 GDI 就能验"的那一半；像素级与命中级的断言分别在
+   `bar_preview::copy_chevron_lives_inside_the_copy_cell`（复制分裂格）与
+   `am0007_qa_tests::qa_keys_panel_is_pinned_to_the_twelve_documented_rows`（面板行表）。
+
+   ① 复制分裂格：80 = 左 52 + 右 28，且**只有它**不是 `BTN_W`；
+   ② 面板撤掉的两行所承载的快捷键，**必须还挂在控件气泡里**（`bar_label`），
+      否则"撤行"就变成"把提示删了"；
+   ③ `window_ok` 放行本进程窗口之后，**哪些本进程类名仍必须排除**（覆盖层自身 +
+      系统菜单）—— 这一条是 AC-6 的静态护栏：真窗口识别只能在实机上验（见交付说明
+      `not_run` 的一项），但"排除判据的类名侧"可以在这里钉死。
+   ================================================================================ */
+#[cfg(test)]
+mod am0013_tests {
+    use super::*;
+
+    /// ① 复制分裂格几何：80 / 52 / 28；其余 13 格仍是 40，总宽 = 610。
+    #[test]
+    fn copy_split_cell_is_80_with_52_and_28_halves() {
+        assert_eq!(BTN_W, 40, "普通格步长没变");
+        assert_eq!(COPY_CELL_W, 80, "复制分裂格总宽 = BTN_W × 2");
+        assert_eq!(COPY_MORE_W, 28, "右段（展开输出菜单）= 28");
+        assert_eq!(COPY_CELL_W - COPY_MORE_W, 52, "左段（复制）= 52");
+
+        assert_eq!(
+            bar_w(BarKind::Act("copy")),
+            COPY_CELL_W,
+            "bar_w 必须对 copy 返回 2× 宽（命中/布局/绘制都读它）"
+        );
+        for k in [
+            BarKind::Act("undo"),
+            BarKind::Act("redo"),
+            BarKind::Act("cancel"),
+            BarKind::Act("pin"),
+            BarKind::Act("save"),
+            BarKind::Act("more"),
+            BarKind::Tool(Tool::Rect),
+            BarKind::Tool(Tool::Eraser),
+        ] {
+            assert_eq!(bar_w(k), BTN_W, "{k:?} 仍是 BTN_W（只加宽复制格）");
+        }
+        assert_eq!(bar_w(BarKind::Sep), SEP_W);
+
+        /* 主条总宽：16 格 = 13 个普通格 + 1 个复制格 + 2 个分隔槽（`bar_gap` 恒 0） */
+        assert_eq!(BAR.len(), 16);
+        let total: i32 = BAR.iter().map(|k| bar_w(*k)).sum();
+        assert_eq!(
+            total,
+            13 * BTN_W + COPY_CELL_W + 2 * SEP_W,
+            "总宽必须等于 13 个普通格 + 复制分裂格 80 + 2 槽"
+        );
+        assert_eq!(total, 610, "AM-0013 之后主条总宽 = 610（旧 570 + 40）");
+    }
+
+    /// ② 面板撤掉 `Ctrl+C` / `Esc` 两行之后，**这些键位必须在控件气泡里还查得到**
+    /// （`bar_label` = `draw_tip` 的第一/第二段）。
+    ///
+    /// 这条锁的是"撤行"的前提：前提不成立就变成把提示删了 —— 用户既看不到面板行、
+    /// 也看不到气泡，那个键就等于从界面上消失了。
+    #[test]
+    fn shortcuts_dropped_from_panel_still_live_in_cell_tips() {
+        /* 复制格：默认（左段）文案 = 「复制到剪贴板」+「Ctrl+C」 */
+        let (label, key) = bar_label(BarKind::Act("copy"));
+        assert_eq!(label, "复制到剪贴板", "复制格默认气泡的标题");
+        assert_eq!(key, "Ctrl+C", "复制格默认气泡必须写着 Ctrl+C");
+        assert!(
+            !key.contains("▾"),
+            "▾ 与分隔线现在常态可见，气泡不该再写'点右侧 ▾'那类旧提示：{key:?}"
+        );
+
+        /* 贴图格：AM-0013 把「中键 贴图」从面板行补进了这个气泡 */
+        let (label, key) = bar_label(BarKind::Act("pin"));
+        assert_eq!(label, "贴图");
+        assert_eq!(key, "Ctrl+P · 中键", "中键贴图必须在贴图格气泡里可见");
+        assert!(key.contains("中键"), "贴图气泡必须提到中键");
+
+        /* 撤掉那一行里剩下的两块键位：取消格 Esc / 撤销格 Ctrl+Z，外加保存格 Ctrl+S */
+        for (act, want) in [("cancel", "Esc"), ("undo", "Ctrl+Z"), ("save", "Ctrl+S")] {
+            let (_label, key) = bar_label(BarKind::Act(act));
+            assert_eq!(key, want, "{act} 格气泡必须写着 {want}（面板已不列）");
+        }
+    }
+
+    /// ③ 本进程窗口放行之后**哪些类名仍必须排除**（AC-6 的静态护栏）。
+    ///
+    /// 只验纯函数那一半：覆盖层自身类 `AMSnipNative`（前缀 `AMSnip*` 全算）与
+    /// 系统菜单 `#32768`。**不验**真窗口的 owner 链（`snip_self_window` 里那两条
+    /// `GetAncestor(GA_ROOTOWNER)` / `GetWindow(GW_OWNER)`）—— 那要真 HWND，
+    /// 离屏测试里造不出来（见交付说明）。
+    #[test]
+    fn own_process_windows_keep_excluding_overlay_and_system_menu() {
+        /* 覆盖层类与它的前缀族 */
+        assert!(own_window_class_excluded("AMSnipNative"));
+        assert!(own_window_class_excluded("AMSnipNativePopup"));
+        assert!(own_window_class_excluded("AMSnipEdit"));
+        /* 系统菜单（`TrackPopupMenu` 那类） */
+        assert!(own_window_class_excluded("#32768"));
+
+        /* 本进程的**正常**窗口类不许被类名挡掉：主窗 / WebView / 文字输入控件
+           （`EDIT` 只有在 owner 链指向覆盖层时才排除 —— 那半在 `snip_self_window`） */
+        for ok in [
+            "Window Class",
+            "Chrome_WidgetWin_1",
+            "EDIT",
+            "Tauri Window",
+        ] {
+            assert!(
+                !own_window_class_excluded(ok),
+                "{ok:?} 是本进程正常窗/控件，不该被类名判据排除"
+            );
+        }
+        /* 空类名 / 别家类名也不该被误判 */
+        assert!(!own_window_class_excluded(""));
+        assert!(!own_window_class_excluded("Notepad"));
     }
 }

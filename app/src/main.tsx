@@ -59,9 +59,11 @@ if (!aux) {
    而惯性滚动会把一次滚轮拆成十几帧合成事件 —— 我们的"滚轮缩放窗口"会被放大十几倍。 */
 if (!aux) installMomentumScroll();
 
-/* 滚动条「靠近变粗」：指针进容器右缘 14px 内就给那个容器挂 .scroll-hot。
-   ::-webkit-scrollbar 只认宿主元素的类，所以必须逐个容器挂，不能挂在父级。 */
-if (!aux) installScrollHot();
+/* 滚动条「靠近变粗」（见 lib/scrollHot.ts）：指针进容器右缘 14px 内就给那个容器挂热态类。
+   ::-webkit-scrollbar 只认宿主元素的类，所以必须逐个容器挂，不能挂在父级。
+   aux 窗（Board / Palette / Peek）同样有可滚内容（层列表、菜单等），所以除 Snip 外都装；
+   Snip 是截屏覆盖层、没有滚动容器，且拖动选区时不应再多做每帧 elementFromPoint 命中测试。 */
+if (!isSnip) installScrollHot();
 
 /* 帧预算埋点（P3 T43）：默认关，`?perf=1` 或 localStorage["am.perf"]="1" 才真的开始采样。
    永远挂上 window.__amPerf() 供自测脚本读一份当前统计。 */

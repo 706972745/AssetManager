@@ -70,7 +70,7 @@
   height: 100%;
   display: block;
   object-fit: contain;
-  border-radius: 4px;
+  border-radius: var(--r-4);
 }
 .titlebar-title {
   font-size: var(--fs-13);
@@ -197,10 +197,11 @@
   border-color: var(--ui-line-hover);
 }
 .topbar-field:focus {
-  /* FM `app.css:8304-8307`：聚焦只把描边换成强调色，**不加光晕**（纸墨体系不堆投影，
-     而且 3px 蓝雾会让输入框在浅色下显脏）。`--accent` 与 `--ui-accent` 同值，
-     这里写 `--ui-accent` 与 FM 的字面用法对齐。 */
-  border-color: var(--ui-accent);
+  /* 聚焦：边框转焦点色 + 2px 强调色外圈（offset 1px），**不加光晕**
+     —— 照 FontManager 控件归一的输入框焦点写法。 */
+  border-color: var(--focus-ring);
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
   background: var(--ui-panel);
   box-shadow: none;
 }
@@ -298,7 +299,7 @@
 }
 .topbar-size input[type="range"]::-webkit-slider-runnable-track {
   height: 2px;
-  border-radius: 1px;
+  border-radius: 1px; /* 滑杆轨道 1px：轨道语义值（C 级），保留字面量 */
   background: var(--ui-line);
 }
 .topbar-size input[type="range"]::-webkit-slider-thumb {
@@ -434,7 +435,7 @@
   background: var(--ui-bg);
   box-shadow: 10px 0 28px rgba(0, 0, 0, 0.1);
   transform: translateX(-100%);
-  transition: transform 170ms var(--t-base, ease);
+  transition: transform var(--t-quick) var(--ease-out);
   /* 收起只做 transform，但里面的分组/标签/快照面板各自还跑着 110ms 的高度过渡，
      窗口矮的时候它们的总高也会超过侧栏盒子 —— 越出盒子就会在滑出/收起的中途
      "露出半截"。这里统一裁掉（提示气泡 / 右键菜单 / 拖拽浮层都是 portal 到 body 的，
@@ -716,7 +717,7 @@
   position: absolute;
   /* 0.4.26 对齐最新设计稿：瓦片 5px 圆角 + 载入期用 --e2 垫底（设计稿 `.thumb`）。
      原来是无圆角的"满铺"，在 8px 间隙下边界靠图自己的边缘撑着，缩略图偏亮时糊成一片。 */
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: var(--e2);
   overflow: hidden;
   cursor: default;
@@ -731,7 +732,7 @@
   pointer-events: none;
   background: transparent;
   opacity: 0;
-  transition: opacity 0.16s ease;
+  transition: opacity var(--t-quick) var(--ease-std);
 }
 /* 三态加载（T07）：新图 `.in` 才淡入；底下那张 `.ghost` 是"上一张"，
    加 6px 模糊 + 3% 放大垫着 —— 切档位 / 拖窗口宽度时不会闪白一片。 */
@@ -829,7 +830,7 @@
    而右下角这块小方块是最好的"我看的是哪一张"的锚点（owner 2026-11-19 要求）。
    写在这条之后是为了压住上面的 hover 规则（两次特异性相同，后写的赢）。 */
 .tile.sel .tile-badge {
-  color: #fff;
+  color: var(--on-accent);
   background: var(--accent);
   border-color: transparent;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
@@ -841,7 +842,7 @@
   bottom: 0;
   padding: 16px 8px 6px;
   font-size: var(--fs-11);
-  color: #f5f5f2;
+  color: #f5f5f2; /* 叠在缩略图暗化渐变上的标题：固定浅色，不随主题 */
   background: linear-gradient(to top, rgba(0, 0, 0, 0.66), rgba(0, 0, 0, 0));
   white-space: nowrap;
   overflow: hidden;
@@ -921,13 +922,13 @@
   flex: 1;
   min-width: 40px;
   height: 3px;
-  border-radius: 2px;
+  border-radius: var(--r-2);
   background: rgba(var(--ink-rgb), 0.08);
   overflow: hidden;
 }
 .progress-fill {
   height: 100%;
-  border-radius: 2px;
+  border-radius: var(--r-2);
   background: var(--accent);
 }
 /* 总数未知（我们的分页拿不到 total）：用循环扫光表达「还在取」 */
@@ -990,7 +991,7 @@
   place-items: center;
   width: 56px;
   height: 56px;
-  border-radius: 8px;
+  border-radius: var(--r-8);
   margin-bottom: 14px;
   color: var(--accent);
   background:
@@ -1064,7 +1065,7 @@
 .detail.is-pop {
   position: fixed;
   border: 1px solid var(--hairline);
-  border-radius: 12px;
+  border-radius: var(--r-12);
   /* 浮层压在图上，必须实底（原来 2% 墨底是为了和网格"同色"，这里会透） */
   background: var(--e1);
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
@@ -1111,7 +1112,7 @@
   transform: translateY(-50%);
   width: 1px;
   height: 30px;
-  border-radius: 1px;
+  border-radius: var(--r-anchor);
   background: transparent;
   transition: background var(--t-quick);
 }
@@ -1147,7 +1148,7 @@
   letter-spacing: 0.07em;
   padding: 3px 5px;
   border: 1px solid var(--hairline);
-  border-radius: 3px;
+  border-radius: var(--r-2);
   color: var(--text-2);
   background: var(--ui-panel);
 }
@@ -1164,7 +1165,7 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   transition: background var(--t-quick), color var(--t-quick);
 }
 .detail-title:hover {
@@ -1178,7 +1179,7 @@
   width: 100%;
   aspect-ratio: 1 / 1;
   border: 1px solid rgba(var(--ink-rgb), 0.07);
-  border-radius: 8px;
+  border-radius: var(--r-8);
   background: linear-gradient(180deg, rgba(var(--ink-rgb), 0.035), rgba(var(--ink-rgb), 0.015));
   /* **只纵向滚**：横向多出来的部分没有可拖的地方，只会被切掉看不到 */
   overflow-x: hidden;
@@ -1210,7 +1211,7 @@
 .mine-swatch {
   width: 22px;
   height: 22px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   border: 1px solid rgba(var(--ink-rgb), 0.14);
   transition: transform var(--t-quick), border-color var(--t-quick);
 }
@@ -1277,7 +1278,7 @@
   width: 100%;
   text-align: left;
   padding: 4px 6px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   font-size: var(--fs-11);
   color: var(--text-2);
   overflow-wrap: anywhere;
@@ -1304,7 +1305,7 @@
   gap: 10px;
   padding: 0 12px;
   border: 1px solid rgba(var(--ink-rgb), 0.07);
-  border-radius: 8px;
+  border-radius: var(--r-8);
   background: var(--e1);
   font-size: var(--fs-11);
   font-weight: 500;
@@ -1334,7 +1335,7 @@
   line-height: 1.55;
 }
 .btn {
-  height: var(--h-btn);
+  height: var(--ctl-h);
   padding: 0 10px;
   border: 1px solid var(--hairline);
   border-radius: var(--r-4);
@@ -1434,7 +1435,7 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 5px;
-  border-radius: 6px;
+  border-radius: var(--r-8);
   border: 1px solid var(--ui-line);
   background: var(--ui-menu);
   box-shadow:
@@ -1480,13 +1481,13 @@
   min-width: 176px;
   max-width: 300px;
   padding: 4px;
-  border-radius: 6px;
+  border-radius: var(--r-8);
 }
 .menu.pop .menu-item {
   min-height: 0;
   padding: 8px 11px;
   gap: 12px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   font-size: var(--fs-13);
   color: var(--text-2);
 }
@@ -1593,7 +1594,7 @@
   position: absolute;
   right: 12px;
   bottom: 12px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   border: 1px solid rgba(255, 255, 255, 0.22);
   background: rgba(10, 10, 12, 0.82);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
@@ -1632,7 +1633,7 @@
   background: transparent;
   grid-area: 1 / 1;
   opacity: 1;
-  transition: opacity 0.16s ease, transform 0.02s linear;
+  transition: opacity var(--t-quick) var(--ease-std), transform 0.02s linear; /* 缩放跟随滚动/拖拽：20ms 即时，不套五档 */
   /* 放大后线条要锐利：交给 GPU 最近邻会有明显马赛克，这里用 auto */
   image-rendering: auto;
 }
@@ -1686,7 +1687,7 @@
 }
 .blink-caret {
   position: absolute;
-  border-radius: 3px;
+  border-radius: var(--r-2);
   background: var(--caret-blue);
   overflow: hidden;
   z-index: 3;
@@ -1699,7 +1700,7 @@
 }
 .blink-caret-glyph {
   position: absolute;
-  color: #fff;
+  color: var(--on-accent);
   white-space: pre;
   pointer-events: none;
 }
@@ -1795,7 +1796,7 @@
      卡片走 `--ui-panel`（深 #171715，比面板暗一级；浅色与面板同为 #ffffff，
      只靠 1px 描边分层，见文件后段「浅色主题：设置面板里的卡片底色」）。
      阴影用 `--shadow-ambient`（FM 面板就是 ambient，而不是更实的 mass）。 */
-  border-radius: 12px;
+  border-radius: var(--r-12);
   background: var(--e3);
   box-shadow: var(--shadow-ambient);
   overflow: hidden;
@@ -1839,7 +1840,7 @@
   padding: 0 24px 0 26px;
   /* FM `.set-search`：底 e1、边 ui-line、圆角 6（app.css:11150-11153） */
   border: 1px solid var(--ui-line);
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   background: var(--e1);
   font-size: var(--fs-11);
   color: var(--text-1);
@@ -1847,8 +1848,10 @@
   transition: border-color var(--t-quick), box-shadow var(--t-quick);
 }
 .set-search input:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  border-color: var(--focus-ring);
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: none;
 }
 .set-search-clear {
   position: absolute;
@@ -1882,7 +1885,7 @@
   align-items: center;
   gap: 8px;
   padding: 0 8px;
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   font-size: var(--fs-13);
   font-weight: 400;
   color: var(--text-2);
@@ -1948,7 +1951,7 @@
   height: 28px;
   display: grid;
   place-items: center;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   color: var(--text-3);
   transition: background var(--t-quick), color var(--t-quick);
 }
@@ -2046,7 +2049,7 @@
 .set-hint:focus-visible {
   outline: var(--focus-ring-w) solid var(--focus-ring);
   outline-offset: var(--focus-ring-offset);
-  border-radius: 4px;
+  border-radius: var(--r-4);
 }
 .set-row-hint {
   margin-top: 2px;
@@ -2083,14 +2086,14 @@
   height: 30px;
   padding: 3px;
   border: 1px solid rgba(var(--ink-rgb), 0.06);
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   background: var(--e1);
 }
 .seg-btn {
   /* 未选中时也留 1px 透明边：选中加描边后按钮宽不变，切换时不抖 */
   padding: 0 10px;
   border: 1px solid transparent;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   font-size: var(--fs-11);
   font-weight: 500;
   color: var(--text-3);
@@ -2155,7 +2158,7 @@
   top: 50%;
   width: 11px;
   height: 1.5px;
-  border-radius: 1px;
+  border-radius: var(--r-anchor);
   background: rgba(var(--ink-rgb), 0.55);
   transform: translate(-50%, -50%) rotate(-45deg);
 }
@@ -2176,6 +2179,15 @@
   transition: background var(--t-quick) ease, border-color var(--t-quick) ease,
     box-shadow var(--t-quick) ease;
 }
+/* 点击热区：开关是 34×19 的胶囊，四角那圈像素不属于按钮，点到会落到下面的卡片上
+   （照 FontManager `app.css:1398-1414`）。外扩 6px / 左右 7px 的透明伪元素，
+   视觉尺寸不变；滑块仍走下面的绝对定位写法，不改布局方式。 */
+.switch::before {
+  content: "";
+  position: absolute;
+  inset: -6px -7px;
+  border-radius: var(--r-8);
+}
 .switch.on {
   /* 照 FM `.pill-on`（`app.css:1379-1386`）：开态从实色强调换成 135° 渐变。
      `border-color` 与两层 box-shadow 原本就与 FM 逐字相同，不用动。
@@ -2194,7 +2206,7 @@
   width: calc(var(--sw-h) - 6px);
   height: calc(var(--sw-h) - 6px);
   border-radius: 50%;
-  background: linear-gradient(180deg, #ffffff, #e2e2e6);
+  background: linear-gradient(180deg, #ffffff, #e2e2e6); /* 滑块高光渐变：物理白色，两主题同值 */
   box-shadow: var(--shadow-ground);
   transform: translateX(0);
   transition: transform var(--t-quick) ease;
@@ -2211,20 +2223,22 @@
 }
 .set-num input {
   width: 78px;
-  height: 26px;
+  height: var(--ctl-h);
   padding: 0 6px;
-  border: 1px solid var(--hairline);
-  border-radius: 4px;
-  background: var(--ui-panel);
+  border: 1px solid var(--ctl-border);
+  border-radius: var(--ctl-radius);
+  background: var(--ctl-bg);
   font-family: var(--font-mono);
-  font-size: var(--fs-11);
+  font-size: var(--ctl-font);
   color: var(--text-1);
   text-align: right;
   outline: none;
 }
 .set-num input:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  border-color: var(--focus-ring);
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: none;
 }
 .set-unit {
   font-size: var(--fs-10);
@@ -2243,7 +2257,7 @@
   display: inline-grid;
   place-items: center;
   border: 1px solid var(--ui-line);
-  border-radius: 3px;
+  border-radius: var(--r-4);
   background: var(--e1);
   font-family: var(--font-mono);
   font-size: var(--fs-9);
@@ -2266,19 +2280,30 @@
   color: var(--text-3);
 }
 .set-btn {
-  height: 28px;
+  height: var(--ctl-h);
+  min-height: var(--ctl-h);
   padding: 0 14px;
   display: inline-flex;
   align-items: center;
-  border-radius: 6px;
-  border: 1px solid var(--ui-line);
-  font-size: var(--fs-11);
+  border-radius: var(--ctl-radius);
+  border: 1px solid var(--ctl-border);
+  background: var(--ctl-bg);
+  font-size: var(--ctl-font);
+  font-weight: 500;
   color: var(--text-2);
-  transition: background var(--t-micro), color var(--t-micro);
+  transition: background var(--t-quick) var(--ease-std), border-color var(--t-quick) var(--ease-std),
+    color var(--t-quick) var(--ease-std);
 }
+/* 悬停：底深一档 + 边框转悬停线 + 主文字色；原来 hover 会抬 1px，一并压平 */
 .set-btn:hover {
-  background: var(--e1);
+  background: var(--ctl-bg-hover);
+  border-color: var(--ctl-border-hover);
   color: var(--text-1);
+  transform: none;
+}
+.set-btn:active {
+  background: var(--ctl-bg-active);
+  transform: none;
 }
 .set-btn-accent {
   background: var(--e2);
@@ -2324,7 +2349,7 @@
   height: 30px;
   padding: 0 10px;
   border: 1px solid var(--hairline);
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   background: var(--e1);
   color: var(--text-3);
   overflow: hidden;
@@ -2335,7 +2360,7 @@
   font-weight: 600;
   letter-spacing: 0.04em;
   padding: 1px 5px;
-  border-radius: 3px;
+  border-radius: var(--r-4);
   background: var(--e2);
   color: var(--text-2);
 }
@@ -2373,7 +2398,7 @@
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: var(--e1);
   border: 1px solid rgba(var(--ink-rgb), 0.05);
   color: var(--text-2);
@@ -2405,7 +2430,7 @@
 .dr-badge {
   flex: none;
   padding: 1px 7px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   font-size: var(--fs-11);
   line-height: 1.5;
   color: var(--accent);
@@ -2416,7 +2441,7 @@
 .dr-act {
   flex: none;
   padding: 2px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   color: var(--text-3);
   transition: color var(--t-quick);
 }
@@ -2445,12 +2470,12 @@
 .btn-accent {
   border-color: var(--accent);
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .btn-accent:hover {
-  background: color-mix(in srgb, var(--accent) 88%, #000);
-  border-color: color-mix(in srgb, var(--accent) 88%, #000);
-  color: #fff;
+  background: color-mix(in srgb, var(--accent) 88%, var(--accent-b));
+  border-color: color-mix(in srgb, var(--accent) 88%, var(--accent-b));
+  color: var(--on-accent);
 }
 .btn-accent:disabled {
   opacity: 0.45;
@@ -2525,7 +2550,7 @@
   overscroll-behavior: contain;
   padding: 5px;
   border: 1px solid var(--ui-line);
-  border-radius: 4px;
+  border-radius: var(--r-8);
   background: var(--ui-menu);
   box-shadow: var(--shadow-mass);
 }
@@ -2535,7 +2560,7 @@
   min-height: 26px;
   padding: 4px 8px;
   gap: 7px;
-  font-size: 10.5px;
+  font-size: var(--fs-10);
 }
 .ctx-menu.ctx-dense .ctx-sep {
   margin: 3px 4px;
@@ -2578,21 +2603,37 @@
   color: var(--text-3);
 }
 .ctx-item {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   width: 100%;
-  min-height: 30px;
-  padding: 6px 10px;
-  border-radius: 3px;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 0;
   font-size: var(--fs-11);
   color: var(--text-2);
   text-align: left;
   transition: background var(--t-quick), color var(--t-quick);
 }
+/* 悬停底：深色 = 菜单底 + 8% 前景墨；浅色 = 5%。不用固定色值，浮层底调深浅时跟着走。 */
 .ctx-item:hover:not(:disabled) {
-  background: var(--ui-hover);
+  background: color-mix(in srgb, var(--ui-fg) 8%, var(--ui-menu));
   color: var(--text-1);
+}
+html[data-theme="light"] .ctx-item:hover:not(:disabled):not(.danger) {
+  background: color-mix(in srgb, var(--ui-fg) 5%, var(--ui-menu));
+}
+/* 悬停左侧 2px 强调竖线，上下各留 4px（照 FontManager）；
+   危险项保留自己的红底红字，不叠强调线（:not(.danger)）。 */
+.ctx-item:hover:not(:disabled):not(.danger)::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  background: var(--accent);
 }
 .ctx-item:disabled {
   opacity: 0.42;
@@ -2631,14 +2672,15 @@
 }
 .ctx-sep {
   height: 1px;
-  margin: 5px 4px;
-  background: rgba(var(--ink-rgb), 0.07);
+  margin: 4px 8px;
+  background: var(--ui-line);
 }
 .ctx-heading {
-  padding: 6px 10px 4px;
+  padding: 7px 10px 4px;
+  font-family: var(--font-mono);
   font-size: var(--fs-9);
-  font-weight: 600;
-  letter-spacing: 0.1em;
+  font-weight: 500;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--text-3);
 }
@@ -2675,6 +2717,46 @@
 .ctx-info-v.pending {
   color: var(--text-3);
 }
+/* 色块行（AM-0014）：右键一条关联线 → 改颜色。一行小标题 + 一排圆点。
+   色块的**颜色由渲染层内联写**（`var(--accent)` 或用户选的那个 `#rrggbb`），
+   这里只管形状与选中环 —— 所以这条规则里一个色值都没有，深浅两套主题自然跟着变。 */
+.ctx-swatches {
+  padding: 2px 10px 6px;
+}
+.ctx-swatches-k {
+  margin-bottom: 5px;
+  font-size: var(--fs-9);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--text-3);
+}
+.ctx-swatches-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.ctx-sw {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid var(--ui-line);
+  border-radius: 50%;
+  cursor: pointer;
+  transition:
+    transform var(--t-quick) var(--ease-std),
+    box-shadow var(--t-quick) var(--ease-std);
+}
+.ctx-sw:hover {
+  transform: scale(1.14);
+}
+/* 当前色：外圈一道对比环（`--text-2` 在两套主题下都与底色相反，不会融进背景） */
+.ctx-sw.on {
+  box-shadow: 0 0 0 2px var(--text-2);
+}
+/* 贴图窗那种紧凑菜单：色块行也跟着压一档（和 `.ctx-menu.ctx-dense` 那一组同一个口径） */
+.ctx-menu.ctx-dense .ctx-swatches {
+  padding: 2px 8px 4px;
+}
 
 /* ---------------------------------------------------------------- 一句话对话框 */
 /* 「同名三选 / 阈值确认 / 删文件夹」都用它。不用 window.confirm：它是系统模态，
@@ -2698,12 +2780,13 @@
   padding: 16px 18px 14px;
   border-radius: var(--r-12);
   border: 1px solid var(--ui-line);
-  background: var(--ui-bg);
-  box-shadow: var(--shadow-mass);
+  background: var(--e3);
+  box-shadow: var(--shadow-ambient);
 }
 .dlg-title {
-  font-size: var(--fs-13);
-  font-weight: 600;
+  font-size: var(--fs-16);
+  font-weight: 650;
+  letter-spacing: -0.01em;
   color: var(--text-1);
   line-height: 1.45;
 }
@@ -2762,7 +2845,7 @@
   z-index: 5;
   border: 1px solid var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
-  border-radius: 2px;
+  border-radius: var(--r-2);
   pointer-events: none;
 }
 
@@ -2998,7 +3081,7 @@ body[data-dragging] .batch-bar * {
   padding: 4px 7px 4px 10px;
   border: 1px solid var(--hairline);
   /* 设计稿 §3.9（2026-11-21，比上面 2026-11-17 的 FM 对齐新）：chip 统一 6px 描边胶囊 */
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   background: var(--e2);
   font-size: var(--fs-11);
   font-weight: 500;
@@ -3081,7 +3164,7 @@ body[data-dragging] .batch-bar * {
   gap: 6px;
 }
 .tag-add-input {
-  height: 26px;
+  height: var(--ctl-h);
   font-size: var(--fs-11);
 }
 .tag-picks {
@@ -3137,7 +3220,9 @@ body[data-dragging] .batch-bar * {
 
 /* ---------------------------------------------------------------- 颜色
    只暴露语义键：`--tc` 实色（色点/色板）、`--tcs` 淡底（chip 背景）、`--tcline` 描边。
-   浅色主题色值偏深（白底才看得清），深色主题整体提亮 —— 所以键值绝不能写进数据库。 */
+   浅色主题色值偏深（白底才看得清），深色主题整体提亮 —— 所以键值绝不能写进数据库。
+   本段是**令牌定义层**（等价于 tokens.css 的原色层），不是组件样式：裸色值只允许出现在
+   这里和 tokens.css；组件样式一律引用 --tc / --tcs / --tcline。 */
 [data-theme="light"] {
   --tc-gray: #8b8b84;
   --tc-gray-soft: #f0f0ec;
@@ -3252,7 +3337,7 @@ body[data-dragging] .batch-bar * {
   margin-top: 4px;
   /* 与「打开库 / 回收站」那一列同一条线（0.05）：它们是同一列里的兄弟行，线一深一浅就露馅 */
   border-top: 1px solid rgba(var(--ink-rgb), 0.05);
-  transition: height 110ms ease;
+  transition: height var(--t-micro) var(--ease-std);
 }
 .tag-dock.open {
   /* **和 FontManager 完全同值**（owner 2026-11-18：「高度和 fontmanager 软件不对」）。
@@ -3315,7 +3400,7 @@ body[data-dragging] .batch-bar * {
   flex-shrink: 0;
   display: inline-flex;
   transform: rotate(90deg);
-  transition: transform 110ms ease;
+  transition: transform var(--t-micro) var(--ease-std);
   color: var(--text-3);
 }
 .tag-dock-caret.closed {
@@ -3328,7 +3413,7 @@ body[data-dragging] .batch-bar * {
   gap: 5px;
   max-width: 110px;
   padding: 2px 6px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   font-size: var(--fs-10);
   font-weight: 500;
   color: var(--text-2);
@@ -3390,7 +3475,7 @@ body[data-dragging] .batch-bar * {
   width: 100%;
   height: 24px;
   padding: 0 8px;
-  border-radius: 5px;
+  border-radius: var(--ctl-radius-sm);
   border: 1px solid var(--ui-line);
   background: var(--e1);
   outline: none;
@@ -3398,7 +3483,10 @@ body[data-dragging] .batch-bar * {
   color: var(--text-1);
 }
 .tag-dock-search input:focus {
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: none;
 }
 .tag-tool-btn {
   display: inline-flex;
@@ -3406,7 +3494,7 @@ body[data-dragging] .batch-bar * {
   gap: 4px;
   height: 24px;
   padding: 0 7px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   border: 1px solid transparent;
   background: transparent;
   font-size: var(--fs-10);
@@ -3441,7 +3529,7 @@ body[data-dragging] .batch-bar * {
   width: 100%;
   height: 24px;
   padding: 0 8px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   border: 1px solid var(--ui-line);
   background: var(--e1);
   outline: none;
@@ -3468,7 +3556,7 @@ body[data-dragging] .batch-bar * {
   gap: 7px;
   height: 25px;
   padding: 0 7px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   font-size: var(--fs-11);
   font-weight: 500;
   color: var(--text-2);
@@ -3547,11 +3635,11 @@ body[data-dragging] .batch-bar * {
   height: 17px;
   padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   background: transparent;
   color: var(--text-3);
   opacity: 0;
-  transition: opacity 90ms ease;
+  transition: opacity var(--t-micro) var(--ease-std);
   cursor: pointer;
 }
 .tag-row:hover .tag-row-more,
@@ -3586,7 +3674,7 @@ body[data-dragging] .batch-bar * {
   flex-shrink: 0;
   display: inline-flex;
   transform: rotate(90deg);
-  transition: transform 100ms ease;
+  transition: transform var(--t-micro) var(--ease-std);
   color: var(--text-3);
 }
 .tag-caret.closed {
@@ -3656,12 +3744,16 @@ body[data-dragging] .batch-bar * {
   gap: 10px;
   min-height: 32px;
   padding: 5px 11px;
-  border-radius: 5px;
-  border: 1px solid var(--accent-glow);
+  border-radius: var(--r-4);
+  border: 1px solid var(--focus-ring);
   background: var(--e1);
-  box-shadow: 0 0 0 3px var(--accent-glow-soft);
+  box-shadow: none;
   color: var(--text-3);
   margin: 1px 0;
+}
+.collection-input:focus-within {
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .collection-input input {
   width: 100%;
@@ -3687,7 +3779,7 @@ body[data-dragging] .batch-bar * {
   flex-direction: column;
   gap: 4px;
   padding: 10px;
-  border-radius: 8px;
+  border-radius: var(--r-8);
   border: 1px solid var(--ui-line);
   background: var(--e2);
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.22), 0 2px 6px rgba(0, 0, 0, 0.12);
@@ -3703,7 +3795,7 @@ body[data-dragging] .batch-bar * {
   color: var(--text-2);
 }
 .tag-edit-input {
-  height: 26px;
+  height: var(--ctl-h);
   /* 原来写 var(--fs-12)：AM 字阶只有 9/11/13（R8 并档），12 未定义 →
      font-size 整条失效、实际继承 body 的 11px。显式写成 11，行为与修复前一致。 */
   font-size: var(--fs-11);
@@ -3717,11 +3809,11 @@ body[data-dragging] .batch-bar * {
 .tag-edit-ro {
   display: flex;
   align-items: center;
-  height: 26px;
+  height: var(--ctl-h);
   padding: 0 8px;
-  border-radius: 5px;
-  border: 1px solid var(--ui-line);
-  background: var(--e1);
+  border-radius: var(--ctl-radius);
+  border: 1px solid var(--ctl-border);
+  background: var(--ctl-bg);
   font-size: var(--fs-11); /* 同 .tag-edit-input：--fs-12 不存在，实际一直是 11px */
   color: var(--text-2);
   opacity: 0.85;
@@ -3740,7 +3832,7 @@ body[data-dragging] .batch-bar * {
 .tag-edit-extra button {
   height: 22px;
   padding: 0 7px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   border: 1px solid var(--ui-line);
   font-size: var(--fs-10);
   color: var(--text-2);
@@ -3750,7 +3842,7 @@ body[data-dragging] .batch-bar * {
   color: var(--text-1);
 }
 .tag-edit-extra button.danger {
-  color: var(--danger, #d9534f);
+  color: var(--danger);
 }
 .tag-edit-danger:disabled {
   opacity: 0.4;
@@ -3780,9 +3872,9 @@ body[data-dragging] .batch-bar * {
 }
 .tag-edit-danger {
   padding: 4px 6px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   font-size: var(--fs-10);
-  color: var(--danger, #d9534f);
+  color: var(--danger);
 }
 .tag-edit-danger:hover {
   background: rgba(217, 83, 79, 0.12);
@@ -3790,7 +3882,7 @@ body[data-dragging] .batch-bar * {
 .tag-edit-done {
   height: 24px;
   padding: 0 12px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   font-size: var(--fs-11);
   color: var(--text-1);
   border: 1px solid var(--ui-line);
@@ -3873,7 +3965,7 @@ body[data-dragging] .batch-bar * {
   height: 34px;
   padding: 0 6px 0 9px;
   border: 1px solid var(--hairline);
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   background: var(--e1);
   color: var(--text-2);
   transition:
@@ -3914,7 +4006,7 @@ body[data-dragging] .batch-bar * {
   gap: 5px;
   padding: 20px 14px;
   border: 1px dashed var(--ui-line);
-  border-radius: 8px;
+  border-radius: var(--r-8);
   color: var(--text-3);
   text-align: center;
 }
@@ -3966,7 +4058,7 @@ body[data-dragging] .batch-bar * {
   height: 22px;
   display: grid;
   place-items: center;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   color: var(--text-3);
   transition: color var(--t-micro), background var(--t-micro);
 }
@@ -3976,7 +4068,7 @@ body[data-dragging] .batch-bar * {
 }
 /* 金色是固定的：星星用主题蓝会跟"选中/链接"混淆，用语义色更稳 */
 .mine-star.on {
-  color: #d9a13b;
+  color: var(--star);
 }
 .mine-rate-text {
   margin-left: 6px;
@@ -3987,7 +4079,7 @@ body[data-dragging] .batch-bar * {
   min-height: 48px;
   padding: 6px 8px;
   border: 1px solid var(--hairline);
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: var(--e1);
   color: var(--text-1);
   font-size: var(--fs-11);
@@ -4002,9 +4094,11 @@ body[data-dragging] .batch-bar * {
 }
 .mine-note:focus,
 .mine-url-input:focus {
-  outline: none;
-  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: var(--focus-ring);
   background: var(--e2);
+  box-shadow: none;
 }
 .mine-url {
   display: flex;
@@ -4016,7 +4110,7 @@ body[data-dragging] .batch-bar * {
   height: 28px;
   padding: 0 8px;
   border: 1px solid var(--hairline);
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: var(--e1);
   color: var(--text-2);
   font-size: var(--fs-10);
@@ -4029,7 +4123,7 @@ body[data-dragging] .batch-bar * {
   display: grid;
   place-items: center;
   border: 1px solid var(--hairline);
-  border-radius: 5px;
+  border-radius: var(--r-4);
   color: var(--text-2);
   transition: background var(--t-micro), color var(--t-micro);
 }
@@ -4050,7 +4144,7 @@ body[data-dragging] .batch-bar * {
   padding: 0 5px;
   border-radius: var(--r-pill);
   background: rgba(0, 0, 0, 0.55);
-  color: #f0c060;
+  color: #f0c060; /* 压在缩略图深底的评分角标：固定暖黄，不随主题 */
   font-size: var(--fs-9);
   font-weight: 600;
   z-index: 2;
@@ -4076,7 +4170,7 @@ body[data-dragging] .batch-bar * {
   flex-direction: column;
   border: 1px solid var(--ui-line);
   /* 设计稿 v1.3：12px 圆角、e3 底（与设置 / 快捷键面板同一套面板语言） */
-  border-radius: 12px;
+  border-radius: var(--r-12);
   background: var(--e3);
   box-shadow: var(--shadow-ambient);
   overflow: hidden;
@@ -4123,7 +4217,7 @@ body[data-dragging] .batch-bar * {
   color: var(--text-3);
   padding: 3px 7px;
   border: 1px solid var(--hairline);
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: var(--e1);
 }
 .cmdk-list {
@@ -4139,7 +4233,7 @@ body[data-dragging] .batch-bar * {
   gap: 11px;
   height: 36px;
   padding: 0 11px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   color: var(--text-2);
   text-align: left;
   transition: background var(--t-micro), color var(--t-micro);
@@ -4197,7 +4291,7 @@ body[data-dragging] .batch-bar * {
   padding: 1px 4px;
   margin-right: 3px;
   border: 1px solid var(--hairline);
-  border-radius: 3px;
+  border-radius: var(--r-4);
   background: var(--e1);
   font-family: inherit;
   font-size: var(--fs-9);
@@ -4214,7 +4308,7 @@ body[data-dragging] .batch-bar * {
   flex-direction: column;
   background: var(--e3);
   border: 1px solid var(--ui-line);
-  border-radius: 12px;
+  border-radius: var(--r-12);
   box-shadow: var(--shadow-ambient);
   overflow: hidden;
 }
@@ -4235,7 +4329,7 @@ body[data-dragging] .batch-bar * {
   height: 22px;
   padding: 0 7px;
   border: 1px solid var(--ui-line);
-  border-radius: 4px;
+  border-radius: var(--r-4);
   font-family: var(--font-mono);
   font-size: var(--fs-9);
   color: var(--text-3);
@@ -4318,7 +4412,7 @@ body[data-dragging] .batch-bar * {
   flex-direction: column;
   background: var(--ui-panel);
   border: 1px solid rgba(var(--ink-rgb), 0.09);
-  border-radius: 10px;
+  border-radius: var(--r-8);
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
   overflow: hidden;
 }
@@ -4335,9 +4429,9 @@ body[data-dragging] .batch-bar * {
   gap: 2px;
 }
 .tool-tab {
-  height: 26px;
+  height: var(--ctl-h);
   padding: 0 10px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   font-size: var(--fs-13);
   color: var(--text-2);
   transition: background var(--t-quick), color var(--t-quick);
@@ -4379,14 +4473,14 @@ body[data-dragging] .batch-bar * {
 }
 .tool-seg {
   display: inline-flex;
-  border: 1px solid var(--ui-line);
-  border-radius: 5px;
+  border: 1px solid var(--ctl-border);
+  border-radius: var(--ctl-radius);
   overflow: hidden;
 }
 .tool-seg-btn {
-  height: 26px;
+  height: var(--ctl-h);
   padding: 0 10px;
-  font-size: var(--fs-11);
+  font-size: var(--ctl-font);
   color: var(--text-2);
 }
 .tool-seg-btn.on {
@@ -4403,7 +4497,7 @@ body[data-dragging] .batch-bar * {
 /* 重复组 */
 .dup-group {
   border: 1px solid rgba(var(--ink-rgb), 0.07);
-  border-radius: 8px;
+  border-radius: var(--r-8);
   padding: 8px 10px 10px;
 }
 .dup-head {
@@ -4433,7 +4527,7 @@ body[data-dragging] .batch-bar * {
   width: 92px;
   height: 92px;
   object-fit: cover;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: var(--e1);
 }
 .dup-file span {
@@ -4500,13 +4594,13 @@ body[data-dragging] .batch-bar * {
   color: var(--text-3);
 }
 .rn-form input {
-  height: 26px;
+  height: var(--ctl-h);
   padding: 0 7px;
-  border: 1px solid var(--ui-line);
-  border-radius: 4px;
-  background: var(--e1);
+  border: 1px solid var(--ctl-border);
+  border-radius: var(--ctl-radius);
+  background: var(--ctl-bg);
   color: var(--text-1);
-  font-size: var(--fs-11);
+  font-size: var(--ctl-font);
 }
 .rn-flags {
   display: flex;
@@ -4570,7 +4664,7 @@ body[data-dragging] .batch-bar * {
   width: 11px;
   height: 11px;
   border-radius: 50%;
-  background: conic-gradient(#d94a45, #e08a3c, #d9b23f, #4f9d5d, #3f9d94, #4a7fd9, #8a5bc9, #cf5b94, #d94a45);
+  background: conic-gradient(var(--c-red), var(--c-orange), var(--c-amber), var(--c-green), var(--c-teal), var(--c-blue), var(--c-violet), var(--c-pink), var(--c-red));
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.18);
 }
 
@@ -4623,7 +4717,7 @@ body[data-dragging] .batch-bar * {
   align-items: baseline;
   padding: 5px 8px;
   border: 1px solid var(--ui-line);
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: var(--e1);
   font-size: var(--fs-11);
 }
@@ -4645,7 +4739,7 @@ body[data-dragging] .batch-bar * {
   margin: 10px 0 2px;
   padding: 10px 12px;
   border: 1px solid var(--ui-line);
-  border-radius: 6px;
+  border-radius: var(--r-8);
   background: var(--e1);
 }
 .tag-rule-head {
@@ -4665,7 +4759,7 @@ body[data-dragging] .batch-bar * {
   margin: 4px 0 0;
   font-size: var(--fs-10);
   line-height: 1.45;
-  color: var(--danger, #d9534f);
+  color: var(--danger);
 }
 .tag-edit-fold {
   display: flex;
@@ -4675,13 +4769,13 @@ body[data-dragging] .batch-bar * {
   height: 22px;
   font-size: var(--fs-10);
   color: var(--text-3);
-  border-radius: 5px;
+  border-radius: var(--r-4);
 }
 .tag-edit-fold:hover {
   color: var(--text-1);
 }
 .tag-edit-fold svg {
-  transition: transform 110ms ease;
+  transition: transform var(--t-micro) var(--ease-std);
 }
 .tag-edit-fold.open svg {
   transform: rotate(90deg);
@@ -4703,7 +4797,7 @@ body[data-dragging] .batch-bar * {
   height: 24px;
   padding: 0 6px;
   border: 1px solid var(--ui-line);
-  border-radius: 4px;
+  border-radius: var(--r-4);
   /* 原来写 var(--panel)，令牌不存在 → 一直是 transparent（跟卡片底糊在一起）。
      同页其它输入框（.rn-form input）都用 --e1，这里对齐。 */
   background: var(--e1);
@@ -4785,7 +4879,7 @@ body.peek-body #root {
      现在规则只有一条：**要轮廓就开「蓝色边框」，那是唯一一条边**；关掉就什么都没有。 */
   -webkit-user-drag: none;
   transform-origin: center center;
-  transition: transform var(--t-quick, 120ms) ease-out;
+  transition: transform var(--t-quick) var(--ease-out);
 }
 /* 拖图（`view.s > 1` 时左键/中键平移）期间**必须关掉 transform 过渡**：
    每个 pointermove 都在改 transform，120ms 缓动会把连续位移搓成"果冻"，
@@ -4801,7 +4895,7 @@ body.peek-body #root {
   place-items: center;
   font-size: 12px;
   color: rgba(255, 255, 255, 0.72);
-  background: #17171a;
+  background: #17171a; /* 贴图窗错误遮罩：固定深底（配上方 rgba 白字），不随主题 */
   padding: 12px;
   text-align: center;
 }
@@ -4814,9 +4908,9 @@ body.peek-body #root {
   bottom: 14px;
   transform: translateX(-50%);
   padding: 5px 12px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: rgba(20, 20, 22, 0.88);
-  color: #fff;
+  color: #fff; /* 贴图窗提示条：固定深底（rgba(20,20,22,.88)），浅色主题也保持白字 */
   font-size: 12px;
   line-height: 1.4;
   white-space: nowrap;
@@ -4918,7 +5012,7 @@ body.snip-body #root {
 /* 窗口自动识别的框：同色同宽，只是没有压暗 */
 .snip-detect {
   position: absolute;
-  border: 2px solid #6C3FD1;
+  border: 2px solid var(--ui-accent);
   pointer-events: none;
 }
 .snip-dot {
@@ -4928,7 +5022,7 @@ body.snip-body #root {
   margin: -4px 0 0 -4px;
   border-radius: 50%;
   background: var(--ui-accent);
-  box-shadow: 0 0 0 2px #fff;
+  box-shadow: 0 0 0 2px #fff; /* 吸附点压在屏幕画面上：白边固定 */
   pointer-events: none;
 }
 .snip-dot.detect {
@@ -4938,13 +5032,13 @@ body.snip-body #root {
   position: absolute;
   /* 设计稿 §3.4：尺寸标签改等宽深底浅字小胶囊（可读性），不再靠文字阴影硬扛 */
   padding: 2px 7px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   background: rgba(28, 28, 34, 0.92);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
   font-family: var(--font-mono);
   font-size: var(--fs-10);
   line-height: 14px;
-  color: #fff;
+  color: #fff; /* 尺寸标签压在固定深底胶囊上（rgba(28,28,34,.92)） */
   pointer-events: none;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -4998,7 +5092,7 @@ html[data-theme="light"] .snip-root {
   gap: 2px;
   height: 56px;
   padding: 0 10px;
-  border-radius: 14px;
+  border-radius: var(--r-12);
   background: var(--tb-bg);
   border: 1px solid var(--tb-border);
   box-shadow: var(--tb-shadow);
@@ -5029,11 +5123,12 @@ html[data-theme="light"] .snip-root {
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 9px;
+  border-radius: var(--r-8);
   background: transparent;
   color: var(--tb-ink);
   cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease, transform 0.12s var(--tb-ease);
+  transition: background var(--t-quick) var(--ease-std), color var(--t-quick) var(--ease-std),
+    transform var(--t-micro) var(--ease-out);
   -webkit-tap-highlight-color: transparent;
 }
 .snip-tbtn svg {
@@ -5097,7 +5192,7 @@ html[data-theme="light"] .snip-root {
   border-left: 4px solid transparent;
   border-bottom: 4px solid currentColor;
   opacity: 0.38;
-  transition: opacity 0.18s;
+  transition: opacity var(--t-quick) var(--ease-std);
 }
 .snip-caret.is-alt {
   color: var(--tb-accent);
@@ -5120,7 +5215,7 @@ html[data-theme="light"] .snip-root {
   align-items: center;
   gap: 2px;
   padding: 5px;
-  border-radius: 12px;
+  border-radius: var(--r-12);
   background: var(--tb-bg);
   border: 1px solid var(--tb-border);
   box-shadow: var(--tb-shadow-tray);
@@ -5129,7 +5224,7 @@ html[data-theme="light"] .snip-root {
   pointer-events: none;
   transform: translateX(calc(-50% + var(--shift, 0px))) translateY(8px) scale(0.94);
   transform-origin: 50% 100%;
-  transition: opacity 0.16s ease, transform 0.2s var(--tb-ease);
+  transition: opacity var(--t-quick) var(--ease-std), transform var(--t-quick) var(--ease-out);
 }
 /* 12px 的间隙也要算进托盘：指针从按钮斜向移进托盘时不会中途 "离开" 组，
    否则慢一点就会触发 190ms 的收起（方案 §5.6 的"移出立即收起"反面案例）。 */
@@ -5188,7 +5283,8 @@ html[data-theme="light"] .snip-root {
 .snip-tray.is-open .snip-tbtn {
   opacity: 1;
   transform: none;
-  transition: opacity 0.16s ease, transform 0.22s var(--tb-ease), background 0.15s, color 0.15s;
+  transition: opacity var(--t-quick) var(--ease-std), transform var(--t-quick) var(--ease-out),
+    background var(--t-quick) var(--ease-std), color var(--t-quick) var(--ease-std);
 }
 .snip-tray.is-open .snip-tbtn:nth-child(1) {
   transition-delay: 0.01s;
@@ -5227,11 +5323,11 @@ html[data-theme="light"] .snip-root {
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 9px;
+  border-radius: var(--r-8);
   background: transparent;
   color: var(--tb-ink);
   cursor: pointer;
-  transition: background 0.15s, color 0.15s;
+  transition: background var(--t-quick) var(--ease-std), color var(--t-quick) var(--ease-std);
 }
 .snip-chip:hover,
 .snip-chip.is-open {
@@ -5257,13 +5353,13 @@ html[data-theme="light"] .snip-root {
   border-radius: 50%;
   box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.9), 0 0 0 3px rgba(0, 0, 0, 0.35),
     inset 0 -1px 2px rgba(0, 0, 0, 0.25);
-  transition: transform 0.15s var(--tb-ease);
+  transition: transform var(--t-quick) var(--ease-out);
 }
 .snip-chip:hover .snip-swatch {
   transform: scale(1.08);
 }
 html[data-theme="light"] .snip-swatch {
-  box-shadow: 0 0 0 1.5px #fff, 0 0 0 3.5px rgba(15, 25, 40, 0.28),
+  box-shadow: 0 0 0 1.5px #fff, 0 0 0 3.5px rgba(15, 25, 40, 0.28), /* 色块白描边压在工具条上：固定 */
     inset 0 -1px 2px rgba(0, 0, 0, 0.18);
 }
 
@@ -5276,7 +5372,7 @@ html[data-theme="light"] .snip-swatch {
   transform: translateX(-50%);
   width: max-content;
   padding: 10px;
-  border-radius: 12px;
+  border-radius: var(--r-12);
   background: var(--tb-bg);
   border: 1px solid var(--tb-border);
   box-shadow: var(--tb-shadow-tray);
@@ -5288,7 +5384,7 @@ html[data-theme="light"] .snip-swatch {
 }
 .snip-pal-label {
   margin: 2px 0 7px;
-  font-size: 10.5px;
+  font-size: var(--fs-10);
   font-weight: 600;
   letter-spacing: 0.4px;
   color: var(--tb-ink-dim);
@@ -5304,19 +5400,19 @@ html[data-theme="light"] .snip-swatch {
   height: 22px;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   cursor: pointer;
   box-shadow: inset 0 0 0 1px var(--hairline);
 }
 .snip-sw:hover {
   transform: scale(1.12);
-  transition: transform 0.12s var(--tb-ease);
+  transition: transform var(--t-micro) var(--ease-out);
 }
 .snip-sw.is-on::after {
   content: "";
   position: absolute;
   inset: -3px;
-  border-radius: 8px;
+  border-radius: var(--r-8);
   border: 2px solid var(--tb-ink-strong);
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
   pointer-events: none;
@@ -5331,13 +5427,13 @@ html[data-theme="light"] .snip-swatch {
 .snip-pal-btn {
   position: relative;
   flex: 1;
-  height: 26px;
+  height: var(--ctl-h);
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
   border: 1px solid var(--tb-border);
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   background: transparent;
   color: var(--tb-ink);
   font-family: inherit;
@@ -5376,7 +5472,7 @@ html[data-theme="light"] .snip-swatch {
   bottom: calc(100% + 24px);
   width: 150px;
   padding: 10px 12px 9px;
-  border-radius: 12px;
+  border-radius: var(--r-12);
   background: var(--tb-bg);
   border: 1px solid var(--tb-border);
   box-shadow: var(--tb-shadow-tray);
@@ -5421,7 +5517,7 @@ html[data-theme="light"] .snip-swatch {
   font-variant-numeric: tabular-nums;
 }
 .snip-whud__num span {
-  font-size: 10.5px;
+  font-size: var(--fs-10);
   color: var(--tb-ink-dim);
 }
 .snip-whud__preview {
@@ -5433,13 +5529,13 @@ html[data-theme="light"] .snip-swatch {
 .snip-whud__preview i {
   display: block;
   width: 100%;
-  border-radius: 999px;
-  transition: height 0.08s linear;
+  border-radius: var(--r-pill);
+  transition: height 0.08s linear; /* 放大镜预览高度是实时进度指示：保持线性即时，不走五档 */
 }
 .snip-whud__track {
   position: relative;
   height: 3px;
-  border-radius: 2px;
+  border-radius: var(--r-2);
   background: var(--ui-line);
 }
 .snip-whud__track i {
@@ -5451,13 +5547,13 @@ html[data-theme="light"] .snip-swatch {
   border-radius: 50%;
   background: var(--tb-accent);
   box-shadow: 0 0 0 2px var(--tb-bg);
-  transition: left 0.1s linear;
+  transition: left 0.1s linear; /* 放大镜准星位置是实时进度指示：保持线性即时，不走五档 */
 }
 .snip-whud__range {
   display: flex;
   justify-content: space-between;
   margin-top: 5px;
-  font-size: 9.5px;
+  font-size: var(--fs-9);
   color: var(--tb-ink-dim);
   font-variant-numeric: tabular-nums;
 }
@@ -5472,7 +5568,7 @@ html[data-theme="light"] .snip-swatch {
   align-items: center;
   height: 36px;
   margin-left: 2px;
-  border-radius: 10px;
+  border-radius: var(--r-8);
   background: var(--tb-accent-solid);
   box-shadow: 0 2px 8px var(--accent-glow-soft);
 }
@@ -5483,9 +5579,9 @@ html[data-theme="light"] .snip-swatch {
   height: 100%;
   padding: 0 10px 0 11px;
   border: 0;
-  border-radius: 10px 0 0 10px;
+  border-radius: var(--r-8) 0 0 var(--r-8);
   background: transparent;
-  color: #fff;
+  color: var(--on-accent);
   font-family: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -5505,9 +5601,9 @@ html[data-theme="light"] .snip-swatch {
   place-items: center;
   border: 0;
   border-left: 1px solid rgba(var(--ink-rgb), 0.28);
-  border-radius: 0 10px 10px 0;
+  border-radius: 0 var(--r-8) var(--r-8) 0;
   background: transparent;
-  color: #fff;
+  color: var(--on-accent);
   cursor: pointer;
 }
 .snip-split__more:hover {
@@ -5516,7 +5612,7 @@ html[data-theme="light"] .snip-swatch {
 .snip-split__more svg {
   width: 12px;
   height: 12px;
-  transition: transform 0.18s var(--tb-ease);
+  transition: transform var(--t-quick) var(--ease-out);
 }
 .snip-split.is-open .snip-split__more svg {
   transform: rotate(180deg);
@@ -5527,7 +5623,7 @@ html[data-theme="light"] .snip-swatch {
   bottom: calc(100% + 14px);
   min-width: 200px;
   padding: 5px;
-  border-radius: 12px;
+  border-radius: var(--r-12);
   background: var(--tb-bg);
   border: 1px solid var(--tb-border);
   box-shadow: var(--tb-shadow-tray);
@@ -5536,7 +5632,7 @@ html[data-theme="light"] .snip-swatch {
   pointer-events: none;
   transform: translateY(8px) scale(0.96);
   transform-origin: 100% 100%;
-  transition: opacity 0.15s, transform 0.2s var(--tb-ease);
+  transition: opacity var(--t-quick) var(--ease-std), transform var(--t-quick) var(--ease-out);
 }
 .snip-menu.down {
   bottom: auto;
@@ -5556,7 +5652,7 @@ html[data-theme="light"] .snip-swatch {
   height: 32px;
   padding: 0 9px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--r-8);
   background: transparent;
   color: var(--tb-ink);
   font-family: inherit;
@@ -5576,7 +5672,7 @@ html[data-theme="light"] .snip-swatch {
 .snip-mi kbd {
   margin-left: auto;
   padding: 2px 5px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   background: var(--e2);
   color: var(--tb-ink-dim);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -5602,17 +5698,17 @@ html[data-theme="light"] .snip-swatch {
   align-items: center;
   gap: 6px;
   padding: 5px 8px;
-  border-radius: 7px;
+  border-radius: var(--r-8);
   background: var(--tb-tip-bg);
   border: 1px solid var(--tb-border);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   color: var(--tb-tip-ink);
-  font-size: 11.5px;
+  font-size: var(--fs-11);
   line-height: 1;
   white-space: nowrap;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.12s;
+  transition: opacity var(--t-micro) var(--ease-std);
   z-index: 60;
 }
 .snip-tbtn:hover .snip-tip,
@@ -5621,7 +5717,7 @@ html[data-theme="light"] .snip-swatch {
 }
 .snip-tip kbd {
   padding: 2px 5px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   background: var(--e2);
   border: 1px solid var(--tb-border);
   color: var(--tb-ink-dim);
@@ -5643,12 +5739,12 @@ html[data-theme="light"] .snip-swatch {
   align-items: center;
   gap: 8px;
   padding: 4px 9px;
-  border-radius: 7px;
+  border-radius: var(--r-8);
   background: var(--tooltip-bg);
   border: 1px solid var(--ui-line);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: var(--fs-11);
   line-height: 1;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -5675,7 +5771,7 @@ html[data-theme="light"] .snip-swatch {
   transform: translateX(-50%);
   max-width: min(720px, 80vw);
   padding: 7px 14px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   background: var(--tooltip-bg);
   border: 1px solid var(--ui-line);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.22);
@@ -5697,9 +5793,9 @@ html[data-theme="light"] .snip-swatch {
   transform: translateX(-50%);
   max-width: 80vw;
   padding: 6px 14px;
-  border-radius: 6px;
+  border-radius: var(--r-8);
   background: rgba(20, 20, 22, 0.86);
-  color: #fff;
+  color: #fff; /* 提示气泡：固定深底（rgba(20,20,22,.86)），白字固定 */
   font-size: 12px;
   line-height: 1.5;
   white-space: nowrap;
@@ -5727,7 +5823,7 @@ html[data-theme="light"] .snip-swatch {
   width: 184px;
   height: 136px;
   image-rendering: pixelated;
-  background: #000;
+  background: #000; /* 放大镜画布底色：固定纯黑（取色预览） */
   border: 1px solid var(--ui-line);
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.5);
 }
@@ -5771,13 +5867,13 @@ html[data-theme="light"] .snip-swatch {
   left: 12px;
   bottom: 12px;
   padding: 8px 12px 8px 10px;
-  border-radius: 10px;
+  border-radius: var(--r-8);
   background: var(--tooltip-bg);
   border: 1px solid var(--ui-line);
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: var(--fs-11);
   z-index: 15;
-  transition: opacity 0.15s ease;
+  transition: opacity var(--t-quick) var(--ease-std);
 }
 /* 和工具条撞上时收掉（见 Snip.tsx 的 keysOverlap） */
 .snip-keys.is-hidden {
@@ -5801,7 +5897,7 @@ html[data-theme="light"] .snip-swatch {
   min-width: 17px;
   padding: 1px 4px;
   border: 1px solid var(--ui-line-hover);
-  border-radius: 3px;
+  border-radius: var(--r-4);
   color: var(--text-primary);
   font-size: 10px;
   line-height: 13px;
@@ -5817,7 +5913,7 @@ html[data-theme="light"] .snip-swatch {
   /* 输入框里字的位置和最终画上去的位置要对齐（不然一提交就跳 5px） */
   padding: 0 1px;
   border: 1px dashed currentColor;
-  border-radius: 2px;
+  border-radius: var(--r-2);
   background: rgba(0, 0, 0, 0.28);
   font-size: 14px;
   font-weight: 600;
@@ -5834,7 +5930,7 @@ html[data-theme="light"] .snip-text {
   bottom: 26px;
   transform: translateX(-50%);
   padding: 5px 14px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   font-size: 12px;
   color: var(--text-primary);
   background: var(--tooltip-bg);
@@ -5904,7 +6000,7 @@ html[data-theme="light"] .snip-text {
   width: 20px;
   height: 20px;
   flex: none;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   border: 1px solid transparent;
   color: var(--text-3);
   transition: background var(--t-quick) ease, color var(--t-quick) ease,
@@ -5929,10 +6025,14 @@ html[data-theme="light"] .snip-text {
   min-height: 32px;
   padding: 0 11px;
   margin: 1px 0;
-  border-radius: 5px;
-  border: 1px solid var(--accent);
+  border-radius: var(--r-4);
+  border: 1px solid var(--focus-ring);
   background: var(--ui-hover);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow: none;
+}
+.snap-input-row:focus-within {
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .snap-input-row .nav-icon {
   flex: none;
@@ -5970,7 +6070,7 @@ html[data-theme="light"] .snip-text {
   padding: 7px 11px;
   margin: 2px 0;
   border: 1px dashed rgba(var(--ink-rgb), 0.1);
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: none;
   text-align: left;
   font-size: var(--fs-11);
@@ -6013,14 +6113,14 @@ body.board-body #root {
   /* 四周留 3px = 紫色外阴影的落点（窗口外面没有像素）。板子的可视底面从这里开始。 */
   position: fixed;
   inset: 3px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   overflow: hidden;
   /* 深灰底 + 极淡的**点阵**，让"没有边界"这件事看得见（PureRef 也是这么暗示的）。
      owner 2026-11-19：原来画的是网格线（两条 linear-gradient 交叉），改成点。
      间距 48px 沿用原网格的值；颜色走 `--board-dot`（tokens.css 里两套主题各一份）。
      位置和原来一样画在窗口层（`.board-root`）而不是画布层（`.board-canvas`）——
      原网格本来就不跟 transform 缩放，点阵保持同一种做法，缩放时底板不跟着晃。 */
-  background-color: #101013;
+  background-color: var(--board-bg);
   background-image: radial-gradient(circle, var(--board-dot) 1px, transparent 1.6px);
   background-size: 48px 48px;
   background-position: 0 0;
@@ -6045,7 +6145,7 @@ body.board-body #root {
   content: "";
   position: fixed;
   inset: var(--frame-inset);
-  border-radius: 4px;
+  border-radius: var(--r-4);
   pointer-events: none;
   z-index: 999;
   box-shadow: 0 0 3px 0 var(--shadow-color);
@@ -6071,6 +6171,20 @@ body.board-body #root {
 .board-root.marquee {
   cursor: crosshair;
 }
+/* 旋转区（AM-0014）：指针落在**单张选中图片**的四角外侧环形带里（`Board.tsx` 的
+   `rotZoneCorner`，屏幕像素 12–30px 且不在旋转后的框内）→ 根元素挂 `.rot-hot`，出旋转光标。
+   为什么是自定义光标：系统没有"旋转"这个 cursor 关键字，`grab` / `alias` 都读不出"转"这个意思。
+   光标图 = 一枚「环形箭头」（rotate-cw 那种），**双描边**：外黑内白 —— 深色板底看白、浅色板底看黑，
+   两套主题都看得见。**不写十六进制色值**（用 CSS 具名色 black/white）：这条规则是唯一一处
+   需要在光标位图里带颜色的地方，裸 `#RRGGBB` 会破坏"样式走令牌"的约定。
+   写在 `.dragging-img` / `.marquee` 之后：旋转过程中根元素同时挂着 `dragging-img`，
+   同特异性靠顺序取胜 —— 拖动期间光标要保持"旋转"而不是被 `cursor: default` 抢走。 */
+.board-root.rot-hot {
+  cursor:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cg stroke='black' stroke-width='3.4'%3E%3Cpath d='M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8'/%3E%3Cpath d='M21 3v5h-5'/%3E%3C/g%3E%3Cg stroke='white' stroke-width='1.5'%3E%3Cpath d='M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8'/%3E%3Cpath d='M21 3v5h-5'/%3E%3C/g%3E%3C/svg%3E")
+      12 12,
+    crosshair;
+}
 
 .board-canvas {
   position: absolute;
@@ -6085,11 +6199,14 @@ body.board-body #root {
 
 .board-cell {
   position: absolute;
-  border-radius: 2px;
+  border-radius: var(--r-2);
   background: rgba(255, 255, 255, 0.04);
   /* 图片边缘加一圈发丝线：白图贴在浅色截图上不至于"糊成一团" */
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 6px 18px rgba(0, 0, 0, 0.35);
-  transition: box-shadow var(--t-quick, 120ms) ease;
+  transition: box-shadow var(--t-quick) var(--ease-std);
+  /* AM-0014：旋转**绕盒子中心**（不是默认的左上角）。写在 CSS 里而不是只靠 JS 内联，
+     重开板时读回来的角度才能一上来就转对 —— 老图不写 `transform`，这条对它没有任何影响。 */
+  transform-origin: center;
 }
 .board-cell.on {
   box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.85), 0 8px 22px rgba(0, 0, 0, 0.45);
@@ -6105,7 +6222,7 @@ body.board-body #root {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  border-radius: 2px;
+  border-radius: var(--r-2);
   -webkit-user-drag: none;
   pointer-events: none;
 }
@@ -6116,15 +6233,43 @@ body.board-body #root {
   bottom: -5px;
   width: 11px;
   height: 11px;
-  border-radius: 2px;
-  background: #A78BFA;
+  border-radius: var(--r-2);
+  background: var(--accent);
   border: 1px solid rgba(0, 0, 0, 0.45);
   opacity: 0;
-  transition: opacity var(--t-quick, 120ms) ease;
+  transition: opacity var(--t-quick) var(--ease-std);
   cursor: nwse-resize;
 }
 .board-cell.on .board-handle {
   opacity: 1;
+}
+/* 四角手柄（AM-0014）：图片四个角各一只（`data-handle` = tl / tr / br / bl），
+   便签那只单手柄没有值（走上面 `.board-handle` 的右下角默认位）。
+   每只的位置 = 各自的角，光标 = 那个角的对角方向（tl/br 用 nwse，tr/bl 用 nesw）。
+   偏移量沿用原来的 -5px（手柄压住角点一半），所以老的右下角手感一点没变。
+   这里用 `[data-handle]` 属性选择器而不是逐角加 class：值本来就是 DOM 上的 `data-handle`，
+   JS（`asCorner`）与 CSS 读的是同一个来源，不会两处对不上。 */
+.board-cell .board-handle[data-handle="tl"] {
+  left: -5px;
+  top: -5px;
+  right: auto;
+  bottom: auto;
+  cursor: nwse-resize;
+}
+.board-cell .board-handle[data-handle="tr"] {
+  right: -5px;
+  top: -5px;
+  bottom: auto;
+  cursor: nesw-resize;
+}
+.board-cell .board-handle[data-handle="bl"] {
+  left: -5px;
+  bottom: -5px;
+  right: auto;
+  cursor: nesw-resize;
+}
+.board-cell .board-handle[data-handle="br"] {
+  cursor: nwse-resize;
 }
 /* 动图（0.4.14）：底下永远是静态缩略图，这一层只在悬停时挂上来。
    先透明、onLoad 才加 `.ready` 淡入 —— 原图解码比缩略图慢，直接换会闪一下白。 */
@@ -6135,9 +6280,9 @@ body.board-body #root {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  border-radius: 2px;
+  border-radius: var(--r-2);
   opacity: 0;
-  transition: opacity 140ms ease;
+  transition: opacity var(--t-quick) var(--ease-std);
   pointer-events: none;
   -webkit-user-drag: none;
 }
@@ -6153,7 +6298,7 @@ body.board-body #root {
   z-index: 4;
   width: max-content;
   padding: 1px 3px;
-  border-radius: 3px;
+  border-radius: var(--r-4);
   /* 设计稿 §3.5：便签加 1px 描边 + 极淡底，和画布图片拉开层次
      （原来纯透明，文字直接压在图上；0.4.26 起给一层可读性底） */
   background: rgba(10, 12, 16, 0.38);
@@ -6167,7 +6312,7 @@ body.board-body #root {
   user-select: none;
   -webkit-user-select: none;
   /* 选中/悬停只是给文字底下垫一层淡色，**不画框** —— 画框就会出现"大框套一行字" */
-  transition: background-color var(--t-quick, 120ms) ease;
+  transition: background-color var(--t-quick) var(--ease-std);
 }
 .board-note:hover {
   background: rgba(255, 255, 255, 0.06);
@@ -6240,7 +6385,7 @@ body.board-body #root {
   display: none;
   border: 1px solid rgba(167, 139, 250, 0.9);
   background: rgba(167, 139, 250, 0.12);
-  border-radius: 2px;
+  border-radius: var(--r-2);
   pointer-events: none;
   z-index: 8;
 }
@@ -6250,7 +6395,7 @@ body.board-body #root {
   position: absolute;
   pointer-events: none;
   border: 1.5px dashed rgba(167, 139, 250, 0.8);
-  border-radius: 3px;
+  border-radius: var(--r-4);
   z-index: 7;
 }
 .board-selbox-handle {
@@ -6259,8 +6404,8 @@ body.board-body #root {
   bottom: -6px;
   width: 12px;
   height: 12px;
-  border-radius: 2px;
-  background: #A78BFA;
+  border-radius: var(--r-2);
+  background: var(--accent);
   border: 1px solid rgba(0, 0, 0, 0.45);
   pointer-events: auto;
   cursor: nwse-resize;
@@ -6299,7 +6444,7 @@ body.board-body #root {
   gap: 3px;
   height: 34px;
   padding: 0 8px;
-  border-radius: 8px;
+  border-radius: var(--r-8);
   background: rgba(20, 20, 24, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.12);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
@@ -6314,7 +6459,7 @@ body.board-body #root {
   height: 22px;
   padding: 0;
   border: none;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   background: transparent;
   color: inherit;
   cursor: pointer;
@@ -6324,7 +6469,7 @@ body.board-body #root {
 }
 .board-notebar button.on {
   background: rgba(167, 139, 250, 0.26);
-  color: #EDE9FE;
+  color: var(--accent-tint-1);
 }
 /* 横排/竖排切换（0.5.2）：两个汉字，宽度按内容走（固定 22px 会把字挤扁） */
 .board-notebar button.board-notebar-vert {
@@ -6346,7 +6491,7 @@ body.board-body #root {
   height: 24px;
   padding: 0 6px;
   border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: rgba(255, 255, 255, 0.08);
   font-size: 12px;
 }
@@ -6367,7 +6512,7 @@ body.board-body #root {
   flex-direction: column;
   width: 300px;
   max-height: 360px;
-  border-radius: 10px;
+  border-radius: var(--r-8);
   background: rgba(20, 20, 24, 0.97);
   border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow: 0 16px 44px rgba(0, 0, 0, 0.6);
@@ -6381,14 +6526,17 @@ body.board-body #root {
   margin: 8px;
   padding: 0 8px;
   border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   background: rgba(255, 255, 255, 0.06);
-  color: #eee;
+  color: var(--text-primary);
   font-size: 12px;
   outline: none;
 }
 .board-fontpop-q:focus {
-  border-color: rgba(167, 139, 250, 0.6);
+  border-color: var(--focus-ring);
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: none;
 }
 .board-fontpop-list {
   flex: 1 1 auto;
@@ -6407,7 +6555,7 @@ body.board-body #root {
   overflow: hidden;
   padding: 0 8px;
   border: none;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: transparent;
   color: rgba(255, 255, 255, 0.86);
   font-size: 13px;
@@ -6421,7 +6569,7 @@ body.board-body #root {
 }
 .board-fontpop-row.on {
   background: rgba(167, 139, 250, 0.2);
-  color: #EDE9FE;
+  color: var(--accent-tint-1);
 }
 .board-fontpop-tag {
   margin-left: auto;
@@ -6469,7 +6617,7 @@ body.board-body #root {
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.25);
 }
 .board-notebar button.board-notebar-color.on {
-  outline: 2px solid #C4B5FD;
+  outline: 2px solid var(--accent-tint-3);
   outline-offset: 1px;
 }
 /* ---------------- 左侧图层面板（0.4.15） ----------------
@@ -6519,13 +6667,13 @@ body.board-body #root {
   height: 20px;
   display: grid;
   place-items: center;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   color: rgba(255, 255, 255, 0.6);
   background: transparent;
 }
 .board-layers-head button:hover {
   background: rgba(255, 255, 255, 0.1);
-  color: #fff;
+  color: var(--ui-fg);
 }
 .board-layers-list {
   flex: 1 1 auto;
@@ -6541,7 +6689,7 @@ body.board-body #root {
   height: 32px;
   padding: 0 8px 0 10px;
   cursor: pointer;
-  transition: background var(--t-quick, 120ms) ease;
+  transition: background var(--t-quick) var(--ease-std);
   /* 2000 张的板：屏外那些行不建渲染树，列表拉起来不卡 */
   content-visibility: auto;
   contain-intrinsic-size: auto 32px;
@@ -6557,7 +6705,7 @@ body.board-body #root {
   width: 28px;
   height: 28px;
   flex: 0 0 28px;
-  border-radius: 2px;
+  border-radius: var(--r-2);
   object-fit: cover;
   background: rgba(255, 255, 255, 0.06);
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08);
@@ -6572,7 +6720,7 @@ body.board-body #root {
 .board-layer-name {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: var(--fs-11);
   line-height: 1.3;
   color: rgba(255, 255, 255, 0.72);
   overflow: hidden;
@@ -6580,14 +6728,14 @@ body.board-body #root {
   white-space: nowrap;
 }
 .board-layer.on .board-layer-name {
-  color: #DDD6FE;
+  color: var(--accent-tint-2);
 }
 /* 文字行（0.4.24）：没有缩略图，用一个 T 方块占位 —— 和图片行同一套高度/内距，
    混排时不会突然"矮一截" */
 .board-layer-t {
   font-size: 12px;
   letter-spacing: 0;
-  color: #DDD6FE;
+  color: var(--accent-tint-2);
   background: rgba(167, 139, 250, 0.16);
   box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.3);
 }
@@ -6596,12 +6744,12 @@ body.board-body #root {
 }
 .board-layer-meta {
   flex: 0 0 auto;
-  font-size: 9.5px;
+  font-size: var(--fs-9);
   color: rgba(255, 255, 255, 0.38);
 }
 .board-layers-empty {
   padding: 22px 12px;
-  font-size: 11.5px;
+  font-size: var(--fs-11);
   line-height: 1.5;
   color: rgba(255, 255, 255, 0.34);
   text-align: center;
@@ -6609,18 +6757,11 @@ body.board-body #root {
 .board-layer-top {
   flex: 0 0 auto;
   padding: 0 4px;
-  font-size: 9.5px;
+  font-size: var(--fs-9);
   line-height: 15px;
-  border-radius: 3px;
+  border-radius: var(--r-2);
   background: rgba(167, 139, 250, 0.28);
-  color: #EDE9FE;
-}
-.board-layers-list::-webkit-scrollbar {
-  width: 8px;
-}
-.board-layers-list::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
-  border-radius: 4px;
+  color: var(--accent-tint-1);
 }
 /* 出不了缩略图的格式（.txt / 损坏文件）：占位卡，位置和手感跟真图一样 */
 .board-fallback {
@@ -6632,7 +6773,7 @@ body.board-body #root {
   width: 100%;
   height: 100%;
   padding: 8px;
-  border-radius: 2px;
+  border-radius: var(--r-2);
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.03));
   color: rgba(255, 255, 255, 0.62);
   text-align: center;
@@ -6641,7 +6782,7 @@ body.board-body #root {
   font-size: 11px;
   letter-spacing: 0.08em;
   padding: 1px 5px;
-  border-radius: 3px;
+  border-radius: var(--r-2);
   background: rgba(255, 255, 255, 0.1);
   color: rgba(255, 255, 255, 0.8);
 }
@@ -6662,7 +6803,7 @@ body.board-body #root {
   position: fixed;
   inset: 6px;
   border: 1px dashed rgba(167, 139, 250, 0.7);
-  border-radius: 8px;
+  border-radius: var(--r-8);
   background: rgba(167, 139, 250, 0.06);
   pointer-events: none;
   z-index: 9;
@@ -6679,7 +6820,7 @@ body.board-body #root {
   align-items: center;
   gap: 2px;
   padding: 3px 4px;
-  border-radius: 6px;
+  border-radius: var(--r-8);
   background: rgba(16, 16, 19, 0.82);
   border: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow: var(--e2, 0 2px 8px rgba(0, 0, 0, 0.3));
@@ -6696,12 +6837,12 @@ body.board-body #root {
   height: 22px;
   display: grid;
   place-items: center;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   color: rgba(255, 255, 255, 0.72);
 }
 .board-zoombar button:hover {
   background: rgba(255, 255, 255, 0.14);
-  color: #fff;
+  color: var(--ui-fg);
 }
 .board-zoombar .board-zoom {
   min-width: 42px;
@@ -6769,18 +6910,18 @@ body.board-body #root {
   height: 22px;
   display: grid;
   place-items: center;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   color: rgba(255, 255, 255, 0.72);
   transition: background var(--t-quick) ease, color var(--t-quick) ease;
 }
 .board-actions button:hover {
   background: rgba(255, 255, 255, 0.14);
-  color: #fff;
+  color: var(--ui-fg);
 }
 /* 面板开关类按钮（目前是「图层」）的"已打开"态 */
 .board-actions button.on {
   background: rgba(167, 139, 250, 0.18);
-  color: #C4B5FD;
+  color: var(--accent-tint-3);
 }
 .board-zoom {
   min-width: 40px;
@@ -6799,10 +6940,10 @@ body.board-body #root {
   /* absolute + inset:0：贴满板面并**跟着板子的圆角裁**（fixed 会把四角顶成直角）。 */
   position: absolute;
   inset: 0;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   display: grid;
   place-items: center;
-  background: #101013;
+  background: var(--board-bg);
   color: rgba(255, 255, 255, 0.75);
   font-size: 13px;
 }
@@ -6833,7 +6974,7 @@ body.board-body #root {
 .board-empty-hint kbd {
   padding: 1px 5px;
   margin-right: 3px;
-  border-radius: 3px;
+  border-radius: var(--r-4);
   background: rgba(255, 255, 255, 0.12);
   color: rgba(255, 255, 255, 0.8);
   font-size: 10px;
@@ -6845,11 +6986,11 @@ body.board-body #root {
   transform: translateX(-50%);
   max-width: 72vw;
   padding: 6px 14px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   background: rgba(28, 28, 34, 0.95);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.08);
   backdrop-filter: blur(8px);
-  color: #fff;
+  color: var(--ui-fg);
   font-size: 11px;
   line-height: 1.55;
   text-align: center;
@@ -6868,10 +7009,10 @@ html[data-theme="light"] {
   --board-dot: rgba(20, 20, 18, 0.16);
 }
 html[data-theme="light"] .board-root {
-  background-color: #ecebe7;
+  background-color: var(--board-bg);
 }
 html[data-theme="light"] .board-miss {
-  background: #ecebe7;
+  background: var(--board-bg);
   color: rgba(20, 20, 18, 0.7);
 }
 html[data-theme="light"] .board-cell {
@@ -6931,7 +7072,7 @@ html[data-theme="light"] .board-zoombar button {
 html[data-theme="light"] .board-actions button:hover,
 html[data-theme="light"] .board-zoombar button:hover {
   background: rgba(0, 0, 0, 0.08);
-  color: #141412;
+  color: var(--ui-fg);
 }
 html[data-theme="light"] .board-actions button.on {
   background: rgba(108, 63, 209, 0.12);
@@ -6958,7 +7099,7 @@ html[data-theme="light"] .board-layers-head button {
 }
 html[data-theme="light"] .board-layers-head button:hover {
   background: rgba(0, 0, 0, 0.08);
-  color: #141412;
+  color: var(--ui-fg);
 }
 html[data-theme="light"] .board-layer:hover {
   background: rgba(0, 0, 0, 0.05);
@@ -6983,9 +7124,6 @@ html[data-theme="light"] .board-layer-t {
 html[data-theme="light"] .board-layer-top {
   background: rgba(108, 63, 209, 0.14);
   color: var(--ui-accent);
-}
-html[data-theme="light"] .board-layers-list::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.16);
 }
 html[data-theme="light"] .board-zoombar {
   background: rgba(250, 250, 248, 0.85);
@@ -7026,10 +7164,10 @@ html[data-theme="light"] .board-fontpop {
 html[data-theme="light"] .board-fontpop-q {
   border-color: rgba(0, 0, 0, 0.16);
   background: rgba(0, 0, 0, 0.03);
-  color: #141412;
+  color: var(--text-primary);
 }
 html[data-theme="light"] .board-fontpop-q:focus {
-  border-color: rgba(108, 63, 209, 0.55);
+  border-color: var(--focus-ring);
 }
 html[data-theme="light"] .board-fontpop-row {
   color: rgba(20, 20, 18, 0.86);
@@ -7056,7 +7194,7 @@ html[data-theme="light"] .board-fallback-ext {
 }
 html[data-theme="light"] .board-hint {
   background: rgba(250, 250, 248, 0.96);
-  color: #141412;
+  color: var(--ui-fg);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18), 0 0 0 1px rgba(0, 0, 0, 0.08);
 }
 html[data-theme="light"] .board-empty-title {
@@ -7076,7 +7214,7 @@ html[data-theme="light"] .board-empty-hint kbd {
   height: 24px;
   padding: 0 8px;
   border: 1px solid var(--ui-line);
-  border-radius: 4px;
+  border-radius: var(--r-4);
   background: var(--e1);
   color: var(--text-1);
   font-size: var(--fs-11);
@@ -7102,13 +7240,13 @@ html[data-theme="light"] .board-empty-hint kbd {
   max-width: 70vw;
   max-height: 22px;
   padding: 4px 12px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
   font-size: 11px;
   line-height: 14px;
-  color: #fff;
+  color: var(--on-accent);
   background: var(--danger);
   pointer-events: none;
   z-index: 42;
@@ -7134,7 +7272,7 @@ html[data-theme="light"] .board-empty-hint kbd {
 .detail-palette button {
   flex: 1;
   min-height: 14px;
-  border-radius: 3px;
+  border-radius: var(--r-4);
   border: 1px solid rgba(var(--ink-rgb), 0.12);
   transition: transform var(--t-quick), border-color var(--t-quick);
 }
@@ -7214,9 +7352,9 @@ html[data-theme="light"] .board-empty-hint kbd {
   position: relative;
   display: grid;
   place-items: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 5px;
+  width: var(--ctl-h);
+  height: var(--ctl-h);
+  border-radius: var(--ctl-radius);
   color: var(--text-3);
   transition: background var(--t-quick) ease, color var(--t-quick) ease;
 }
@@ -7234,9 +7372,9 @@ html[data-theme="light"] .board-empty-hint kbd {
   min-width: 12px;
   height: 12px;
   padding: 0 3px;
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 8px;
   line-height: 12px;
   text-align: center;
@@ -7251,7 +7389,7 @@ html[data-theme="light"] .board-empty-hint kbd {
   z-index: 120;
   width: 176px;
   padding: 8px;
-  border-radius: 9px;
+  border-radius: var(--r-8);
   background: var(--tooltip-bg);
   border: 1px solid var(--glass-border);
   box-shadow: var(--shadow-mass), var(--shadow-ambient);
@@ -7265,8 +7403,8 @@ html[data-theme="light"] .board-empty-hint kbd {
   display: grid;
   place-items: center;
   width: 30px;
-  height: 26px;
-  border-radius: 4px;
+  height: var(--ctl-h);
+  border-radius: var(--r-4);
   color: var(--text-3);
   transition: background var(--t-quick) ease, color var(--t-quick) ease;
 }
@@ -7342,7 +7480,7 @@ html[data-theme="light"] .board-empty-hint kbd {
   align-items: center;
   gap: 4px;
   padding: 3px 5px 3px 8px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   font-size: var(--fs-11);
   font-weight: 500;
   background: var(--e2);
@@ -7376,7 +7514,7 @@ html[data-theme="light"] .board-empty-hint kbd {
   align-items: center;
   gap: 4px;
   padding: 3px 8px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   font-size: var(--fs-11);
   border: 1px dashed rgba(var(--ink-rgb), 0.18);
   background: transparent;
@@ -7398,7 +7536,7 @@ html[data-theme="light"] .board-empty-hint kbd {
   gap: 2px;
   min-height: 28px;
   padding: 0 4px 0 8px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   border: 1px solid rgba(var(--ink-rgb), 0.09);
   background: var(--e1);
   transition: border-color var(--t-quick) ease;
@@ -7430,7 +7568,7 @@ html[data-theme="light"] .board-empty-hint kbd {
   place-items: center;
   width: 22px;
   height: 22px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   color: var(--text-3);
   transition: background var(--t-quick) ease, color var(--t-quick) ease;
 }
@@ -7447,9 +7585,9 @@ html[data-theme="light"] .board-empty-hint kbd {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 26px;
+  height: var(--ctl-h);
   padding: 0 9px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   border: 1px dashed rgba(var(--ink-rgb), 0.18);
   font-size: var(--fs-11);
   color: var(--text-3);
@@ -7467,7 +7605,7 @@ html[data-theme="light"] .board-empty-hint kbd {
   flex-direction: column;
   background: var(--e2);
   border: 1px solid rgba(var(--ink-rgb), 0.1);
-  border-radius: 8px;
+  border-radius: var(--r-8);
   overflow: hidden;
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.26);
 }
@@ -7483,7 +7621,7 @@ html[data-theme="light"] .board-empty-hint kbd {
   min-width: 0;
   height: 24px;
   padding: 0 7px;
-  border-radius: 4px;
+  border-radius: var(--ctl-radius-sm);
   border: 1px solid rgba(var(--ink-rgb), 0.08);
   background: var(--e1);
   font-size: var(--fs-11);
@@ -7491,14 +7629,17 @@ html[data-theme="light"] .board-empty-hint kbd {
   outline: none;
 }
 .tag-picker-head input:focus {
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: none;
 }
 .tag-picker-close {
   display: grid;
   place-items: center;
   width: 22px;
   height: 22px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   color: var(--text-3);
 }
 .tag-picker-close:hover {
@@ -7517,7 +7658,7 @@ html[data-theme="light"] .board-empty-hint kbd {
   width: 100%;
   height: 28px;
   padding: 0 7px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   font-size: var(--fs-11);
   text-align: left;
   color: var(--text-2);
@@ -7577,9 +7718,9 @@ html[data-theme="light"] .board-empty-hint kbd {
 .tag-picker-add {
   width: 100%;
   height: 28px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: var(--fs-11);
   font-weight: 500;
 }
@@ -7592,7 +7733,7 @@ html[data-theme="light"] .board-empty-hint kbd {
   width: 100%;
   min-height: 64px;
   padding: 8px 10px;
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   border: 1px solid rgba(var(--ink-rgb), 0.09);
   background: var(--e1);
   color: var(--text-1);
@@ -7602,8 +7743,10 @@ html[data-theme="light"] .board-empty-hint kbd {
   resize: vertical;
 }
 .mine-note:focus {
-  outline: none;
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: none;
 }
 
 /* 预览方框被压扁的修复（0.1.2）：
@@ -7697,9 +7840,9 @@ html[data-theme="light"] .board-empty-hint kbd {
 }
 .detail-palette button {
   flex: 0 0 auto;
-  height: 26px;
+  height: var(--ctl-h);
   min-height: 0;
-  border-radius: 4px;
+  border-radius: var(--r-4);
 }
 
 /* ---- 基本信息：行距放宽到 FontManager 的密度 ---- */
@@ -7752,13 +7895,13 @@ html[data-theme="light"] .board-empty-hint kbd {
 /* chip：FontManager 的内距（4/7/4/10）+ 4px 圆角 + 11px 字 */
 .tag-chip.tag-chip-iconed {
   padding: 4px 7px 4px 10px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   gap: 4px;
   font-size: var(--fs-11);
 }
 .tag-chip.tag-chip-auto {
   padding: 4px 8px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   gap: 4px;
   font-size: var(--fs-11);
 }
@@ -7766,7 +7909,7 @@ html[data-theme="light"] .board-empty-hint kbd {
 /* 添加标签：FontManager 的内距 + 72px 输入 */
 .tag-add-row {
   padding: 6px 9px 6px 12px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   min-height: 0;
 }
 .tag-add-input {
@@ -7778,7 +7921,7 @@ html[data-theme="light"] .board-empty-hint kbd {
 /* 从已有标签选：与输入框同一行高 */
 .tag-from-all {
   height: 28px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
 }
 
 /* 预览：**高度按图片自己的比例来**（owner 2026-11-17）。
@@ -7808,16 +7951,16 @@ html[data-theme="light"] .board-empty-hint kbd {
 }
 .detail-palette button {
   flex: 0 0 auto;
-  width: 26px;
-  height: 26px;
+  width: var(--ctl-h);
+  height: var(--ctl-h);
   min-height: 0;
-  border-radius: 4px;
+  border-radius: var(--r-4);
 }
 
 /* 备注框：FontManager 的备注是 6px 圆角 + e1 底 + 约 80px 高 */
 .mine-note {
   min-height: 78px;
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   padding: 9px 11px;
   font-size: var(--fs-11);
   line-height: 1.65;
@@ -7834,7 +7977,7 @@ html[data-theme="light"] .board-empty-hint kbd {
 /* ---- 评分：顶栏星标（蓝）+ 浮层（灰实心） ---- */
 .rating-btn {
   padding: 4px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   width: auto;
   height: auto;
   color: var(--text-3);
@@ -7853,9 +7996,9 @@ html[data-theme="light"] .board-empty-hint kbd {
   min-width: 12px;
   height: 12px;
   padding: 0 2px;
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   background: var(--ui-accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: var(--fs-9);
   font-weight: 700;
   line-height: 12px;
@@ -7864,7 +8007,7 @@ html[data-theme="light"] .board-empty-hint kbd {
 .rating-pop {
   width: 168px;
   padding: 7px 8px 6px;
-  border-radius: 8px;
+  border-radius: var(--r-8);
 }
 .rating-pop-stars {
   gap: 2px;
@@ -7872,8 +8015,8 @@ html[data-theme="light"] .board-empty-hint kbd {
 .rating-star {
   flex: 1;
   width: auto;
-  height: 27px;
-  border-radius: 5px;
+  height: var(--ctl-h);
+  border-radius: var(--ctl-radius);
   color: var(--text-3);
 }
 .rating-star:hover {
@@ -7895,7 +8038,7 @@ html[data-theme="light"] .board-empty-hint kbd {
 }
 .rating-pop-clear {
   padding: 2px 4px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
 }
 .rating-pop-clear:hover {
   background: var(--e2);
@@ -7914,23 +8057,23 @@ html[data-theme="light"] .board-empty-hint kbd {
   font-size: var(--fs-13);
   line-height: 1.5;
   padding: 9px 12px;
-  border-radius: 8px;
+  border-radius: var(--r-8);
   border: 1px solid rgba(var(--ink-rgb), 0.06);
   background: var(--e1);
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.2);
   resize: vertical;
 }
 .mine-note:focus {
-  border-color: var(--accent-glow);
-  box-shadow:
-    inset 0 1px 2px rgba(0, 0, 0, 0.2),
-    0 0 0 4px var(--accent-glow-soft);
+  border-color: var(--focus-ring);
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: none;
 }
 
 /* ---- 标签选择器：按钮是**浅底**，不是蓝底 ---- */
 .tag-picker-add {
-  height: 26px;
-  border-radius: 4px;
+  height: var(--ctl-h);
+  border-radius: var(--ctl-radius);
   font-size: var(--fs-11);
   font-weight: 500;
   color: var(--text-1);
@@ -7943,7 +8086,7 @@ html[data-theme="light"] .board-empty-hint kbd {
 }
 .tag-picker-item {
   padding: 0 6px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   color: var(--text-2);
   gap: 6px;
   height: 28px;
@@ -7958,26 +8101,28 @@ html[data-theme="light"] .board-empty-hint kbd {
 .mine-url-input {
   height: 30px;
   padding: 0 10px;
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   border: 1px solid rgba(var(--ink-rgb), 0.06);
   background: var(--e1);
   font-size: var(--fs-11);
   color: var(--text-1);
 }
 .mine-url-input:focus {
-  outline: none;
-  border-color: var(--accent-glow);
+  border-color: var(--focus-ring);
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: none;
 }
 
 /* ---- 操作区按钮：FontManager 的按钮是 13px / 5px 圆角 / padding 10 ---- */
 .detail .btn {
   height: 34px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   font-size: var(--fs-13);
 }
 .detail .act-primary {
   height: 38px;
-  border-radius: 8px;
+  border-radius: var(--r-8);
   font-size: var(--fs-13);
 }
 
@@ -7992,7 +8137,7 @@ html[data-theme="light"] .board-empty-hint kbd {
   z-index: 130;
   max-width: 280px;
   padding: 6px 10px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   border: 1px solid var(--glass-border);
   background: var(--e3);
   box-shadow: var(--shadow-mass), var(--shadow-ambient);
@@ -8021,8 +8166,8 @@ html[data-theme="light"] .board-empty-hint kbd {
   width: 100%;
   margin: -3px 0;
   padding: 2px 6px;
-  border: 1px solid var(--accent-glow);
-  border-radius: 4px;
+  border: 1px solid var(--focus-ring);
+  border-radius: var(--r-4);
   background: var(--e1);
   color: var(--text-1);
   font: inherit;
@@ -8031,7 +8176,12 @@ html[data-theme="light"] .board-empty-hint kbd {
   letter-spacing: -0.005em;
   line-height: 1.15;
   outline: none;
-  box-shadow: 0 0 0 3px var(--accent-glow-soft);
+  box-shadow: none;
+}
+.detail-title-edit:focus {
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: none;
 }
 
 /* 详情面板不画滚动条（owner 2026-11-17）：**能滚**，只是不显示条 ——
@@ -8141,7 +8291,7 @@ html[data-theme="light"] .board-empty-hint kbd {
   top: 4px;
   bottom: 4px;
   width: 2px;
-  border-radius: 1px;
+  border-radius: var(--r-anchor);
   background: var(--accent);
 }
 /* 详情面板正在看的那条：Ctrl 取消勾选后它仍留在右侧（不然面板会闪空），
@@ -8477,7 +8627,7 @@ html[data-theme="light"] .board-empty-hint kbd {
   align-items: center;
   gap: 6px;
   border-radius: var(--r-12);
-  background: #f7f7f4;
+  background: var(--about-card-bg);
   border: 1px solid rgba(255, 255, 255, 0.12);
   box-shadow: var(--shadow-mass);
 }
@@ -8488,14 +8638,14 @@ html[data-theme="light"] .board-empty-hint kbd {
   border-radius: var(--r-4);
 }
 html[data-theme="light"] .about-sponsor-card {
-  background: #ffffff;
+  background: var(--about-card-bg);
   border-color: rgba(20, 20, 18, 0.08);
 }
 .about-sponsor-cap {
   /* 字在白卡上，不能用页面的 --text-*（那是给暗底的），单独给一档深灰 */
   font-size: var(--fs-11);
   letter-spacing: 0.02em;
-  color: #56564f;
+  color: var(--about-card-ink);
 }
 
 /* 回收站 / 关于：整页替换（铺在内容区上层，`.content` 是定位父级） */
@@ -8640,7 +8790,7 @@ html[data-theme="light"] .about-sponsor-card {
 }
 /* 标签行的圆点：颜色来自 `.tc-*` 带进来的 `--tc`（浅深主题各一套） */
 .menu-dot {
-  background: var(--tc, #8b8b86);
+  background: var(--tc, var(--c-gray));
 }
 
 /* 截图段头：**原本那个折叠箭头换成图片图标**（不是另外加一个），
@@ -8667,7 +8817,7 @@ html[data-theme="light"] .about-sponsor-card {
   padding: 2px 7px;
   display: grid;
   place-items: center;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: var(--e2);
   border: 1px solid var(--ui-line);
   box-shadow: 0 1px 0 var(--ui-line);
@@ -8700,7 +8850,7 @@ html[data-theme="light"] .about-sponsor-card {
   max-width: 260px;
   max-height: 320px;
   padding: 4px;
-  border-radius: 8px;
+  border-radius: var(--r-8);
   transform: translate(-100%, -6px) translateX(-6px);
   transform-origin: top right;
 }
@@ -8787,13 +8937,15 @@ html[data-theme="light"] .about-sponsor-card {
   gap: 4px;
   background: var(--e1);
   border: 1px solid rgba(var(--ink-rgb), 0.06);
-  border-radius: 5px;
+  border-radius: var(--r-4);
   padding: 6px 9px 6px 12px;
   transition: border-color var(--t-quick) ease, box-shadow var(--t-quick) ease;
 }
 .detail-body .tag-input:focus-within {
-  border-color: var(--accent-glow);
-  box-shadow: 0 0 0 3px var(--accent-glow-soft);
+  border-color: var(--focus-ring);
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: none;
 }
 .detail-body .tag-input .blink-caret-field {
   flex: 0 0 auto;
@@ -8836,7 +8988,7 @@ html[data-theme="light"] .about-sponsor-card {
   font-size: var(--fs-11);
   color: var(--text-3);
   border: 1px dashed rgba(var(--ink-rgb), 0.2);
-  border-radius: 4px;
+  border-radius: var(--r-4);
   transition: color var(--t-quick) ease, border-color var(--t-quick) ease,
     background var(--t-quick) ease;
 }
@@ -8855,7 +9007,7 @@ html[data-theme="light"] .about-sponsor-card {
   margin-top: 6px;
   width: 100%;
   flex: 0 0 auto;
-  border-radius: 8px;
+  border-radius: var(--r-8);
   border: 1px solid rgba(var(--ink-rgb), 0.1);
   background: var(--e2);
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.3);
@@ -8948,7 +9100,7 @@ html[data-theme="light"] .about-sponsor-card {
   align-items: center;
   gap: 7px;
   padding: 7px 10px;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   font-size: var(--fs-11);
   font-weight: 500;
   white-space: nowrap;
@@ -9077,7 +9229,7 @@ html[data-theme="light"] .about-sponsor-card {
   color: var(--text-2);
   background: var(--e1);
   border: 1px solid var(--hairline);
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   padding: 10px 12px;
 }
 @keyframes set-update-spin {
@@ -9115,9 +9267,9 @@ html[data-motion="reduced"] .set-update-spin {
   overscroll-behavior: contain;
 }
 .peek-body .ctx-item {
-  height: 27px;
+  height: 32px;
   padding: 0 6px;
-  font-size: 12px;
+  font-size: var(--fs-11);
   gap: 5px;
 }
 /* 分隔条 / 分组标题横跨两列 */
@@ -9130,7 +9282,7 @@ html[data-motion="reduced"] .set-update-spin {
 }
 /* 两列时快捷键提示太挤，收窄字号 */
 .peek-body .ctx-kbd {
-  font-size: 10.5px;
+  font-size: var(--fs-10);
   margin-left: 4px;
 }
 
@@ -9150,7 +9302,7 @@ html[data-motion="reduced"] .set-update-spin {
      而里面的图有 `min-width:90px` 上限 —— 拖一张 1080×7328 的长图时图只有 90 宽，
      右边留下一条 70px 的暗色空带，看着就是"拖的时候这里空了一大块"。 */
   width: 132px;
-  border-radius: 8px;
+  border-radius: var(--r-8);
   overflow: hidden;
   background: rgba(18, 18, 20, 0.88);
   box-shadow:
@@ -9180,7 +9332,7 @@ html[data-motion="reduced"] .set-update-spin {
   right: 0;
   bottom: 0;
   padding: 14px 6px 4px;
-  font-size: 10.5px;
+  font-size: var(--fs-10);
   line-height: 1.3;
   color: rgba(255, 255, 255, 0.9);
   white-space: nowrap;
@@ -9196,12 +9348,12 @@ html[data-motion="reduced"] .set-update-spin {
   min-width: 16px;
   height: 16px;
   padding: 0 4px;
-  border-radius: 8px;
+  border-radius: var(--r-8);
   font-size: 10px;
   line-height: 16px;
   text-align: center;
-  color: #fff;
-  background: var(--accent, #3b82f6);
+  color: var(--on-accent);
+  background: var(--accent);
 }
 
 /* 松手会落到的这一行（同一时刻只有一行）。
@@ -9246,11 +9398,11 @@ body.am-dragging * {
   right: 3px;
   top: 0;
   width: 3px;
-  border-radius: 2px;
+  border-radius: var(--r-2);
   background: var(--accent);
   box-shadow: 0 0 3px rgba(0, 0, 0, 0.45);
   opacity: 0.3;
-  transition: opacity 120ms ease;
+  transition: opacity var(--t-micro) var(--ease-std);
   pointer-events: none;
   z-index: 4;
 }
@@ -9265,15 +9417,15 @@ body.am-dragging * {
   right: 9px;
   top: 7px;
   padding: 0 5px;
-  border-radius: 3px;
-  font-size: 9.5px;
+  border-radius: var(--r-2);
+  font-size: var(--fs-9);
   line-height: 16px;
   letter-spacing: 0.2px;
   color: rgba(255, 255, 255, 0.94);
   background: rgba(0, 0, 0, 0.56);
   pointer-events: none;
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity var(--t-micro) var(--ease-std);
   z-index: 5;
 }
 .tile:hover .tile-scroll-hint {
@@ -9287,7 +9439,7 @@ body.am-dragging * {
 .tree-kids {
   display: grid;
   grid-template-rows: 0fr;
-  transition: grid-template-rows 140ms ease;
+  transition: grid-template-rows var(--t-quick) var(--ease-std);
 }
 .tree-kids.open {
   grid-template-rows: 1fr;
@@ -9431,7 +9583,7 @@ body.am-dragging * {
   height: 28px;
   padding: 0 10px;
   border: 1px solid var(--hairline);
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   font-size: var(--fs-11);
   font-weight: 500;
   color: var(--text-1);
@@ -9495,7 +9647,7 @@ body.am-dragging * {
   font: inherit;
   font-size: var(--fs-11);
   cursor: pointer;
-  transition: border-color 120ms var(--ease-std), background 120ms var(--ease-std);
+  transition: border-color var(--t-micro) var(--ease-std), background var(--t-micro) var(--ease-std);
 }
 .lang-trigger:hover,
 .lang-trigger.on {
@@ -9596,7 +9748,7 @@ body.am-dragging * {
   width: 100%;
   padding: 8px 10px;
   border: 0;
-  border-radius: var(--r-6);
+  border-radius: var(--r-4);
   background: transparent;
   color: var(--text-1);
   font: inherit;
@@ -9652,7 +9804,7 @@ body.am-dragging * {
   gap: 2px;
   height: 44px;
   padding: 0 8px;
-  border-radius: 8px;
+  border-radius: var(--r-8);
   background: var(--e1);
   border: 1px solid var(--hairline);
   box-shadow: var(--shadow-ambient, 0 12px 32px rgba(0, 0, 0, 0.34));
@@ -9676,12 +9828,12 @@ body.am-dragging * {
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   background: transparent;
   /* 必须显式给色：按钮的默认 color 是 buttontext（黑），深色条上看不见 */
   color: var(--text-secondary);
   cursor: pointer;
-  transition: background var(--t-quick, 120ms) ease, color var(--t-quick, 120ms) ease;
+  transition: background var(--t-quick) var(--ease-std), color var(--t-quick) var(--ease-std);
 }
 .board-anntool svg {
   width: 18px;
@@ -9714,7 +9866,7 @@ body.am-dragging * {
   display: block;
   width: 16px;
   height: 16px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   box-shadow: 0 0 0 1px var(--hairline), 0 0 0 2px rgba(0, 0, 0, 0.25) inset;
 }
 .board-ann-palette {
@@ -9724,7 +9876,7 @@ body.am-dragging * {
   transform: translateX(-50%);
   width: 214px;
   padding: 8px;
-  border-radius: 8px;
+  border-radius: var(--r-8);
   background: var(--e2);
   border: 1px solid var(--hairline);
   box-shadow: var(--shadow-ambient, 0 12px 32px rgba(0, 0, 0, 0.34));
@@ -9744,7 +9896,7 @@ body.am-dragging * {
   width: 100%;
   aspect-ratio: 1 / 1;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   padding: 0;
   cursor: pointer;
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.28) inset;
@@ -9761,7 +9913,7 @@ body.am-dragging * {
   gap: 1px;
   height: 30px;
   padding: 0 2px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   background: var(--e2);
 }
 .board-ann-weightv {
@@ -9777,7 +9929,7 @@ body.am-dragging * {
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
@@ -9801,7 +9953,7 @@ body.am-dragging * {
   color: var(--accent);
 }
 .board-ann-donetext {
-  font-size: 11.5px;
+  font-size: var(--fs-11);
   white-space: nowrap;
 }
 
@@ -9845,7 +9997,7 @@ body.am-dragging * {
 .board-ann-mosaic {
   width: 100%;
   height: 100%;
-  border-radius: 2px;
+  border-radius: var(--r-2);
   background-image: repeating-linear-gradient(
       to right,
       rgba(255, 255, 255, 0.05) 0 1px,
@@ -9945,7 +10097,7 @@ body.am-dragging * {
   box-shadow: 0 0 0 var(--vp-ring, 1px) var(--canvas);
   opacity: 0;
   pointer-events: none;
-  transition: opacity var(--t-quick, 120ms) ease;
+  transition: opacity var(--t-quick) var(--ease-std);
   cursor: crosshair;
 }
 /* 命中区：屏幕上固定 22px（视觉 10px + 两侧各 6px）。
@@ -10018,7 +10170,7 @@ body.am-dragging * {
 /* ---------------- 图层面板里的标注行 ---------------- */
 .board-layers-sep {
   padding: 8px 10px 4px;
-  font-size: 10.5px;
+  font-size: var(--fs-10);
   letter-spacing: 0.04em;
   color: var(--text-tertiary);
   text-transform: none;
@@ -10050,7 +10202,7 @@ body.am-dragging * {
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 3px;
+  border-radius: var(--r-4);
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
@@ -10105,7 +10257,7 @@ body.am-dragging * {
 .about-link-icon {
   /* FM 生效值（app.css:8452–8462）：40px 方块 / **10px** 圆角 / 强调色 10% 底 + 18% 描边。
      这里原来写的是 8px 圆角 + 14% 选中态底，并排看图标框小一圈、底色重一档。 */
-  border-radius: 10px;
+  border-radius: var(--r-8);
   background: color-mix(in srgb, var(--ui-accent) 10%, transparent);
 }
 .about-link-label {
@@ -10176,14 +10328,14 @@ body.am-dragging * {
 /* 失败那条换个描边色（不换底色）：它是"已经出了一半事"的通知，
    既不该红得像崩溃，也不能和成功那条长得一样。 */
 .snip-receipt-row.bad {
-  border-color: color-mix(in srgb, var(--danger, #d9534f) 45%, var(--ui-line));
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--ui-line));
 }
 .snip-receipt-thumb {
   width: 30px;
   height: 30px;
   flex: none;
   object-fit: cover;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   border: 1px solid var(--hairline);
   background: rgba(var(--ink-rgb), 0.04);
 }
@@ -10223,7 +10375,7 @@ body.am-dragging * {
   align-items: center;
   justify-content: center;
   border: 0;
-  border-radius: 5px;
+  border-radius: var(--r-4);
   color: var(--text-3);
   background: transparent;
   cursor: pointer;
@@ -10266,7 +10418,7 @@ body.pal-body #root {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  border-radius: 10px;
+  border-radius: var(--r-8);
   border: 1px solid var(--ui-line);
   background: var(--ui-menu);
   box-shadow: var(--shadow-mass);
@@ -10294,7 +10446,7 @@ body.pal-body #root {
   outline: 0;
   background: transparent;
   color: var(--text-1);
-  font-size: 13.5px;
+  font-size: var(--fs-14);
   font-family: inherit;
 }
 .pal-input::placeholder {
@@ -10303,7 +10455,7 @@ body.pal-body #root {
 .pal-kbd {
   flex: none;
   padding: 2px 6px;
-  border-radius: 4px;
+  border-radius: var(--r-4);
   border: 1px solid var(--ui-line);
   font-size: 10px;
   color: var(--text-3);
@@ -10321,7 +10473,7 @@ body.pal-body #root {
   width: 100%;
   height: 34px;
   padding: 0 10px;
-  border-radius: 6px;
+  border-radius: var(--ctl-radius);
   color: var(--text-2);
   text-align: left;
   background: transparent;
@@ -10343,7 +10495,7 @@ body.pal-body #root {
 .pal-row-name {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: var(--fs-13);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -10360,7 +10512,7 @@ body.pal-body #root {
 .pal-row-main {
   margin-top: 4px;
   border-top: 1px solid var(--ui-line);
-  border-radius: 0 0 6px 6px;
+  border-radius: 0 0 var(--ctl-radius) var(--ctl-radius);
 }
 .pal-empty {
   padding: 26px 14px;
@@ -10380,7 +10532,7 @@ body.pal-body #root {
   height: 32px;
   padding: 0 12px;
   border-top: 1px solid var(--ui-line);
-  font-size: 10.5px;
+  font-size: var(--fs-10);
   color: var(--text-3);
 }
 .pal-foot kbd {
@@ -10388,10 +10540,10 @@ body.pal-body #root {
   min-width: 16px;
   padding: 1px 4px;
   margin-right: 2px;
-  border-radius: 3px;
+  border-radius: var(--r-4);
   border: 1px solid var(--ui-line);
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: var(--fs-9);
   text-align: center;
 }
 
@@ -10407,9 +10559,9 @@ body.pal-body #root {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  border-radius: 2px;
+  border-radius: var(--r-2);
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity var(--t-micro) var(--ease-std);
   pointer-events: none;
 }
 .board-hi.ready {
@@ -10433,13 +10585,13 @@ body.pal-body #root {
   height: 16px;
   display: grid;
   place-items: center;
-  border-radius: 3px;
+  border-radius: var(--r-4);
   color: rgba(255, 255, 255, 0.5);
   background: transparent;
 }
 .board-layer-fold:hover {
   background: rgba(255, 255, 255, 0.1);
-  color: #fff;
+  color: var(--ui-fg);
 }
 .board-layer-grpico {
   width: 22px;
@@ -10447,7 +10599,7 @@ body.pal-body #root {
   flex: 0 0 22px;
   background: rgba(167, 139, 250, 0.16);
   box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.28);
-  color: #ddd6fe;
+  color: var(--accent-tint-2);
 }
 .board-layer-in-grp {
   padding-left: 26px;
@@ -10473,7 +10625,7 @@ html[data-theme="light"] .board-layer-fold {
 }
 html[data-theme="light"] .board-layer-fold:hover {
   background: rgba(20, 20, 18, 0.08);
-  color: #141412;
+  color: var(--ui-fg);
 }
 
 /* ---------------- 小窗里的右键菜单（0.7.0，ctx-dense） ----------------
@@ -10533,11 +10685,11 @@ html[data-theme="light"] .board-layer-fold:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: var(--ctl-h);
+  height: var(--ctl-h);
   padding: 0;
   border: 1px solid var(--hairline);
-  border-radius: 5px;
+  border-radius: var(--r-4);
   background: var(--e2);
   color: var(--text-2);
   font-size: var(--fs-14);
@@ -10679,7 +10831,7 @@ html[data-theme="light"] .board-layer-fold:hover {
   top: 6px;
   left: 6px;
   padding: 1px 5px;
-  border-radius: 3px;
+  border-radius: var(--r-2);
   background: var(--skeleton);
   color: var(--text-2);
   font-size: var(--fs-9);
@@ -10723,7 +10875,7 @@ html[data-theme="light"] .board-layer-fold:hover {
 .tile-ph-btn {
   padding: 2px 8px;
   border: 1px solid var(--hairline);
-  border-radius: 4px;
+  border-radius: var(--r-4);
   background: var(--e3);
   color: var(--text-2);
   font-size: var(--fs-10);

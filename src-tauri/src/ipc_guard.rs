@@ -160,6 +160,8 @@ const BOARD: &[&str] = &[
     "am_board_hide",
     "am_board_is_top",
     "am_board_layout",
+    /* AM-0014：关联线自定义颜色 + 图片旋转角（板窗自己发起的写） */
+    "am_board_link_color",
     "am_board_link_del",
     "am_board_link_put",
     "am_board_links",
@@ -168,6 +170,7 @@ const BOARD: &[&str] = &[
     "am_board_notes",
     "am_board_paste",
     "am_board_place",
+    "am_board_rot_put",
     "am_board_top",
     /* 板上的 `Delete` = "把这张**从这块板移除**"（绝不删文件）：0.8 三种板的成员关系
        统一落在 `shelf_items`，只放行 `am_shelf_items_remove`（+ 撤销用 `am_shelf_items_add`），
@@ -232,6 +235,10 @@ const PALETTE: &[&str] = &[
     "am_palette_data",
     "am_palette_close",
     "am_palette_main",
+    /* AM-0015：命令面板的自动标签候选（`source.autoTags()` 在 App.tsx 里被它间接可达 ——
+       `ipc_allowlist --check` 报的就是这条）。**只放行计数，不放行 `am_auto_tags_for`**：
+       面板不显示详情推导。 */
+    "am_auto_tags",
     "am_shelf_open",
     "am_update_check",
     "am_warm_start",

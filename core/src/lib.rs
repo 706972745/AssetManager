@@ -61,6 +61,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use ids::{gid, lib_of, ungid};
 pub use model::*;
 
+/// `App::sync_fs_dirs` 的结果（AM-0017）：外部变更对账动了多少东西。
+///
+/// 只给日志/测试看（壳层拿到它决定要不要通知前端），**不是**界面数据。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FsSync {
+    /// 对账过的目录数（还在磁盘上的那些）
+    pub dirs: usize,
+    /// 从索引里删掉的目录子树数（外部删了文件夹）
+    pub removed_dirs: usize,
+    /// 删掉的素材行数（跟着上面的子树一起走的）
+    pub removed_assets: usize,
+    /// 新补进索引的子目录行数（外部新建了文件夹）
+    pub new_dirs: usize,
+    /// 这一轮里新增/更新的文件行数
+    pub files: usize,
+}
+
 /// 程序所在目录（`assetmanager.exe` 旁边）。截图库、`cache\`、还有 0.5.7 起的
 /// `data\` 都按它定位 —— 壳层（`src-tauri`）里也有一份同义的 `exe_dir()`。
 pub fn exe_dir() -> PathBuf {
@@ -1156,7 +1173,25 @@ impl App {
             // 指定了成员集合 = 换一个视图看东西，目录不再参与查询
             q.dir_id = None;
         }
-        let allowed_libs: Option<Vec<i64>> = q.libs.take();
+        /* AM-0015：**内置自动标签是跨库的**（侧栏那个数字就是各库相加）。
+           点它筛选时必须扫全部库 —— 只查当前库会出现"侧栏写 30 张、点进去 12 张"。
+           目录条件同时作废（与 `ids` 同理：自动标签不是"某个文件夹里"的东西）。
+           注意：前端**不**传 `libs`，这里的"全部库"由 `self.libs` 现算，
+           所以不会把"空数组 = 一个库都不查"那条语义弄坏。 */
+        let auto_tag = q
+            .auto_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if auto_tag.is_some() {
+            q.dir_id = None;
+        }
+        let allowed_libs: Option<Vec<i64>> = match q.libs.take() {
+            Some(v) => Some(v),
+            None if auto_tag.is_some() => Some(self.libs.iter().map(|l| l.id).collect()),
+            None => None,
+        };
 
         if let Some(g) = q.dir_id {
             let (lib_id, local) = ungid(g);
@@ -1284,6 +1319,207 @@ impl App {
 
     pub fn roots(&self) -> Result<Vec<model::DirNode>, String> {
         self.tree(None)
+    }
+
+    /// 内置自动标签 + 使用数（AM-0015）：**所有库按名字合并**（计数相加）。
+    ///
+    /// 为什么必须跨库：自动标签是从素材列实时聚合出来的，点开某个自动标签同样跨库查
+    /// （见 `App::list` 里 `auto_tag` 那一段），计数不跟着合并就会出现
+    /// 「侧栏写 12 张、点进去 3 张」。
+    ///
+    /// 为什么只做聚合、不逐素材 `derive`：百万级库逐行推导要几秒；`db::auto_tag_counts`
+    /// 是一条 SQL 多列 `SUM(CASE)`，档位表与 `autotag::derive` 共用同一份。
+    /// **不写库**：内置自动标签不是 `shelves` 行，也不写 `asset_tags`。
+    pub fn auto_tags(&self) -> Result<Vec<model::TagCount>, String> {
+        let mut out: Vec<model::TagCount> = Vec::new();
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for l in &self.libs {
+            for t in db::auto_tag_counts(&l.conn)? {
+                match at.get(&t.name).copied() {
+                    Some(i) => out[i].count += t.count,
+                    None => {
+                        at.insert(t.name.clone(), out.len());
+                        out.push(t);
+                    }
+                }
+            }
+        }
+        /* 合并之后计数变了 → 必须按**同一个口径**重排（各库内部排好的顺序不再成立） */
+        db::sort_auto_tag_counts(&mut out);
+        Ok(out)
+    }
+
+    /// 按**全局目录 id** 取一个目录节点（AM-0017）。行不在了 → `Ok(None)`。
+    ///
+    /// 前端在外部删除之后要问一句「我选中的那个目录还在不在」，不在了就回退到
+    /// 父目录 / 库根。`id` 与 `parent_id` 都要换成全局 id —— 直接返回库内 id
+    /// 会让前端拿着它去调 `children()`，那会查错库。
+    pub fn dir_node(&self, g: i64) -> Result<Option<model::DirNode>, String> {
+        let (lib_id, local) = ungid(g);
+        let l = self.lib(lib_id)?;
+        let mut n = match db::dir_node(&l.conn, local)? {
+            Some(n) => n,
+            None => return Ok(None),
+        };
+        n.id = gid(lib_id, n.id);
+        n.parent_id = n.parent_id.map(|p| gid(lib_id, p));
+        Ok(Some(n))
+    }
+
+    /// 外部文件系统变更之后的**目录级**索引对账（AM-0017）。只动传进来的这些目录，
+    /// **不递归全库、不全量重扫** —— 事件里来的就是"变化所在的那一层"。
+    ///
+    /// 每个变化目录 `D` 按三件事处理：
+    /// 1. `D` 自己没了（外部删了它）→ 把 `D` 的整棵子树从索引里删掉。
+    ///    例外：**库根本身**没了（拔盘 / 用户把库文件夹改名）→ 只跳过，不清索引 ——
+    ///    那是"暂时看不见"，和 `incremental` 对消失目录的口径一致（根不动）。
+    /// 2. `D` 还在 → 先**对账它的子目录行**：DB 里有、磁盘上没了 → 删子树（这就是
+    ///    "外部删文件夹"真正生效的那一步，事件到的是父目录，被删的那个已经不在磁盘上了）；
+    ///    磁盘上有、DB 里没有 → 补一行（外部新建文件夹）。
+    /// 3. 再 `scan_one_dir(D)` 对账**文件**（外部新建/删除文件，老 T06 的活）。
+    ///
+    /// 顺序不能反：先对账子目录再扫文件，`sync_dir` 里那次 `child_cnt` 重算 / `recalc_dir_chain`
+    /// 才能把"子目录少了一个"的计数一并改对。
+    pub fn sync_fs_dirs(&mut self, dirs: &[String]) -> Result<FsSync, String> {
+        let mut out = FsSync::default();
+        /* 去重 + **短的在前**：外部一次删/建一整棵子树时事件会连发好几个路径，
+           先处理父目录再处理子目录 —— "新目录要挂在已经存在的父行下面"这条才不会翻车。 */
+        let mut list: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for d in dirs {
+            if d.trim().is_empty() {
+                continue;
+            }
+            let p = norm_keep_case(d);
+            if p.is_empty() || !seen.insert(p.to_lowercase()) {
+                continue;
+            }
+            list.push(p);
+        }
+        list.sort_by_key(|p| p.len());
+
+        for path in list {
+            let Some(lib_id) = self.lib_for_path(&path) else { continue };
+            /* 库根没了：跳过（见方法注释第 1 条的例外） */
+            let is_root = self
+                .libs
+                .iter()
+                .any(|l| l.id == lib_id && norm_path(&l.root) == norm_path(&path));
+
+            if !Path::new(&path).is_dir() {
+                if is_root {
+                    continue;
+                }
+                let Ok(l) = self.lib_mut(lib_id) else { continue };
+                let id = match db::dir_id_by_path(&l.conn, &path)? {
+                    Some(v) => Some(v),
+                    None => db::find_dir_id_norm(&l.conn, &path)?,
+                };
+                let Some(id) = id else { continue };
+                let parent: Option<i64> = l
+                    .conn
+                    .query_row("SELECT parent_id FROM dirs WHERE id=?1", [id], |r| r.get(0))
+                    .ok()
+                    .flatten();
+                out.removed_assets += db::purge_subtree_by_id(&l.conn, id)?;
+                out.removed_dirs += 1;
+                if let Some(pid) = parent {
+                    let _ = db::recalc_dir_chain(&l.conn, pid);
+                }
+                continue;
+            }
+
+            let Ok(l) = self.lib_mut(lib_id) else { continue };
+            /* ① 这个目录自己有行吗？外部**新建**的目录还没有 —— 得由我们按父目录补一行：
+                  `scan_one_dir` 自己 upsert 时 parent 传的是 `None`，新行会变成"库根"，
+                  侧栏里凭空多出一个素材库（真会看见）。 */
+            let did = match db::dir_id_by_path(&l.conn, &path)? {
+                Some(v) => Some(v),
+                None => db::find_dir_id_norm(&l.conn, &path)?,
+            };
+            let did = match did {
+                Some(v) => v,
+                None => {
+                    let Some(pp) = Path::new(&path).parent().map(|x| x.to_string_lossy().to_string())
+                    else {
+                        continue;
+                    };
+                    let pid = match db::dir_id_by_path(&l.conn, &pp)? {
+                        Some(v) => Some(v),
+                        None => db::find_dir_id_norm(&l.conn, &pp)?,
+                    };
+                    /* 父行也没有 → 这次不猜（父目录自己那条事件会把它补上） */
+                    let Some(pid) = pid else { continue };
+                    db::upsert_dir(&l.conn, &path, Some(pid), watch::dir_mtime(Path::new(&path)))?
+                }
+            };
+
+            /* ② 子目录行对账 */
+            let kids = db::dir_children(&l.conn, Some(did))?;
+            let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+            /* 这一层的子目录行动过没有（删了子树 / 补了新行）—— 动过就必须显式重算计数链，
+               不能指望下面 `scan_one_dir → sync_dir` 那条触发条件（见下方注释，P17-DEF-1）。 */
+            let mut dir_rows_changed = false;
+            for k in &kids {
+                known.insert(norm_path(&k.path));
+                if !Path::new(&k.path).is_dir() {
+                    out.removed_assets += db::purge_subtree_by_id(&l.conn, k.id)?;
+                    out.removed_dirs += 1;
+                    dir_rows_changed = true;
+                }
+            }
+            if let Ok(rd) = std::fs::read_dir(Path::new(&path)) {
+                for ent in rd.flatten() {
+                    let Ok(meta) = ent.metadata() else { continue };
+                    if !meta.is_dir() {
+                        continue;
+                    }
+                    let cp = ent.path();
+                    if scan::skip_subdir(&cp, &meta) {
+                        continue;
+                    }
+                    let cs = cp.to_string_lossy().to_string();
+                    if known.contains(&norm_path(&cs)) {
+                        continue;
+                    }
+                    let dm = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    if db::upsert_dir(&l.conn, &cs, Some(did), dm).is_ok() {
+                        out.new_dirs += 1;
+                        dir_rows_changed = true;
+                    }
+                }
+            }
+            /* P17-DEF-1（QA 复验抓到）：子目录行被删/被补之后**必须在这里显式重算**。
+               `purge_subtree_by_id` / `upsert_dir` 只动 `dirs` 行，不碰父目录的
+               `cnt_all` / `child_cnt`；而 `sync_dir` 里那次 recalc 的触发条件是
+               「本层文件有增删 或 `old_child_cnt != new_child_cnt`」——
+               删掉最后一个子目录时旧 `child_cnt` 恰好就是 0（扫描时 sync_dir 先算数、
+               后插子行，这一列本来就是旧的）→ 0 == 0 → 整条链再也不重算，
+               侧栏就一直显示删之前那个偏大的数。
+               这里不看任何触发条件，行动过就无条件顺着父链重算到根（`recalc_dir_chain`
+               现在连 `child_cnt` 一起更新）。同一个目录删多个子目录：循环外只调这一次。 */
+            if dir_rows_changed {
+                let _ = db::recalc_dir_chain(&l.conn, did);
+            }
+
+            /* ③ 这一层的**文件**对账（外部新建/删除文件） */
+            match scan::scan_one_dir(&mut l.conn, &path) {
+                Ok(st) => {
+                    out.dirs += 1;
+                    out.files += st.files as usize;
+                }
+                Err(_) => {
+                    /* 读不动这一层（权限 / 刚被删）：计数链还是要跟上，别让侧栏数字卡在旧值 */
+                    let _ = db::recalc_dir_chain(&l.conn, did);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// 把**刚建出来的空目录**写进索引，返回它的目录 id。
@@ -2719,10 +2955,12 @@ fn cmp_assets(a: &model::Asset, b: &model::Asset, sort: &str) -> std::cmp::Order
 impl App {
     /// 灵感板摆位（0.1.18）：`board` = `tag:<标签>` / `snap:<快照 id>`。
     /// 只是视图记忆 —— 读不到就按瀑布流重排，不报错。
+    ///
+    /// AM-0014：末尾多一列 `rot`（绕盒子中心的旋转角，度；0 = 不旋转）。
     pub fn board_layout(
         &self,
         board: &str,
-    ) -> Result<Vec<(i64, f64, f64, f64, f64, i64)>, String> {
+    ) -> Result<Vec<(i64, f64, f64, f64, f64, i64, f64)>, String> {
         reg::board_layout(&self.reg, board)
     }
 
@@ -2732,6 +2970,16 @@ impl App {
         rows: &[(i64, f64, f64, f64, f64)],
     ) -> Result<usize, String> {
         reg::board_place(&self.reg, board, rows)
+    }
+
+    /// 只写旋转角（AM-0014）：`rows = [(gid, rot_deg), …]`，一个事务。
+    /// 只 UPDATE 已摆位的行（返回受影响行数）——旋转不会凭空造出没摆过的格子。
+    pub fn board_rot_put(
+        &self,
+        board: &str,
+        rows: &[(i64, f64)],
+    ) -> Result<usize, String> {
+        reg::board_rot_put(&self.reg, board, rows)
     }
 
     /* ------ 灵感板文字便签（0.4.14） ------ */
@@ -2840,6 +3088,12 @@ impl App {
     /// 删一条线。
     pub fn board_link_del(&self, board: &str, lid: i64) -> Result<usize, String> {
         reg::board_link_del(&self.reg, board, lid)
+    }
+
+    /// 改一条线的颜色（AM-0014）：`color == ""` = 默认（`var(--accent)`），否则必须 `#rrggbb`。
+    /// 校验在 `reg::board_link_color` 里（拒绝而不是静默兜底）。
+    pub fn board_link_color(&self, board: &str, lid: i64, color: &str) -> Result<usize, String> {
+        reg::board_link_color(&self.reg, board, lid, color)
     }
 
     /* ---------------- 移动时的归属搬运（0.8） ----------------
@@ -3400,6 +3654,126 @@ mod tests {
         img_at(path, 6, 4, [r, g, b]);
     }
 
+    /* ---------------- AM-0015：内置默认自动标签（5 维度） ---------------- */
+
+    /// 内置自动标签的计数必须**跨库相加**，并且合并之后按同一口径重排
+    /// （各库内部排好的顺序，计数相加之后不再成立）。
+    ///
+    /// 三个库都造同一种「4k 横图」，是因为跨库合并最容易错的地方就是"只算了当前库"——
+    /// 那正是「侧栏写 12 张、点进去 3 张」的成因。
+    #[test]
+    fn auto_tags_merge_across_libs() {
+        let d = tmp("autotags");
+        let a = d.join("lib-a");
+        let b = d.join("lib-b");
+        let c = d.join("lib-c");
+        img_at(&a.join("a1.png"), 4000, 3000, [200, 10, 10]);
+        img_at(&a.join("a2.png"), 4000, 3000, [200, 20, 10]);
+        img_at(&b.join("b1.png"), 4000, 3000, [10, 10, 200]);
+        img_at(&c.join("c1.jpg"), 800, 800, [10, 200, 10]);
+
+        let mut app = App::open(&d).unwrap();
+        app.scan(&a.to_string_lossy(), |_| {}).unwrap();
+        app.scan(&b.to_string_lossy(), |_| {}).unwrap();
+        app.scan(&c.to_string_lossy(), |_| {}).unwrap();
+        assert_eq!(app.libs.len(), 3);
+
+        let map: std::collections::HashMap<String, i64> = app
+            .auto_tags()
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.name, t.count))
+            .collect();
+        assert_eq!(map.get("fmt:png"), Some(&3), "三个库的 png 要相加（a 两张 + b 一张）");
+        assert_eq!(map.get("fmt:jpg"), Some(&1), "c 库那张 jpg 也要在");
+        assert_eq!(map.get("kind:image"), Some(&4));
+        assert_eq!(map.get("place:4k"), Some(&3), "4000 长边的三张（跨库相加）");
+        assert_eq!(map.get("place:sd"), Some(&1));
+        assert_eq!(map.get("orient:landscape"), Some(&3));
+        assert_eq!(map.get("orient:square"), Some(&1));
+        assert!(map.get("place:8k").is_none(), "0 的桶不出现");
+
+        /* 排序：维度序（fmt → kind → place → orient → size），同维度计数降序 */
+        let names: Vec<String> = app.auto_tags().unwrap().into_iter().map(|t| t.name).collect();
+        let rank = |s: &str| {
+            ["fmt:", "kind:", "place:", "orient:", "size:"]
+                .iter()
+                .position(|p| s.starts_with(p))
+                .unwrap()
+        };
+        let ranks: Vec<usize> = names.iter().map(|n| rank(n)).collect();
+        assert!(
+            ranks.windows(2).all(|w| w[0] <= w[1]),
+            "必须按维度成段排：{names:?}"
+        );
+        let png = names.iter().position(|n| n == "fmt:png").unwrap();
+        let jpg = names.iter().position(|n| n == "fmt:jpg").unwrap();
+        assert!(png < jpg, "同维度内计数大的在前（png 3 张 > jpg 1 张）：{names:?}");
+    }
+
+    /// 内置自动标签筛选**跨库**：点开一条自动标签必须扫全部库（不是只查当前库），
+    /// 且与侧栏那个数字对得上；`dir_id` 同时作废（自动标签不是"某个文件夹里"的东西）。
+    #[test]
+    fn auto_tag_filter_spans_all_libs() {
+        let d = tmp("autotaglist");
+        let a = d.join("lib-a");
+        let b = d.join("lib-b");
+        img_at(&a.join("a1.png"), 4000, 3000, [200, 10, 10]);
+        img_at(&b.join("b1.png"), 4000, 3000, [10, 10, 200]);
+
+        let mut app = App::open(&d).unwrap();
+        app.scan(&a.to_string_lossy(), |_| {}).unwrap();
+        app.scan(&b.to_string_lossy(), |_| {}).unwrap();
+        /* 当前库 = a：不设 auto_tag 时"普通浏览"只列当前库（0.4.5 的隔离不能被改掉） */
+        app.set_current_lib(&a.to_string_lossy()).unwrap();
+        let plain = app
+            .list(&model::AssetQuery { limit: Some(50), ..Default::default() })
+            .unwrap();
+        assert_eq!(plain.len(), 1, "普通浏览仍然只看当前库");
+
+        /* 按内置自动标签筛 → 两个库各一张，一共 2 张（与 `auto_tags()` 的计数一致） */
+        let rows = app
+            .list(&model::AssetQuery {
+                auto_tag: Some("place:4k".into()),
+                limit: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 2, "自动标签筛选必须跨库：{}", rows.len());
+        let counted = app
+            .auto_tags()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.name == "place:4k")
+            .map(|t| t.count)
+            .unwrap_or(0);
+        assert_eq!(counted, 2, "侧栏那个数字要和筛出来的条数相等");
+
+        /* 目录条件不该参与：带着 dir_id 也一样跨库（前端传 dirId，后端清掉） */
+        let dir_a = app.tree(None).unwrap().into_iter().find(|n| n.name == "lib-a").unwrap();
+        let rows = app
+            .list(&model::AssetQuery {
+                dir_id: Some(dir_a.id),
+                recursive: true,
+                auto_tag: Some("place:4k".into()),
+                limit: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 2, "自动标签 + 目录：目录条件作废，仍按全库筛");
+
+        /* 非法自动标签 → 空结果（不是"不筛"） */
+        let rows = app
+            .list(&model::AssetQuery {
+                auto_tag: Some("nope:x".into()),
+                limit: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(rows.is_empty(), "非法自动标签必须是空结果");
+    }
+
+
 
 
 
@@ -3781,5 +4155,192 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /* ---------------- AM-0017：外部删/建文件夹后的目录级索引对账 ---------------- */
 
+    /// 外部（资源管理器）删掉素材库里的文件夹之后，索引要跟着把那一棵子树删掉 ——
+    /// 否则侧栏树读的是 `dirs` 表，被删的文件夹会一直显示着（owner 报的就是这条）。
+    ///
+    /// 三条路径都要成立：
+    /// ① 事件给的是**父目录**（最常见：被删的路径已经不是目录了，`watch` 取的是它的 parent）；
+    /// ② 事件直接给到被删目录自己（有些来源会这么报）；
+    /// ③ 外部**新建**的文件夹要补进来，而且必须挂在父目录下面，**不许变成新的库根**。
+    #[test]
+    fn sync_fs_dirs_reconciles_external_deletes_and_new_dirs() {
+        let d = tmp("fssync");
+        let lib = d.join("lib");
+        let keep = lib.join("keep");
+        let gone = lib.join("gone");
+        let deep = gone.join("deep");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(keep.join("a.png"), b"x").unwrap();
+        std::fs::write(gone.join("b.png"), b"x").unwrap();
+        std::fs::write(deep.join("c.png"), b"x").unwrap();
+
+        let mut app = App::open(&d).unwrap();
+        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
+        assert_eq!(app.total().unwrap(), 3, "三张图都进了索引");
+        let roots = app.tree(None).unwrap();
+        assert_eq!(roots.len(), 1, "只有一个库根");
+        let root_id = roots[0].id;
+        assert_eq!(roots[0].asset_cnt, 3);
+
+        /* ① 外部删掉整棵 `gone`（含 `deep`）→ 事件到的是父目录（= 库根） */
+        std::fs::remove_dir_all(&gone).unwrap();
+        let st = app.sync_fs_dirs(&[lib.to_string_lossy().to_string()]).unwrap();
+        assert_eq!(st.removed_dirs, 1, "被删的那一个子目录要清掉");
+        assert_eq!(st.removed_assets, 2, "gone 子树里两张图跟着删");
+        assert_eq!(app.total().unwrap(), 1, "只剩 keep/a.png");
+        let kids = app.tree(Some(root_id)).unwrap();
+        assert_eq!(kids.len(), 1, "侧栏里那个文件夹必须消失");
+        assert_eq!(kids[0].name, "keep");
+        assert_eq!(app.tree(None).unwrap()[0].asset_cnt, 1, "库根计数要跟着减");
+
+        /* ② 外部新建一个文件夹（里面有一张图）→ 事件给的是**新目录自己的路径** */
+        let fresh = lib.join("fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(fresh.join("d.png"), b"x").unwrap();
+        let st = app.sync_fs_dirs(&[fresh.to_string_lossy().to_string()]).unwrap();
+        assert_eq!(st.dirs, 1, "新目录对账过一层");
+        assert_eq!(app.tree(None).unwrap().len(), 1, "**不许**变成新的库根");
+        let kids = app.tree(Some(root_id)).unwrap();
+        assert!(
+            kids.iter().any(|k| k.name == "fresh"),
+            "外部新建的文件夹要出现在树里：{:?}",
+            kids.iter().map(|k| k.name.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(app.total().unwrap(), 2, "新文件夹里的图也要进来");
+
+        /* ③ 事件直接给到被删目录自己（路径已经不是目录了）→ 同样要删干净 */
+        std::fs::remove_dir_all(&fresh).unwrap();
+        let st = app.sync_fs_dirs(&[fresh.to_string_lossy().to_string()]).unwrap();
+        assert_eq!(st.removed_dirs, 1);
+        assert_eq!(st.removed_assets, 1);
+        assert_eq!(app.total().unwrap(), 1);
+        assert!(
+            !app.tree(Some(root_id)).unwrap().iter().any(|k| k.name == "fresh"),
+            "被删的目录不许留在树里"
+        );
+
+        /* 噪声输入：不在任何库里的路径 / 空串 / 重复路径 → 什么都不做，也不报错 */
+        let noise = vec![
+            String::new(),
+            "   ".to_string(),
+            d.join("nowhere").to_string_lossy().to_string(),
+            lib.to_string_lossy().to_string(),
+            lib.to_string_lossy().to_string(),
+        ];
+        let st = app.sync_fs_dirs(&noise).unwrap();
+        assert_eq!(st.removed_dirs, 0, "库外的路径一律不认（更不许删东西）");
+        assert_eq!(st.removed_assets, 0);
+        assert_eq!(app.total().unwrap(), 1, "重复的库根只对账一次，也不许删东西");
+
+        /* `dir_node`：还在的取得到（id / parent_id 都换成**全局** id），没有的给 None */
+        let n = app.dir_node(root_id).unwrap().expect("库根还在");
+        assert_eq!(n.name, "lib");
+        let kid_id = app.tree(Some(root_id)).unwrap()[0].id;
+        let k = app.dir_node(kid_id).unwrap().expect("子目录还在");
+        assert_eq!(k.parent_id, Some(root_id), "parent_id 也要是全局 id");
+        assert!(app.dir_node(root_id + 99999).unwrap().is_none(), "不存在的目录 → None");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// P17-DEF-1（AM-0017 QA 复验）：外部删掉**某个目录下唯一/最后一个子目录**之后，
+    /// 侧栏那个计数（`dirs.cnt_all`）必须跟着减 —— 行和素材都删对了，只有数字不动。
+    ///
+    /// 为什么单列一条：`db::sync_dir` 里那次 `recalc_dir_chain` 的触发条件是
+    /// 「本层文件有增删 或 `old_child_cnt != new_child_cnt`」。`child_cnt` 是**缓存列**
+    /// （由 `sync_dir` 一处维护，扫描时还是"先算数、后插子行"的顺序），完全可能是旧值；
+    /// 一旦旧值是 0、删掉最后一个子目录后新值也是 0 → **0 == 0 → 永不重算**。
+    /// 所以 `sync_fs_dirs` 必须自己无条件重算，不能指望 `sync_dir` 顺手救
+    /// （本测试用下面那一句 SQL 把缓存列摆成 QA 实测到的那个状态：0）。
+    #[test]
+    fn sync_fs_dirs_refreshes_dir_counts_after_delete_and_create() {
+        let d = tmp("fscount");
+        let lib = d.join("lib");
+        let beta = lib.join("beta");
+        let inner = beta.join("inner");
+        let alpha = lib.join("alpha");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir_all(&alpha).unwrap();
+        /* beta 自己 1 张 + inner 1 张（= QA 复现里的 beta 2 张）；alpha 2 张 */
+        img_at(&beta.join("b1.png"), 8, 8, [10, 10, 200]);
+        img_at(&inner.join("i1.png"), 8, 8, [10, 200, 10]);
+        img_at(&alpha.join("a1.png"), 8, 8, [200, 10, 10]);
+        img_at(&alpha.join("a2.png"), 8, 8, [200, 20, 10]);
+
+        let mut app = App::open(&d).unwrap();
+        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
+        let root = app.tree(None).unwrap().remove(0);
+        assert_eq!(root.asset_cnt, 4, "初始：beta 2 + alpha 2");
+        let kids = app.tree(Some(root.id)).unwrap();
+        let beta_row = kids.iter().find(|k| k.name == "beta").unwrap();
+        let alpha_row = kids.iter().find(|k| k.name == "alpha").unwrap();
+        assert_eq!(beta_row.asset_cnt, 2, "beta 自己 1 张 + inner 1 张");
+        assert_eq!(alpha_row.asset_cnt, 2);
+        let beta_id = beta_row.id;
+        /* 把缓存列摆成 QA 实测到的状态（beta.child_cnt = 0，尽管它有一个子目录 inner）：
+           这样删掉 inner 之后 `old_child_cnt(0) == new_child_cnt(0)` →
+           `sync_dir` 那条触发条件不成立，只有 `sync_fs_dirs` 自己无条件重算才救得回来。
+           （不加这一句的话，`old 1 != new 0` 会让 `sync_dir` 顺手重算，掩盖缺陷。） */
+        {
+            let conn = &app.libs[0].conn;
+            let local = app.tree(Some(root.id)).unwrap();
+            assert!(local.iter().any(|k| k.id == beta_id));
+            conn.execute(
+                "UPDATE dirs SET child_cnt = 0 WHERE path = ?1",
+                rusqlite::params![beta.to_string_lossy().to_string()],
+            )
+            .unwrap();
+        }
+
+        /* 外部删掉 `beta/inner`（事件落在父目录 `beta`）→ beta 2→1、根 4→3 */
+        std::fs::remove_dir_all(&inner).unwrap();
+        let st = app.sync_fs_dirs(&[beta.to_string_lossy().to_string()]).unwrap();
+        assert_eq!(st.removed_dirs, 1, "inner 那一棵子树要清掉");
+        assert_eq!(st.removed_assets, 1);
+        assert_eq!(app.total().unwrap(), 3, "素材总数 4→3");
+
+        let kids = app.tree(Some(root.id)).unwrap();
+        let beta_row = kids.iter().find(|k| k.name == "beta").unwrap();
+        let alpha_row = kids.iter().find(|k| k.name == "alpha").unwrap();
+        assert_eq!(beta_row.asset_cnt, 1, "**beta 的计数必须跟着减到 1**（P17-DEF-1 的正题）");
+        assert_eq!(alpha_row.asset_cnt, 2, "没动过的兄弟目录不许被带偏");
+        assert_eq!(app.tree(None).unwrap()[0].asset_cnt, 3, "库根 4→3");
+        assert!(!beta_row.has_children, "inner 删掉后 beta 不再有孩子");
+        let beta_node = app.dir_node(beta_row.id).unwrap().unwrap();
+        assert_eq!(beta_node.child_cnt, 0, "child_cnt 与真实子目录数一致");
+        assert_eq!(beta_node.asset_cnt, 1);
+        assert!(app.tree(Some(beta_row.id)).unwrap().is_empty(), "beta 展开后是空的");
+
+        /* 再删同级 alpha（2 张）：根 3→1（不能沿用一个旧的 cnt_all） */
+        std::fs::remove_dir_all(&alpha).unwrap();
+        let st = app.sync_fs_dirs(&[lib.to_string_lossy().to_string()]).unwrap();
+        assert_eq!(st.removed_dirs, 1);
+        assert_eq!(st.removed_assets, 2);
+        assert_eq!(app.total().unwrap(), 1);
+        assert_eq!(app.tree(None).unwrap()[0].asset_cnt, 1, "库根 3→1");
+        assert_eq!(
+            app.tree(Some(root.id)).unwrap().iter().map(|k| k.asset_cnt).sum::<i64>(),
+            1,
+            "子目录行的计数之和 == 根自己的计数"
+        );
+
+        /* 外部**新建**一个带文件的目录 → 计数要加进来（补行也要让父计数对） */
+        let fresh = beta.join("fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        img_at(&fresh.join("f1.png"), 8, 8, [1, 2, 3]);
+        img_at(&fresh.join("f2.png"), 8, 8, [4, 5, 6]);
+        /* 事件落在**新目录自己**那条路径上（notify 就是这么报的） */
+        let _ = app.sync_fs_dirs(&[fresh.to_string_lossy().to_string()]).unwrap();
+        let kids = app.tree(Some(root.id)).unwrap();
+        let beta_row = kids.iter().find(|k| k.name == "beta").unwrap();
+        assert_eq!(beta_row.asset_cnt, 3, "beta = 自己的 1 张 + fresh 的 2 张");
+        assert!(beta_row.has_children, "新目录补行后 beta 又有孩子了");
+        assert_eq!(app.dir_node(beta_row.id).unwrap().unwrap().child_cnt, 1);
+        assert_eq!(app.tree(None).unwrap()[0].asset_cnt, 3, "库根 1→3");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

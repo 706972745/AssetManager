@@ -127,6 +127,16 @@ fn is_foreign_library(dir: &Path) -> bool {
     dir.join("metadata.json").is_file()
 }
 
+/// 一个子目录该不该**跳过不进索引**（AM-0017 外部新建文件夹的对账要用）。
+///
+/// 三件套：reparse 点（junction / symlink 会绕回死循环）、库自己的元数据目录
+/// （`.AssetManager` / `_AssetManager`，那是我们的索引不是素材）、别家素材库
+/// （`*.library` + `metadata.json`）。判据与 `scan_root` 里逐项判的**是同一套**
+/// —— 那边还要分别累加 `stats.skipped`，所以没合并调用，改这里记得同步那边。
+pub fn skip_subdir(dir: &Path, meta: &std::fs::Metadata) -> bool {
+    is_reparse(meta) || is_meta_dir(dir) || is_foreign_library(dir)
+}
+
 fn entry_of(path: &Path, meta: &std::fs::Metadata, read_dims: bool) -> RawEntry {
     let name = path
         .file_name()

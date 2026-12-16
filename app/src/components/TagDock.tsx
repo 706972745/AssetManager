@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import type { TagCount, TagGroup } from "../types";
 import { fmtCount } from "../types";
-import { autoTagLabel, colorClass, isAutoTag } from "../lib/tags";
+import { autoTagLabel, colorClass, groupAutoTags, isAutoTag } from "../lib/tags";
 import { DOCK_LEAVE_DELAY, getActiveDock, setActiveDock, useDockHover } from "../lib/dockHover";
 import { setDockOpen, useDockOpen } from "../lib/dockOpen";
 import { setSideHold, useSideReveal } from "../lib/sideReveal";
@@ -51,6 +51,7 @@ function TagDockImpl({
   tags,
   groups,
   autoTags,
+  builtinAuto,
   activeTag,
   onPickTag,
   onEditTag,
@@ -64,7 +65,17 @@ function TagDockImpl({
 }: {
   tags: TagCount[];
   groups: TagGroup[];
+  /** 用户自建的规则 shelf（`kind='rule'`）：名字是用户起的，可改名/改规则/删 */
   autoTags: TagCount[];
+  /**
+   * **内置默认自动标签**（AM-0015）：`fmt:` / `kind:` / `place:` / `orient:` / `size:`
+   * 五个维度，跨库聚合的计数。按维度分组显示（`groupAutoTags`），行名走 `autoTagLabel`
+   * （`fmt:jpg` → `JPG`、`place:4k` → `4K`），行尾是计数。
+   *
+   * 和 `autoTags`（规则 shelf）是**两套东西**，必须分两个 prop 传：规则 shelf 能改名/删除、
+   * 点开走 ShelfView 的 rule 分支；内置的只能筛、只能右键否决，**不写库**。
+   */
+  builtinAuto: TagCount[];
   activeTag: string | null;
   onPickTag: (tag: string | null) => void;
   /** 打开标签编辑卡（改名 / 颜色 / 分组 / 删除） */
@@ -158,13 +169,15 @@ function TagDockImpl({
     return () => window.clearTimeout(t);
   }, [adding]);
 
-  /* 自动标签段（`autoTags` = kind='rule' 的 shelf 行）：新建/首次出现时自动展开 ——
-     用户刚建完一条自动标签（AM081-532），新行就在这一段的折叠里，不展开等于"点了没反应"。 */
+  /* 自动标签段：`builtinAuto`（内置 5 维度）与 `autoTags`（规则 shelf）都归这一段。
+     新建/首次出现时自动展开 —— 用户刚建完一条规则自动标签（AM081-532），新行就在这一段的
+     折叠里，不展开等于"点了没反应"。两个来源任一变多都展开。 */
   const prevAutoLen = useRef(0);
+  const autoTotal = autoTags.length + builtinAuto.length;
   useEffect(() => {
-    if (autoTags.length > prevAutoLen.current) setAutoOpen(true);
-    prevAutoLen.current = autoTags.length;
-  }, [autoTags.length]);
+    if (autoTotal > prevAutoLen.current) setAutoOpen(true);
+    prevAutoLen.current = autoTotal;
+  }, [autoTotal]);
 
   // Esc：先取消固定再收起（输入框里的 Esc 归输入框自己处理）
   useEffect(() => {
@@ -209,10 +222,13 @@ function TagDockImpl({
   const hit = (s: string, label?: string) =>
     !needle || s.toLowerCase().includes(needle) || (label ?? "").toLowerCase().includes(needle);
   const shownTags = tags.filter((t) => hit(t.name));
-  /* AM081-533：0.8 的 `autoTags` 是 `kind='rule'` 的 shelf，名字是用户起的（`bigjpg`），
-     没有 `fmt:/kind:` 这类命名空间前缀 —— 以前走 `groupAutoTags` 会被 `namespaceOf` 全部丢弃。
-     行名直接显示 shelf 名（不套 `autoTagLabel`，避免把用户起的名字按旧命名空间改写）。 */
+  /* AM081-533：规则 shelf 的名字是用户起的（`bigjpg`），没有 `fmt:/kind:` 这类命名空间前缀
+     —— 走 `groupAutoTags` 会被 `namespaceOf` 全部丢弃。所以规则行**原样显示 shelf 名**
+     （不套 `autoTagLabel`，避免把用户起的名字按旧命名空间改写）。
+     AM-0015：内置自动标签正好相反 —— 它们**必须**按维度分组、行名走 `autoTagLabel`。 */
   const shownAuto = autoTags.filter((t) => hit(t.name));
+  /** 内置自动标签：过滤词同时匹配 `fmt:jpg` 与显示名 `JPG`（用户搜哪个都能搜到） */
+  const shownBuiltin = builtinAuto.filter((t) => hit(t.name, autoTagLabel(t.name)));
 
   /** 组内排序：按使用数降序，同数按名字（「常用的浮前面」在组内也一样）。
       计数未知（`null`）排在末尾：**不参与算术**（`null - x` 在 JS 里是 0，会把未知当"没有"）。 */
@@ -228,7 +244,7 @@ function TagDockImpl({
       ? null
       : list.reduce((n, x) => n + (x.count ?? 0), 0);
 
-  const row = (tag: TagCount, isAuto = false) => (
+  const row = (tag: TagCount, isAuto = false, label?: string) => (
     <div
       key={`${isAuto ? "auto:" : ""}${tag.name}`}
       className={`tag-row ${isAuto ? "auto" : ""} ${colorClass(tag.color)} ${
@@ -260,10 +276,12 @@ function TagDockImpl({
            用户右键自动标签时"什么都没发生"，报的就是「标签右击菜单打不开」。 */
         onTagMenu(tag.name, e.clientX, e.clientY);
       }}
-      title={`${tag.name} · ${fmtCount(tag.count)}`}
+      title={`${label ?? tag.name} · ${fmtCount(tag.count)}`}
     >
       <span className="tag-dot" aria-hidden />
-      <span className="tag-row-name">{tag.name}</span>
+      {/* 行名：手工 / 规则 shelf 用原名（`label` 缺省 = `tag.name`），
+          内置自动标签用 `autoTagLabel`（`fmt:jpg` → `JPG`）—— 那是 owner 认得的写法 */}
+      <span className="tag-row-name">{label ?? tag.name}</span>
       {!isAuto && (
         <button
           className="tag-row-more"
@@ -415,7 +433,7 @@ function TagDockImpl({
           </div>
         )}
 
-        <div className="tag-dock-scroll scroll-hot" role="listbox" aria-label={t("dock.tags.panel")}>
+        <div className="tag-dock-scroll" role="listbox" aria-label={t("dock.tags.panel")}>
           {groups.map((g) => {
             if (needle && !hit(g.name) && shownTags.filter((t) => t.group === g.name).length === 0)
               return null;
@@ -464,14 +482,14 @@ function TagDockImpl({
           )}
           {ungrouped.map((t) => row(t))}
 
-          {tags.length === 0 && shownAuto.length === 0 && (
+          {tags.length === 0 && shownAuto.length === 0 && shownBuiltin.length === 0 && (
             <div className="tag-dock-empty">
               {t("dock.tags.empty_lead")} <b>T</b>{" "}
               {t("dock.tags.empty_tail")}
             </div>
           )}
 
-          {shownAuto.length > 0 && (
+          {(shownAuto.length > 0 || shownBuiltin.length > 0) && (
             <>
               <div
                 className="tag-subheading tag-subheading-toggle"
@@ -483,11 +501,26 @@ function TagDockImpl({
                 </span>
                 {t("dock.tags.auto")}
               </div>
-              {autoOpen && shownAuto.map((t) => row(t, true))}
+              {autoOpen && (
+                <>
+                  {/* ① 内置默认自动标签：按 5 个维度分组（格式 / 类型 / 像素 / 比例 / 体积）。
+                      维度标题沿用 `.tag-ns-row` + `NS_LABEL` 的 `tag.ns_*` 文案（不新增 key），
+                      组内顺序就是后端 `auto_tag_counts` 排好的（维度序 → 计数降序）。
+                      这里**不**再排序：侧栏那个顺序就是"最常用在前"。 */}
+                  {groupAutoTags(shownBuiltin).map((sec) => (
+                    <div key={sec.ns} className="tag-ns">
+                      <div className="tag-ns-row">{sec.label}</div>
+                      {sec.items.map((it) => row(it, true, autoTagLabel(it.name)))}
+                    </div>
+                  ))}
+                  {/* ② 用户自建的规则 shelf（AM081-533）：原名、可右键编辑卡 */}
+                  {shownAuto.map((it) => row(it, true))}
+                </>
+              )}
             </>
           )}
 
-          {needle && shownTags.length === 0 && shownAuto.length === 0 && (
+          {needle && shownTags.length === 0 && shownAuto.length === 0 && shownBuiltin.length === 0 && (
             <div className="tag-dock-empty">{t("dock.tags.no_match", { q: q.trim() })}</div>
           )}
         </div>

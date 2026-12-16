@@ -281,7 +281,7 @@ function CollDockImpl({
           </button>
         </div>
 
-        <div className="tag-dock-scroll scroll-hot" role="listbox" aria-label={t("dock.coll.panel")}>
+        <div className="tag-dock-scroll" role="listbox" aria-label={t("dock.coll.panel")}>
           {adding && (
             <div className="collection-input" ref={addRef}>
               <Icon name="folder" size={15} stroke={1.5} />

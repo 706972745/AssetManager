@@ -31,6 +31,21 @@ export type CtxItem =
   | { kind: "separator" }
   | { kind: "heading"; label: string }
   /**
+   * 一排色块（AM-0014：灵感板关联线的自定义颜色）。
+   *
+   * 为什么做成菜单里的一行而不是二级菜单：改色是"点一下就完事"的动作，弹二级面板
+   * 多一次悬停/点击、还会被贴图窗那种小窗口裁掉。
+   * `value` = 当前值；`options[].value` = 落库值（`""` = 默认），`options[].css` = 色块预览色
+   * （允许 CSS 变量 —— 「默认」那块得跟着主题/强调色走，不能写死一个色值）。
+   */
+  | {
+      kind: "swatches";
+      label: string;
+      value: string;
+      options: { value: string; css: string; title?: string }[];
+      pick: (value: string) => void;
+    }
+  /**
    * 只读信息行（「所属标签 / 所属分组」）。
    *
    * 数据是异步来的：菜单必须先弹出来，不能等 SQL。所以 `load` 由菜单挂载后
@@ -224,6 +239,32 @@ export function ContextMenu({ state, onClose }: { state: CtxState; onClose: () =
         </div>
       );
     if (it.kind === "info") return <CtxInfoRow key={`f-${i}`} item={it} />;
+    /* 色块行（AM-0014）：点色块 = 选这个值。菜单照例收掉（和点普通菜单项一样），
+       动作交给调用方的 `pick`。色块的颜色是内联的（`--accent` 或 `#rrggbb`），
+       CSS 只管形状与选中环。 */
+    if (it.kind === "swatches")
+      return (
+        <div className="ctx-swatches" key={`w-${i}`} role="group" aria-label={it.label}>
+          <div className="ctx-swatches-k">{it.label}</div>
+          <div className="ctx-swatches-row">
+            {it.options.map((o) => (
+              <button
+                key={o.value || "default"}
+                type="button"
+                className={`ctx-sw ${o.value === it.value ? "on" : ""}`}
+                style={{ background: o.css }}
+                title={o.title ?? (o.value || undefined)}
+                aria-pressed={o.value === it.value}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onClose();
+                  it.pick(o.value);
+                }}
+              />
+            ))}
+          </div>
+        </div>
+      );
     const hasSub = !!(it.sub && it.sub.length);
     return (
       <button
@@ -268,7 +309,7 @@ export function ContextMenu({ state, onClose }: { state: CtxState; onClose: () =
   return createPortal(
     <>
       <motion.div
-        className={`ctx-menu scroll-hot ${dense ? "ctx-dense" : ""}`}
+        className={`ctx-menu ${dense ? "ctx-dense" : ""}`}
         ref={ref}
         style={{ left: pos.x, top: pos.y }}
         role="menu"
@@ -286,7 +327,7 @@ export function ContextMenu({ state, onClose }: { state: CtxState; onClose: () =
            于是压在主菜单上往右伸。入场动效交给 `.ctx-sub` 的 CSS keyframes。 */
         <div
           ref={subRef}
-          className={`ctx-menu ctx-sub scroll-hot ${dense ? "ctx-dense" : ""}`}
+          className={`ctx-menu ctx-sub ${dense ? "ctx-dense" : ""}`}
           style={{ left: sub.left, top: sub.top }}
           role="menu"
           onMouseEnter={keepSub}

@@ -289,6 +289,15 @@ fn am_roots(state: State<AppState>) -> Result<Vec<DirNode>, String> {
     lock(&state).roots()
 }
 
+/// 按目录 id 取一个节点（AM-0017）。行不在了 → `null`。
+///
+/// 前端在外部删除之后要问一句「我选中的那个目录还在不在」：不在了就回退到父目录 /
+/// 库根。返回 `Option` 而不是报错 —— "这个目录没了"是正常答案，不是异常。
+#[tauri::command]
+fn am_dir_node(state: State<AppState>, id: i64) -> Result<Option<DirNode>, String> {
+    lock(&state).dir_node(id)
+}
+
 #[tauri::command]
 fn am_set_rating(state: State<AppState>, ids: Vec<i64>, rating: i32) -> Result<usize, String> {
     lock(&state).set_rating(&ids, rating)
@@ -425,9 +434,29 @@ fn am_total(state: State<AppState>) -> Result<i64, String> {
 
 /* ---------------- 标签（手动落库 / 自动运行时推导） ---------------- */
 
+/// 侧栏用：**内置默认自动标签** + 使用数（AM-0015）。
+///
+/// 五个维度（`fmt:` / `kind:` / `place:` / `orient:` / `size:`）全部在 SQL 里按列聚合，
+/// 跨库按名字相加 —— 它和 `kind='rule'` 的用户规则 shelf 是**两套东西**：
+/// 内置的**不写库**（不建 `shelves` 行、不写 `asset_tags`），随时可以按素材列重算。
+#[tauri::command]
+fn am_auto_tags(state: State<AppState>) -> Result<Vec<am_core::model::TagCount>, String> {
+    lock(&state).auto_tags()
+}
 
+/// 详情面板用：按**原始文件事实**推导这个素材的自动标签，并套上「手工优先」。
+///
+/// 纯函数（不碰库、不占锁）：推导在 core 里只有一份实现（`autotag::derive`），
+/// 界面不另写一套规则，否则"侧栏算的"和"详情显示的"迟早分叉。
+/// `manual` = 这个素材已有的手工标签 —— 同一维度手打过任意值，该维度的自动值就全部让位。
+#[tauri::command]
+fn am_auto_tags_for(asset: Asset, manual: Vec<String>) -> Vec<am_core::autotag::AutoTag> {
+    am_core::autotag::apply_manual_priority(am_core::autotag::derive(&asset), &manual)
+}
 
 /* ---------------- 标签组 / 颜色（0.5.0） ---------------- */
+
+
 
 
 
@@ -772,8 +801,20 @@ fn am_incremental(app: AppHandle, limit: Option<i64>, state: State<AppState>) ->
 }
 
 /// 监听一批目录（非递归）。**替换**上一批：界面换了目录就只盯新的。
+///
+/// AM-0017：清单由前端算好 —— 库根 + 当前展开的目录 + 当前选中目录（不递归全库）。
+/// 收到外部变更后**先对账索引再通知前端**（见下面线程里的 `sync_fs_dirs`）：
+/// 前端拿到 `fs://changed` 只会重读 DB，而侧栏树读的就是 DB 的 `dirs` 表 ——
+/// 不在后端把"被删/新建的文件夹"落成 DB 行的增删，刷新多少次都还是老样子。
 #[tauri::command]
-fn am_watch(app: AppHandle, dirs: Vec<String>, watch_state: State<WatchState>) -> Result<usize, String> {
+fn am_watch(
+    app: AppHandle,
+    dirs: Vec<String>,
+    watch_state: State<WatchState>,
+    state: State<AppState>,
+) -> Result<usize, String> {
+    /* 先把数据目录取出来再锁 watch_state：两个锁不叠着拿（别的地方只拿 AppState） */
+    let data_dir = lock(&state).data_dir.clone();
     let mut guard = watch_state.0.lock().unwrap_or_else(|e| e.into_inner());
 
     // 先停旧的（线程里的 watcher 会被 drop，系统订阅随之取消）
@@ -808,6 +849,18 @@ fn am_watch(app: AppHandle, dirs: Vec<String>, watch_state: State<WatchState>) -
                 Err(RecvTimeoutError::Timeout) => {
                     if !pending.is_empty() {
                         let list: Vec<String> = pending.drain().collect();
+                        /* 只按**受影响目录**对账（`sync_fs_dirs`：删子树 / 补目录行 / 扫这一层文件），
+                           不递归全库、不全量重扫。用独立连接，不占主窗那把锁。 */
+                        match open_app(&data_dir) {
+                            Ok(mut a) => {
+                                if let Err(e) = a.sync_fs_dirs(&list) {
+                                    log_runtime_opt(&format!("watch: 外部变更对账失败：{e}"));
+                                }
+                            }
+                            Err(e) => {
+                                log_runtime_opt(&format!("watch: 打开索引失败，跳过对账：{e}"));
+                            }
+                        }
                         let _ = app.emit("fs://changed", list);
                     }
                 }
@@ -5046,12 +5099,13 @@ fn am_palette_main(app: AppHandle) -> Result<(), String> {
 }
 
 
-/// 灵感板摆位：读上次摆的位置/尺寸/组（`[[gid,x,y,w,h,grp], …]`）。读不到就空 —— 板按瀑布流重排
+/// 灵感板摆位：读上次摆的位置/尺寸/组/**旋转角**（`[[gid,x,y,w,h,grp,rot], …]`）。
+/// 读不到就空 —— 板按瀑布流重排。AM-0014 起第 7 位是 `rot`（绕中心的角度，0 = 不转）。
 #[tauri::command]
 fn am_board_layout(
     state: State<'_, AppState>,
     board: String,
-) -> Result<Vec<(i64, f64, f64, f64, f64, i64)>, String> {
+) -> Result<Vec<(i64, f64, f64, f64, f64, i64, f64)>, String> {
     lock(&state).board_layout(&board)
 }
 
@@ -5063,6 +5117,17 @@ fn am_board_place(
     rows: Vec<(i64, f64, f64, f64, f64)>,
 ) -> Result<usize, String> {
     lock(&state).board_place(&board, &rows)
+}
+
+/// 灵感板摆位：只写旋转角（AM-0014）。`rows = [[gid, rot_deg], …]`。
+/// 只 UPDATE 已摆位的行（返回受影响行数）——旋转不会凭空给没摆过的图造一行。
+#[tauri::command]
+fn am_board_rot_put(
+    state: State<'_, AppState>,
+    board: String,
+    rows: Vec<(i64, f64)>,
+) -> Result<usize, String> {
+    lock(&state).board_rot_put(&board, &rows)
 }
 
 /// 灵感板便签：读这块板上所有文字注释（含字体外观与组号，按创建顺序）
@@ -5165,6 +5230,18 @@ fn am_board_link_put(
 #[tauri::command]
 fn am_board_link_del(state: State<'_, AppState>, board: String, lid: i64) -> Result<usize, String> {
     lock(&state).board_link_del(&board, lid)
+}
+
+/// 灵感板关联线：改颜色（AM-0014）。`color == ""` = 恢复默认强调色，否则必须 `#rrggbb`。
+/// 校验在 core（`board_link_color`）里做，命令层只转发 —— 与 `am_board_link_put` 同一分工。
+#[tauri::command]
+fn am_board_link_color(
+    state: State<'_, AppState>,
+    board: String,
+    lid: i64,
+    color: String,
+) -> Result<usize, String> {
+    lock(&state).board_link_color(&board, lid, &color)
 }
 
 /// 灵感板标注：读这块板上所有标注图层（按 z 升序 = 绘制顺序）
@@ -12015,6 +12092,8 @@ fn main() {
         .invoke_handler(ipc_guard::wrap(tauri::generate_handler![
             splash_state,
             am_roots,
+            /* AM-0017：外部删文件夹后，前端用它确认"选中的目录还在不在" */
+            am_dir_node,
             am_set_rating,
             am_set_note,
             am_set_source,
@@ -12029,6 +12108,9 @@ fn main() {
             am_children,
             am_list,
             am_total,
+            /* AM-0015：内置默认自动标签（侧栏计数 + 详情推导） */
+            am_auto_tags,
+            am_auto_tags_for,
             am_scan,
             am_scan_start,
             am_scan_cancel,
@@ -12120,6 +12202,8 @@ fn main() {
             am_palette_main,
             am_board_layout,
             am_board_place,
+            /* AM-0014：旋转角只写（board_items.rot） */
+            am_board_rot_put,
             am_board_notes,
             am_board_note_put,
             am_board_note_del,
@@ -12128,6 +12212,8 @@ fn main() {
             am_board_links,
             am_board_link_put,
             am_board_link_del,
+            /* AM-0014：关联线自定义颜色（board_links.color） */
+            am_board_link_color,
             am_board_ann,
             am_board_ann_add,
             am_board_ann_update,

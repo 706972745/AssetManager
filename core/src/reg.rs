@@ -58,6 +58,10 @@ CREATE TABLE IF NOT EXISTS board_items (
   /* 所属组（0.4.17）：同一板内相同的非零值 = 同一个组。0 = 没打组。
      组只是"黏在一起"的标记，没有名字、没有独立包围盒 —— 包围盒永远是成员现算的。 */
   grp INTEGER NOT NULL DEFAULT 0,
+  /* 旋转角度（AM-0014）：**绕盒子中心**的度数（屏幕坐标系：正 = 顺时针，CSS `rotate(deg)` 同一口径）。
+     0 = 不旋转（默认）；只有图片这一层有旋转（便签 / 组 / 标注不转）。
+     它不改 x/y/w/h —— x/y 仍是**未旋转**盒子的左上角，旋转只绕着它自己的中心转。 */
+  rot REAL NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (board, gid)
 ) WITHOUT ROWID;
@@ -132,6 +136,9 @@ CREATE TABLE IF NOT EXISTS board_links (
   b_key INTEGER NOT NULL,
   b_side TEXT NOT NULL DEFAULT 'r',
   b_t REAL,
+  /* 线色（AM-0014）：`''` = 默认（前端用 `var(--accent)`），`#rrggbb` = 用户自选。
+     只影响描边与箭头，不改任何几何；`--link-hot-*` 反向高亮仍然优先覆盖它（前端口径）。 */
+  color TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (board, lid)
 ) WITHOUT ROWID;
@@ -175,6 +182,9 @@ pub fn open(path: &Path) -> Res<Connection> {
        老库必须在打开时补上，否则 `SELECT grp` 直接报 `no such column`。
        补列只加不改、全部带默认值 —— 老数据落进去就是"没打组 / 默认外观"。 */
     add_col(&c, "board_items", "grp", "grp INTEGER NOT NULL DEFAULT 0")?;
+    /* AM-0014：图片旋转角（绕盒子中心）。老库补出来一律 **0 = 不旋转**，
+       读出来与老版逐像素一致（不转的图 `transform` 根本不写）。 */
+    add_col(&c, "board_items", "rot", "rot REAL NOT NULL DEFAULT 0")?;
     add_col(&c, "board_notes", "grp", "grp INTEGER NOT NULL DEFAULT 0")?;
     add_col(&c, "board_notes", "font", "font TEXT NOT NULL DEFAULT ''")?;
     add_col(&c, "board_notes", "fs", "fs REAL NOT NULL DEFAULT 0")?;
@@ -187,6 +197,9 @@ pub fn open(path: &Path) -> Res<Connection> {
        正好等于"两端都走最短连线"的新默认行为 —— 老线升级后自动变聪明，不需要用户重连。 */
     add_col(&c, "board_links", "a_t", "a_t REAL")?;
     add_col(&c, "board_links", "b_t", "b_t REAL")?;
+    /* AM-0014：关联线自定义颜色。老库补出来一律 `''` = 默认强调色（`var(--accent)`），
+       老线升级后观感一点不变。 */
+    add_col(&c, "board_links", "color", "color TEXT NOT NULL DEFAULT ''")?;
     /* 库墓碑的唯一索引（0.8）：**单独建、失败不算致命**。
        为什么不能放进 `REG_SCHEMA`：`execute_batch` 里任何一句失败都会让整批回滚 →
        打开数据库这一步就报错，软件直接起不来。而"老库里已经有两条同 root 的墓碑"
@@ -369,20 +382,94 @@ pub struct CollRow {
 
 /* ------------------------------------------------------------------ 灵感板摆位 */
 
-/// 一块板上记下来的摆位：`(gid, x, y, w, h, grp)`。
+/// 一块板上记下来的摆位：`(gid, x, y, w, h, grp, rot)`。
 ///
 /// 只是"上次摆哪儿"的记忆 —— 板上的图被删了 / 换库了，这一行就自然对不上，
 /// 调用方按 gid 过滤即可，**不要**因为对不上而删行（图可能只是暂时不在）。
-pub fn board_layout(c: &Connection, board: &str) -> Res<Vec<(i64, f64, f64, f64, f64, i64)>> {
+///
+/// AM-0014：末尾多一列 `rot`（绕盒子中心的旋转角，度；0 = 不旋转）。
+/// 老库由 `open()` 的 `add_col` 补出来是 0，所以存量数据读出来与原版完全一致。
+pub fn board_layout(
+    c: &Connection,
+    board: &str,
+) -> Res<Vec<(i64, f64, f64, f64, f64, i64, f64)>> {
     let mut st = c
-        .prepare("SELECT gid, x, y, w, h, grp FROM board_items WHERE board = ?1")
+        .prepare("SELECT gid, x, y, w, h, grp, rot FROM board_items WHERE board = ?1")
         .map_err(e2s)?;
     let rows = st
         .query_map(params![board], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, f64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, f64>(6)?,
+            ))
         })
         .map_err(e2s)?;
-    Ok(rows.flatten().collect())
+    let mut out = Vec::new();
+    for row in rows {
+        let Ok((gid, x, y, w, h, grp, rot)) = row else {
+            continue;
+        };
+        /* 读侧容错：手改库留下 NaN / ∞ 时按 0（不旋转）处理，别让整块板读不出来 */
+        let rot = if rot.is_finite() { rot } else { 0.0 };
+        out.push((gid, x, y, w, h, grp, rot));
+    }
+    Ok(out)
+}
+
+/// **只**写旋转角（AM-0014）：`rows = [(gid, rot_deg), …]`，一个事务。
+///
+/// 为什么不复用 `board_place`：它是 UPSERT（会给不存在的 gid **建行**，缺的 w/h 没有意义），
+/// 而旋转永远发生在"这一格已经摆好了"之后 —— 这里只 UPDATE，返回真正改到的行数
+/// （前端据此判断"这一格还在不在板上"，不会凭旋转凭空造出 0 尺寸的行）。
+///
+/// 角度规整：**有限数**才收（NaN / Inf 一律 Err —— 落库后 `transform` 会变不可预测），
+/// 然后归一化到 `(-180, 180]`（`-180` 折成 `+180`），并把 `-0` 收成 `0`。
+/// 归一是**后端做的**：否则前端 `rotate(720deg)` 与 `rotate(0deg)` 存进去是两个数、
+/// 读回来 `rot !== 0` 却又看不出转了 —— 判"要不要写 transform"那一处就会抖。
+pub fn board_rot_put(c: &Connection, board: &str, rows: &[(i64, f64)]) -> Res<usize> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let now = db::now_ts();
+    let tx = c.unchecked_transaction().map_err(e2s)?;
+    let mut n = 0usize;
+    {
+        let mut st = tx
+            .prepare("UPDATE board_items SET rot = ?3, updated_at = ?4 WHERE board = ?1 AND gid = ?2")
+            .map_err(e2s)?;
+        for &(gid, rot) in rows {
+            let v = norm_rot(rot)?;
+            n += st
+                .execute(params![board, gid, v, now])
+                .map_err(e2s)?;
+        }
+    }
+    tx.commit().map_err(e2s)?;
+    Ok(n)
+}
+
+/// 旋转角归一化：有限数 → `(-180, 180]`（`-180 → 180`），`-0.0 → 0.0`。
+///
+/// 生产者在 `board_rot_put` 里（写入前）。读侧的 NaN / ∞ 容错在 `board_layout` 里就地做
+/// （按 0 处理）—— 那里不该为脏数据报错，一个坏数字不许让整块板读不出来。
+pub fn norm_rot(rot: f64) -> Res<f64> {
+    if !rot.is_finite() {
+        return Err(format!("旋转角不是有限数：{rot}"));
+    }
+    /* `% 360` 保留符号（Rust 的 f64 取余与 C 同号），所以先移到 [0,360) 再挪到 (-180,180] */
+    let mut a = rot % 360.0;
+    if a <= -180.0 {
+        a += 360.0;
+    } else if a > 180.0 {
+        a -= 360.0;
+    }
+    /* `-0.0 + 0.0 == 0.0`：把负零收成正零，免得 `rot != 0.0` 判假而 `is_sign_negative` 为真 */
+    Ok(if a == 0.0 { 0.0 } else { a })
 }
 
 /// 记住一批图的摆位（松手时逐张写，不整板重写）。
@@ -760,13 +847,15 @@ pub struct BoardLinkRow {
     pub b_key: i64,
     pub b_side: LinkSide,
     pub b_t: Option<f64>,
+    /// 线色（AM-0014）：`""` = 默认强调色（前端 `var(--accent)`）；`"#rrggbb"` = 自选
+    pub color: String,
 }
 
 /// 一块板上的全部关联线，按 lid 升序（= 画出来的先后，稳定不抖）。
 pub fn board_links(c: &Connection, board: &str) -> Res<Vec<BoardLinkRow>> {
     let mut st = c
         .prepare(
-            "SELECT lid, a_key, a_side, a_t, b_key, b_side, b_t
+            "SELECT lid, a_key, a_side, a_t, b_key, b_side, b_t, color
              FROM board_links WHERE board = ?1 ORDER BY lid",
         )
         .map_err(e2s)?;
@@ -780,12 +869,13 @@ pub fn board_links(c: &Connection, board: &str) -> Res<Vec<BoardLinkRow>> {
                 r.get::<_, i64>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, Option<f64>>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })
         .map_err(e2s)?;
     let mut out: Vec<BoardLinkRow> = Vec::new();
     for row in rows {
-        let (lid, a_key, a_side, a_t, b_key, b_side, b_t) = row.map_err(e2s)?;
+        let (lid, a_key, a_side, a_t, b_key, b_side, b_t, color) = row.map_err(e2s)?;
         out.push(BoardLinkRow {
             lid,
             a_key,
@@ -794,6 +884,13 @@ pub fn board_links(c: &Connection, board: &str) -> Res<Vec<BoardLinkRow>> {
             b_key,
             b_side: LinkSide::parse(&b_side)?,
             b_t: check_t("b_t", b_t)?,
+            /* 读侧容错：烂颜色（手改库 / 老版本残留）按默认（空串）读出来，
+               不能让一条线的脏颜色把整块板的线全部读失败 */
+            color: if color.trim().is_empty() {
+                String::new()
+            } else {
+                color.trim().to_string()
+            },
         });
     }
     Ok(out)
@@ -819,6 +916,9 @@ fn check_t(name: &str, v: Option<f64>) -> Res<Option<f64>> {
 ///
 /// 校验放在这里而不是靠 DB 的 `CHECK`：`CREATE TABLE IF NOT EXISTS` 不会给老库补约束，
 /// 于是"新库拦得住、老库拦不住"——约束必须由代码统一守。
+///
+/// AM-0014：**这条 UPSERT 不碰 `color`**。改挂 / 恢复自动 / 重拖端点都不该把用户选的颜色冲回默认
+/// （新建行的 `color` 走表默认 `''`）。改颜色只走 `board_link_color` 那一条路。
 #[allow(clippy::too_many_arguments)]
 pub fn board_link_put(
     c: &Connection,
@@ -880,6 +980,32 @@ pub fn board_link_put(
     )
     .map_err(e2s)?;
     Ok(lid)
+}
+
+/// 改一条线的**颜色**（AM-0014）：`color == ""` = 默认（`var(--accent)`），否则必须 `#rrggbb`。
+///
+/// 校验口径与其它写入口一致（拒绝、不静默兜底）：非法色直接 Err，库里不留脏值。
+/// 大小写：**原样存**（前端 `<path style={{stroke}}>` 与 SVG `fill` 都吃 `#AABBCC` / `#aabbcc`），
+/// 不在后端偷偷小写 —— 否则"我存的是这个值、读回来变了"又得解释一遍。
+/// 返回真正改到的行数（lid 不在本板 → 0，不新建行：颜色永远依附于已有的线）。
+pub fn board_link_color(c: &Connection, board: &str, lid: i64, color: &str) -> Res<usize> {
+    let c2 = color.trim();
+    if !c2.is_empty() && !is_hex6(c2) {
+        return Err(format!("关联线颜色必须是空串或 #rrggbb：{color}"));
+    }
+    c.execute(
+        "UPDATE board_links SET color = ?3, updated_at = ?4 WHERE board = ?1 AND lid = ?2",
+        params![board, lid, c2, db::now_ts()],
+    )
+    .map_err(e2s)
+}
+
+/// `#` + 6 位十六进制（大小写都收）。线上颜色只走这一种写法 —— 与便签/标注的色值口径一致。
+fn is_hex6(s: &str) -> bool {
+    match s.strip_prefix('#') {
+        Some(hex) => hex.len() == 6 && hex.chars().all(|ch| ch.is_ascii_hexdigit()),
+        None => false,
+    }
 }
 
 /// 删一条线（点选中 + `Delete` / 右键删除）。
@@ -1349,11 +1475,25 @@ CREATE TABLE board_ann (
         assert_eq!(count("board_notes"), 1);
         assert_eq!(count("board_ann"), 1);
 
+        /* AM-0014：老库补出来的 `rot` 必须是 0（不旋转）—— 老图读出来与旧版一模一样 */
+        let cols = columns(&c, "board_items").unwrap().expect("board_items 必须还在");
+        assert!(cols.iter().any(|x| x == "rot"), "board_items.rot 必须被补上");
+        let laid = board_layout(&c, "tag:老").unwrap();
+        assert_eq!(laid.len(), 1);
+        assert_eq!(laid[0].6, 0.0, "老库补出来的 rot 必须是 0（不旋转）");
+        assert_eq!((laid[0].0, laid[0].1, laid[0].2), (7, 1.0, 2.0), "老的摆位一个数不许变");
+
         // 补建出来的表跟新库同构：能直接读、能直接写
         assert!(board_links(&c, "tag:老").unwrap().is_empty());
         let lid = board_link_put(&c, "tag:老", None, 7, LinkSide::R, None, -1, LinkSide::L, None).unwrap();
         assert_eq!(lid, 1);
-        assert_eq!(board_links(&c, "tag:老").unwrap().len(), 1);
+        let rows = board_links(&c, "tag:老").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].color, "", "老库/新建线的颜色必须是空串（= 默认强调色）");
+
+        // 补出来的 rot 列可写可读（证明 ALTER 出来的列不是摆设）
+        assert_eq!(board_rot_put(&c, "tag:老", &[(7, 15.0)]).unwrap(), 1);
+        assert_eq!(board_layout(&c, "tag:老").unwrap()[0].6, 15.0);
 
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1385,6 +1525,8 @@ CREATE TABLE board_ann (
         let cols = columns(&c, "board_links").unwrap().expect("补列后表必须还在");
         assert!(cols.iter().any(|x| x == "a_t"), "a_t 必须被补上");
         assert!(cols.iter().any(|x| x == "b_t"), "b_t 必须被补上");
+        /* AM-0014：`color` 也必须在老库上补出来（否则 `SELECT ... color` 直接 no such column） */
+        assert!(cols.iter().any(|x| x == "color"), "color 必须被补上");
 
         let rows = board_links(&c, "tag:老").unwrap();
         assert_eq!(rows.len(), 1, "老线一行不许少");
@@ -1392,6 +1534,7 @@ CREATE TABLE board_ann (
         assert_eq!(rows[0].a_side, LinkSide::T);
         assert_eq!(rows[0].a_t, None, "补出来的 t 是 NULL = 自动（最短连线）");
         assert_eq!(rows[0].b_t, None);
+        assert_eq!(rows[0].color, "", "老线的颜色补出来是空串 = 默认强调色");
 
         // 补列之后能正常写手动位置（证明 ALTER 出来的列可读可写）
         board_link_put(&c, "tag:老", Some(1), 7, LinkSide::T, Some(0.75), -3, LinkSide::B, Some(0.1)).unwrap();
@@ -1399,6 +1542,157 @@ CREATE TABLE board_ann (
         assert_eq!(rows[0].a_t, Some(0.75));
         assert_eq!(rows[0].b_t, Some(0.1));
         assert_eq!(rows.len(), 1, "改挂不许新增行");
+        // 补出来的 color 列同样可写可读
+        assert_eq!(board_link_color(&c, "tag:老", 1, "#ff8800").unwrap(), 1);
+        assert_eq!(board_links(&c, "tag:老").unwrap()[0].color, "#ff8800");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /* ---------------- AM-0014：旋转角 / 关联线颜色 ---------------- */
+
+    /// 旋转角：落库 → 读回；**不改 x/y/w/h**（绕中心转）；归一化到 (-180,180]；
+    /// 非有限数拒绝；不认识的 gid 不许凭旋转建行；`board_place` 挪图不许冲掉 rot。
+    #[test]
+    fn board_rot_put_roundtrip_and_guard() {
+        let d = tmp("rot");
+        let c = open(&d.join("index.db")).unwrap();
+
+        // 两张图先落位（没有 rot 参数：新行 rot = 0）
+        board_place(
+            &c,
+            "tag:参考",
+            &[(7, 1.0, 2.0, 100.0, 80.0), (9, 5.0, 6.0, 90.0, 60.0)],
+        )
+        .unwrap();
+        let rows = board_layout(&c, "tag:参考").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].6, 0.0, "新摆位默认不旋转");
+        assert_eq!(rows[1].6, 0.0);
+
+        // 写两个角度 → 原样读回，且 x/y/w/h 一个都不许动（旋转只绕中心转）
+        assert_eq!(board_rot_put(&c, "tag:参考", &[(7, 30.0), (9, -45.5)]).unwrap(), 2);
+        let rows = board_layout(&c, "tag:参考").unwrap();
+        assert_eq!(rows[0].6, 30.0);
+        assert_eq!(rows[1].6, -45.5);
+        assert_eq!(
+            (rows[0].1, rows[0].2, rows[0].3, rows[0].4),
+            (1.0, 2.0, 100.0, 80.0),
+            "旋转不许改动摆位（x/y/w/h 保持原样）"
+        );
+
+        // 归一化：360 的整数倍回到 0；-180 折成 +180；540 → 180；-0 收成 0
+        for (inp, want) in [
+            (360.0, 0.0),
+            (540.0, 180.0),
+            (-180.0, 180.0),
+            (-360.0, 0.0),
+            (-0.0, 0.0),
+            (725.0, 5.0),
+            (-725.0, -5.0),
+        ] {
+            assert_eq!(board_rot_put(&c, "tag:参考", &[(7, inp)]).unwrap(), 1);
+            let got = board_layout(&c, "tag:参考").unwrap()[0].6;
+            assert_eq!(got, want, "{inp} 应归一化成 {want}，实得 {got}");
+            assert!(!(got == 0.0 && got.is_sign_negative()), "不许留 -0.0");
+        }
+
+        // 非有限数：拒绝，且不覆盖上一次的有效角度
+        board_rot_put(&c, "tag:参考", &[(7, 12.0)]).unwrap();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                board_rot_put(&c, "tag:参考", &[(7, bad)]).is_err(),
+                "rot = {bad} 必须被拒"
+            );
+        }
+        assert_eq!(
+            board_layout(&c, "tag:参考").unwrap()[0].6,
+            12.0,
+            "被拒的写入不许动到已有的角度"
+        );
+
+        // 不认识的 gid：返回 0 行受影响，**不许凭空建行**（板上的图位置记忆不该被旋转造出来）
+        assert_eq!(board_rot_put(&c, "tag:参考", &[(12345, 10.0)]).unwrap(), 0);
+        assert_eq!(board_layout(&c, "tag:参考").unwrap().len(), 2, "旋转不许新增行");
+        assert_eq!(board_rot_put(&c, "tag:参考", &[]).unwrap(), 0, "空批次什么都不做");
+
+        // 分板隔离
+        assert!(board_layout(&c, "tag:别的").unwrap().is_empty());
+        board_place(&c, "tag:别的", &[(7, 0.0, 0.0, 50.0, 50.0)]).unwrap();
+        assert_eq!(board_layout(&c, "tag:别的").unwrap()[0].6, 0.0);
+
+        // 挪位置 / 改大小（`board_place` 的 UPSERT）**不许把 rot 冲回 0**
+        board_place(&c, "tag:参考", &[(7, 40.0, 50.0, 200.0, 160.0)]).unwrap();
+        let rows = board_layout(&c, "tag:参考").unwrap();
+        assert_eq!(rows[0].6, 12.0, "移动/缩放之后旋转角必须保留");
+        assert_eq!((rows[0].1, rows[0].2), (40.0, 50.0), "摆位照常更新");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 关联线颜色：空串 = 默认；合法 `#rrggbb` 落库读回（大小写原样）；
+    /// 非法值拒绝且不改旧值；**改挂 / 恢复自动不冲掉颜色**；新线默认空；分板隔离。
+    #[test]
+    fn board_link_color_roundtrip_and_guard() {
+        let d = tmp("linkcolor");
+        let c = open(&d.join("index.db")).unwrap();
+
+        let a = board_link_put(&c, "tag:参考", None, 7, LinkSide::R, None, 9, LinkSide::L, None).unwrap();
+        let b = board_link_put(&c, "tag:参考", None, 7, LinkSide::T, None, -3, LinkSide::B, None).unwrap();
+        let rows = board_links(&c, "tag:参考").unwrap();
+        assert_eq!(rows[0].color, "", "新线默认空串 = 默认强调色");
+        assert_eq!(rows[1].color, "");
+
+        // 写一个自选色 → 读回原样（大小写不偷偷改）
+        assert_eq!(board_link_color(&c, "tag:参考", a, "#A78BFA").unwrap(), 1);
+        let rows = board_links(&c, "tag:参考").unwrap();
+        assert_eq!(rows[0].color, "#A78BFA");
+        assert_eq!(rows[1].color, "", "只改这一条，别的线不许被带上色");
+
+        // 非法色：拒绝（不静默兜底），且旧值保持
+        for bad in ["red", "#12", "#1234567", "#GGGGGG", "A78BFA", "rgb(1,2,3)"] {
+            assert!(
+                board_link_color(&c, "tag:参考", a, bad).is_err(),
+                "非法色 {bad:?} 必须被拒"
+            );
+        }
+        assert_eq!(
+            board_links(&c, "tag:参考").unwrap()[0].color,
+            "#A78BFA",
+            "被拒的写入不许改掉已有的颜色"
+        );
+        // 前后空白会被 trim 掉再校验（" #a78bfa " = 合法输入，存的是去掉空白的值）
+        assert_eq!(board_link_color(&c, "tag:参考", a, " #a78bfa ").unwrap(), 1);
+        assert_eq!(board_links(&c, "tag:参考").unwrap()[0].color, "#a78bfa");
+
+        // 空串 = 恢复默认
+        assert_eq!(board_link_color(&c, "tag:参考", a, "").unwrap(), 1);
+        assert_eq!(board_links(&c, "tag:参考").unwrap()[0].color, "");
+
+        // 上色之后**改挂**（同一 lid，换端点）：颜色必须留着
+        board_link_color(&c, "tag:参考", a, "#2ec4b6").unwrap();
+        board_link_put(&c, "tag:参考", Some(a), 7, LinkSide::R, None, 11, LinkSide::T, None).unwrap();
+        let rows = board_links(&c, "tag:参考").unwrap();
+        assert_eq!(rows[0].b_key, 11, "改挂生效");
+        assert_eq!(rows[0].color, "#2ec4b6", "改挂不许把用户选的颜色冲回默认");
+
+        // 恢复自动（写回 NULL 的同一行 UPSERT）同样不许冲掉颜色
+        board_link_put(&c, "tag:参考", Some(a), 7, LinkSide::R, None, 11, LinkSide::T, Some(0.4)).unwrap();
+        board_link_put(&c, "tag:参考", Some(a), 7, LinkSide::R, None, 11, LinkSide::T, None).unwrap();
+        assert_eq!(
+            board_links(&c, "tag:参考").unwrap()[0].color,
+            "#2ec4b6",
+            "恢复自动不许冲掉颜色"
+        );
+
+        // 不认识的 lid → 0 行受影响（不建行）
+        assert_eq!(board_link_color(&c, "tag:参考", 999, "#ffffff").unwrap(), 0);
+        assert_eq!(board_links(&c, "tag:参考").unwrap().len(), 2, "改颜色不许新增行");
+
+        // 分板隔离
+        assert_eq!(board_link_color(&c, "tag:别的", a, "#ffffff").unwrap(), 0, "别的板没有这一行");
+        let _ = b;
+        assert_eq!(board_links(&c, "tag:参考").unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&d);
     }

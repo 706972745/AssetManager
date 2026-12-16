@@ -138,18 +138,23 @@ function shelfItemAsAsset(it: ShelfItem): Asset {
   };
 }
 
-/** 从标签树派生三份视图 DTO（手工标签 / 自动标签 / 标签分组）。 */
+/** 从标签树派生三份视图 DTO（手工标签 / **用户规则 shelf** / 标签分组）。
+ *
+ *  ⚠️ AM-0015：这里的第二份是 `kind='rule'` 的**用户自建**规则 shelf（名字是用户起的），
+ *  不是内置的 `fmt:/kind:/place:/orient:/size:` 五维度自动标签 —— 后者**不在 shelves 里**，
+ *  由 `source.autoTags()`（后端 `db::auto_tag_counts` 按素材列实时聚合）单独取。
+ *  两套语义必须分开：规则 shelf 能改名/改规则/删，内置的只能筛、只能否决。 */
 function deriveSideFromTree(tree: ShelfTagTree): {
   tags: TagCount[];
-  autoTagCounts: TagCount[];
+  ruleTags: TagCount[];
   tagGroups: TagGroup[];
 } {
   const tags: TagCount[] = [];
-  const autoTagCounts: TagCount[] = [];
+  const ruleTags: TagCount[] = [];
   /** `count` 允许 `null`（未知）—— 拿 `itemCnt` 回退会把占位卡算成"在的"，标签数字虚高 */
   const push = (leafName: string, kind: string, count: number | null, color: string | null, group: string | null) => {
     const tc: TagCount = { name: leafName, count, color, group };
-    if (kind === "rule") autoTagCounts.push(tc);
+    if (kind === "rule") ruleTags.push(tc);
     else tags.push(tc);
   };
   for (const g of tree.groups) {
@@ -168,7 +173,7 @@ function deriveSideFromTree(tree: ShelfTagTree): {
     count: g.shelves.reduce((n, l) => n + (l.shownCnt ?? l.itemCnt), 0),
     tags: g.shelves.length,
   }));
-  return { tags, autoTagCounts, tagGroups };
+  return { tags, ruleTags, tagGroups };
 }
 
 
@@ -405,6 +410,16 @@ export default function App() {
       （同名标签每个库各建一份，id 不同；后端按库逐个换算后合并分页）。
       普通浏览（目录/搜索/颜色/评分）仍然只查当前库。 */
   const [tagFilter, setTagFilter] = useState<string | null>(null);
+  /** 正在筛的是不是**内置默认自动标签**（`fmt:` / `kind:` / `place:` / `orient:` / `size:`，AM-0015）。
+   *
+   *  它和"标签 / 规则 shelf"完全是两条路：
+   *   · 内置自动标签**不是 shelf**（不建、不写库、不进 `shelves`）；
+   *   · 筛选走 `AssetQuery.autoTag` → 后端 `autotag::parse_filter` 在 SQL 里翻成列条件，
+   *     跨库、可叠加排序/搜索/颜色/评分；
+   *   · 视图落回 `AssetView`（不是 `ShelfView`）。
+   *  判定只看**命名空间**，不看它有没有出现在 `autoTagCounts` 里 —— 计数为 0 的桶侧栏不显示，
+   *  但用户仍可能通过顶栏/详情点到一个 0 命中的内置标签（那该是空列表，不是"没筛")。 */
+  const tagFilterIsAuto = tagFilter !== null && isAutoTag(tagFilter);
   /* 颜色筛选（T24）：色桶键；colorCounts 是侧栏口径的"每种颜色多少张" */
   const [colorFilter, setColorFilter] = useState<string | null>(null);
   const [colorCounts, setColorCounts] = useState<[string, number][]>([]);
@@ -471,8 +486,12 @@ export default function App() {
   /** 正在编辑的标签的自动规则（T34）：null = 没有规则 */
   const [tagRule, setTagRuleState] = useState<AutoRule | null>(null);
   const [autoTagCounts, setAutoTagCounts] = useState<TagCount[]>([]);
-  /** 自动标签（`kind='rule'`）的名字集合：回调里同步区分"这条是自动标签还是手工标签"
-   *  （与 `autoTagCounts` 同步在 `reloadSideLists` 里刷新；AM081-532） */
+  /** **用户自建**的规则 shelf（`kind='rule'`，AM081-532/533）：名字是用户起的，
+   *  可改名 / 改规则 / 删，点开走 ShelfView 的 rule 分支。
+   *  AM-0015 起与内置自动标签（`autoTagCounts`，5 维度、不写库）严格分开。 */
+  const [ruleTags, setRuleTags] = useState<TagCount[]>([]);
+  /** 规则 shelf 的名字集合：回调里同步区分"这条是规则还是手工标签"
+   *  （与 `ruleTags` 同步在 `reloadSideLists` 里刷新；AM081-532） */
   const ruleNamesRef = useRef<Set<string>>(new Set());
   /* 名字 → shelf id 的反查（0.8：分类操作一律按 id，界面按名字/分组名拿到 id 再调）。
      用 ref 而不是 state：回调里要**同步**读当前映射，不必为它加一圈依赖。
@@ -783,7 +802,9 @@ export default function App() {
 
   const buildQuery = useCallback(
     (c: [number, number] | null): Query => ({
-      dirId: dir?.id ?? null,
+      /* AM-0015：内置自动标签是**跨库**的，目录条件必须让位（后端也会再清一次，
+         两处都写是为了"看代码就知道这条查询不认目录"）。 */
+      dirId: tagFilterIsAuto ? null : dir?.id ?? null,
       recursive: true,
       kinds: KINDS_OF[kindKey] ?? null,
       text: debounced,
@@ -792,8 +813,9 @@ export default function App() {
       limit: 200,
       color: colorFilter,
       minRating: ratingFilter,
+      autoTag: tagFilterIsAuto ? tagFilter : null,
     }),
-    [dir?.id, kindKey, debounced, sort, colorFilter, ratingFilter]
+    [dir?.id, kindKey, debounced, sort, colorFilter, ratingFilter, tagFilter, tagFilterIsAuto]
   );
 
   const loadPage = useCallback(
@@ -818,8 +840,10 @@ export default function App() {
       }
       /* 0.8：分组 / 快照 / 标签现在都是 shelf，成员**由 ShelfView 走 `am_shelf_items_page`**取，
          `am_list` 不再有 tag/collection/snapshot 过滤（后端 `AssetQuery` 已删这三个字段）。
-         三种分类筛选都短路掉，避免发出"点了标签却列出全部素材"的查询。 */
-      if (tagFilter !== null || collFilter !== null || snapFilter !== null) {
+         三种分类筛选都短路掉，避免发出"点了标签却列出全部素材"的查询。
+         AM-0015：**内置自动标签不在此列** —— 它不是 shelf，成员由后端 SQL 现筛
+         （`AssetQuery.autoTag`），所以必须放行到下面的 `source.list`。 */
+      if ((tagFilter !== null && !tagFilterIsAuto) || collFilter !== null || snapFilter !== null) {
         itemsMode.current = "reset";
         setItems([]);
         setDone(true);
@@ -870,7 +894,7 @@ export default function App() {
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [buildQuery, cursor, dir, sort, toast, tagFilter, collFilter, colorFilter, ratingFilter, snapFilter, debounced]
+    [buildQuery, cursor, dir, sort, toast, tagFilter, tagFilterIsAuto, collFilter, colorFilter, ratingFilter, snapFilter, debounced]
   );
 
   // 查询条件变化 → 重新拉第一页
@@ -897,6 +921,29 @@ export default function App() {
       alive = false;
     };
   }, [refreshKey]);
+
+  /* 外部删文件夹之后，**选中的那个目录可能已经不在了**（AM-0017）。
+     不校验的话列表会对着一个已经删掉的 dir_id 发查询：标题还写着旧名字、图全空，
+     用户会以为软件坏了。这里问一句后端：没了就回退到**父目录**；父也没了就清空
+     （上面那条 effect 会自动落回第一个库根）。 */
+  useEffect(() => {
+    if (!dir) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const still = await source.dirNode(dir.id);
+        if (!alive || still) return;
+        const up = dir.parentId != null ? await source.dirNode(dir.parentId).catch(() => null) : null;
+        if (!alive) return;
+        setDir(up ?? null);
+      } catch {
+        /* 查不动（后端忙 / 库刚被移除）就维持现状：宁可显示旧选中，也不要误清 */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [refreshKey, dir]);
 
   /* 快照计数对账：侧栏写的是"记下来的条数"，列表只能显示找得到的；
      差出来的那几张必须明说，否则用户会以为快照坏了。 */
@@ -1185,11 +1232,30 @@ export default function App() {
     };
   }, [toast]);
 
-  /* ---------------- 外部变更跟随（T06）：只盯当前目录 ---------------- */
+  /* ---------------- 外部变更跟随（T06 / AM-0017） ----------------
+     监听范围 = **所有库根 + 当前展开的目录**（Tree 上报）+ **当前选中目录**。
+     以前只挂 `[dir.path]`：用户在库根删掉一个文件夹、而当时选中的是某个子目录时，
+     事件根本不会来 —— 这就是 owner 报"资源管理器里删了文件夹，软件里还在"的直接原因之一。
+     仍然不递归全库（性能红线）：只挂根 + 展开的那几十个。 */
+  /** Tree 上报的「库根 + 展开目录」。`am_watch` 是**整批替换**语义，清单必须在这里收口成一份 */
+  const [watchPaths, setWatchPaths] = useState<string[]>([]);
+  const onWatchDirs = useCallback((paths: string[]) => setWatchPaths(paths), []);
   useEffect(() => {
-    if (!dir?.path) return;
-    void source.watch([dir.path]).catch(() => 0);
-  }, [dir?.path]);
+    /* 同一目录的不同写法（大小写 / 尾斜杠 / 斜杠方向）只挂一次 ——
+       路径比较口径与后端的 `same_path` 一致。 */
+    const key = (p: string) => p.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const p of [dir?.path ?? "", ...watchPaths]) {
+      if (!p) continue;
+      const k = key(p);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      list.push(p);
+    }
+    if (!list.length) return;
+    void source.watch(list).catch(() => 0);
+  }, [dir?.path, watchPaths]);
 
   /* 截图保存后刷新（截图目录可能已自动进库，列表要立刻看到这张新图） */
   useEffect(() => {
@@ -1282,10 +1348,10 @@ export default function App() {
     void source
       .shelfTagTree()
       .then((tree) => {
-        const { tags: tg, autoTagCounts: ag, tagGroups: gg } = deriveSideFromTree(tree);
+        const { tags: tg, ruleTags: rg, tagGroups: gg } = deriveSideFromTree(tree);
         setTags(tg);
-        setAutoTagCounts(ag);
-        ruleNamesRef.current = new Set(ag.map((x) => x.name));
+        setRuleTags(rg);
+        ruleNamesRef.current = new Set(rg.map((x) => x.name));
         setTagGroups(gg);
         // 同步 id 反查表（手工标签 + 规则都进 tagIdRef；分组名进 groupIdRef）
         const tmap = new Map<string, number>();
@@ -1304,6 +1370,12 @@ export default function App() {
     void source
       .shelfList("snap")
       .then((rows) => setSnaps(rows.map(toSnapshotRow)))
+      .catch(() => {});
+    /* AM-0015：**内置**默认自动标签（5 维度）—— 不写库、不进 shelves，
+       由后端按素材列实时聚合、跨库相加。规则 shelf 在上面那条 `shelfTagTree` 里。 */
+    void source
+      .autoTags()
+      .then(setAutoTagCounts)
       .catch(() => {});
   }, []);
 
@@ -1396,9 +1468,14 @@ export default function App() {
 
   /* 标签筛选 → shelf id：`tagIdRef` 有就同步用；没有就兜底 `ensureTagShelf`（缺则建出并回填）。
      依赖 `tags`/`autoTagCounts`：标签树刷新后 `tagIdRef` 才填满，靠它们触发重试。
-     解析不到（建也失败）→ `tagShelfMiss`，渲染落回 AssetView 并提示一次。 */
+     解析不到（建也失败）→ `tagShelfMiss`，渲染落回 AssetView 并提示一次。
+
+     ⚠️ AM-0015：**内置自动标签不解析 shelf，也绝不许建** ——
+     它根本不是分类（`fmt:jpg` 不是谁起的标签名）。少了这条判断，
+     点一下 `fmt:jpg` 就会在 `shelves` 里凭空多出一个叫 `fmt:jpg` 的手工标签，
+     而且每次点都会再走一遍 `ensureTagShelf`。 */
   useEffect(() => {
-    if (tagFilter === null) {
+    if (tagFilter === null || tagFilterIsAuto) {
       setTagShelfIdState(null);
       setTagShelfMiss(false);
       return;
@@ -1424,7 +1501,7 @@ export default function App() {
     return () => {
       dead = true;
     };
-  }, [tagFilter, tags, autoTagCounts, ensureTagShelf]);
+  }, [tagFilter, tagFilterIsAuto, tags, autoTagCounts, ensureTagShelf]);
 
   // 解析失败只提示一次（`tagShelfMiss` 从 false 翻到 true 时）
   useEffect(() => {
@@ -1555,12 +1632,24 @@ export default function App() {
       return;
     }
     const manual = tagMap.get(a.id) ?? [];
-    /* 0.8：规则现算（`am_shelf_rules_for` 只回标签名，不再带推导理由）。
-       `reason` 留空 —— 详情面板只会显示标签名，不会显示"凭什么是它"。 */
-    void source
-      .shelfRulesFor(a.id)
-      .then((names) => setSelectedAuto(names.map((n) => ({ tag: n, reason: "" }))))
-      .catch(() => setSelectedAuto([]));
+    let dead = false;
+    /* AM-0015：详情里的自动标签 = **内置推导**（`am_auto_tags_for`：derive + 手工优先，
+       带 reason）∪ **规则 shelf 命中**（`am_shelf_rules_for`，reason 空）。
+       两套一起列：内置的是"软件按文件事实推的"，规则的是"用户自己写的规则命中的"，
+       用户要的是这两类建议都在。合并顺序固定（内置在前），刷新不会乱跳。 */
+    void Promise.all([
+      source.autoTagsFor(a, manual).catch(() => [] as AutoTag[]),
+      source.shelfRulesFor(a.id).catch(() => [] as string[]),
+    ]).then(([builtin, rules]) => {
+      if (dead) return;
+      setSelectedAuto([
+        ...builtin,
+        ...rules.map((n) => ({ tag: n, reason: "" })),
+      ]);
+    });
+    return () => {
+      dead = true;
+    };
   }, [selected, tagMap]);
 
   const applyTag = useCallback(
@@ -1745,7 +1834,11 @@ export default function App() {
     (tag: string, x: number, y: number) => {
       const on = tagFilter === tag;
       const isRule = ruleNamesRef.current.has(tag);
-      const label = isAutoTag(tag) ? autoTagLabel(tag) : tag;
+      /* 内置自动标签（`fmt:`/`kind:`/…）：**不是 shelf**，所以"加入快照/加入分组"
+         这两条没有成员可记（它们按标签名找 shelf，找不到就是静默失败 = 假动作）。
+         置灰 + 保留「只筛这条」才是对的：用户确实可以按它筛，只是不能把它当标签用。 */
+      const builtinAuto = isAutoTag(tag);
+      const label = builtinAuto ? autoTagLabel(tag) : tag;
       setCtx({
         x,
         y,
@@ -1757,12 +1850,14 @@ export default function App() {
             /* 快照：把这一整个标签下的图都记进快照（文件一个都不动） */
             label: t("app.menu.tag_add_snapshot"),
             icon: "copy",
+            disabled: builtinAuto,
             action: () =>
               setSnapPrompt({
                 mode: "tag",
                 tag,
                 count:
                   tags.find((t) => t.name === tag)?.count ??
+                  ruleTags.find((t) => t.name === tag)?.count ??
                   autoTagCounts.find((t) => t.name === tag)?.count ??
                   undefined,
               }),
@@ -1772,6 +1867,7 @@ export default function App() {
                用户按标签筛完想整批收起来时没有入口（owner 2026-11-19）。 */
             label: t("app.menu.tag_add_coll"),
             icon: "folder-open",
+            disabled: builtinAuto,
             action: () => tagCollMenu(tag, x, y),
           },
           { kind: "separator" },
@@ -1810,7 +1906,7 @@ export default function App() {
         ],
       });
     },
-    [tagFilter, deleteTagEverywhere, openShelfTagEdit, tagCollMenu, tags, autoTagCounts]
+    [tagFilter, deleteTagEverywhere, openShelfTagEdit, tagCollMenu, tags, ruleTags, autoTagCounts]
   );
 
   /* ---------------- 快照（0.12.0） ----------------
@@ -3729,6 +3825,12 @@ export default function App() {
     }
   };
 
+  /** 传给 `<Tree onAddLib>` 的「添加素材库」。
+   *  为什么用 `useEvent` 而不是直接把 `onAddFolder` 传下去：`onAddFolder` 是普通函数，
+   *  每次 App 渲染都是新引用 —— 而 `Tree` 是 `memo` 的（侧栏树跟着 App 每次重渲都重算
+   *  是实打实的开销）。`useEvent` 给的引用永久稳定，调用时才读最新实现。 */
+  const onAddLib = useEvent(() => void onAddFolder());
+
   /** 从素材库移除一个库根：只清索引。磁盘文件一个都不动（要删文件走回收站操作） */
   const onRemoveLib = async (path: string) => {
     const ok = await dlg.ask({
@@ -4332,6 +4434,9 @@ export default function App() {
                   name: snaps.find((s) => s.id === snapFilter)?.name ?? t("app.common.snapshot"),
                 }
               : tagFilter != null &&
+                  /* 内置自动标签不是 shelf（没有"从这块板上移除"可做）；规则 shelf 的成员
+                     也不是靠 shelf_items 数的，同样排除（沿用 AM081-533 的口径）。 */
+                  !isAutoTag(tagFilter) &&
                   !ruleNamesRef.current.has(tagFilter) &&
                   (tagIdRef.current.get(tagFilter) ?? tagShelfIdState) != null
                 ? {
@@ -4833,7 +4938,13 @@ export default function App() {
           void source.shelfOpen(collFilter).catch((err: unknown) => toast(String(err), true));
         } else if (tagFilter) {
           e.preventDefault();
-          void source.boardOpen(tagFilter).catch((err) => toast(String(err), true));
+          /* AM-0015：**内置自动标签不是 shelf**，`boardOpen` 会按名字开一张空标签板
+             （而且会把它当成"标签分类"落进 shelves）。这里如实说一句，不静默。 */
+          if (isAutoTag(tagFilter)) {
+            toast(t("app.toast.board_need_sel"), true);
+          } else {
+            void source.boardOpen(tagFilter).catch((err) => toast(String(err), true));
+          }
         } else {
           e.preventDefault();
           toast(t("app.toast.board_need_sel"), true);
@@ -5479,7 +5590,12 @@ export default function App() {
       <TagDock
         tags={tags}
         groups={tagGroups}
-        autoTags={autoTagCounts}
+        /* AM-0015：两套自动标签分两个 prop 传下去 ——
+           `builtinAuto` = 内置 5 维度（`fmt:/kind:/place:/orient:/size:`，按维度分组、行名走
+           `autoTagLabel`）；`autoTags` = 用户 `kind='rule'` 规则 shelf（原名、可右键编辑卡）。
+           混在一个数组里就没法区分"这条能不能改名/删除"。 */
+        builtinAuto={autoTagCounts}
+        autoTags={ruleTags}
         activeTag={tagFilter}
         onPickTag={tagPick}
         onEditTag={tagEditTag}
@@ -5499,6 +5615,7 @@ export default function App() {
       tags,
       tagGroups,
       autoTagCounts,
+      ruleTags,
       tagFilter,
       tagPick,
       tagEditTag,
@@ -5524,11 +5641,14 @@ export default function App() {
   }, [libRoots]);
 
   const shelfOpen = tagFilter !== null || collFilter !== null || snapFilter !== null;
-  /** 标签筛选对应的 shelf id（渲染期同步优先读反查表，没有再退回异步 state）。 */
+  /** 标签筛选对应的 shelf id（渲染期同步优先读反查表，没有再退回异步 state）。
+   *  AM-0015：内置自动标签**没有** shelf id —— 它走 `AssetQuery.autoTag`，不是 ShelfView。 */
   const tagShelfId =
-    tagFilter === null ? null : tagIdRef.current.get(tagFilter) ?? tagShelfIdState;
-  /** 当前标签筛选是不是自动标签（kind='rule'）：它的成员按规则跨库现算，走 ShelfView 的 rule 分支 */
-  const tagFilterIsRule = tagFilter !== null && autoTagCounts.some((t) => t.name === tagFilter);
+    tagFilter === null || tagFilterIsAuto
+      ? null
+      : tagIdRef.current.get(tagFilter) ?? tagShelfIdState;
+  /** 当前标签筛选是不是**用户规则 shelf**（kind='rule'）：成员按规则跨库现算，走 ShelfView 的 rule 分支 */
+  const tagFilterIsRule = tagFilter !== null && ruleTags.some((t) => t.name === tagFilter);
 
   /** 这一页素材分别来自哪些库（例：`截图` / `截图、导入A`）。 */
   const shelfSource = useMemo(() => {
@@ -5665,7 +5785,13 @@ export default function App() {
           onSelect={pickDir}
           onDropTo={dropToDir}
           onDragDir={onDragDir}
-          onToast={toast}
+          /* AM-0017：侧栏「素材库」标题行的 `+` = 添加素材库（原生选文件夹 → 建索引）。
+             实现就是 `onAddFolder`（上限 3 个 / 重复库 toast / 取消无副作用 / 只建索引
+             不搬文件这些语义全在它里面，别在这里再抄一份）；外面包了一层 `useEvent`
+             保证引用稳定，别改成直接传 `onAddFolder`（那会让 Tree 的 memo 失效）。 */
+          onAddLib={onAddLib}
+          /* AM-0017：Tree 上报「库根 + 展开目录」，和当前选中目录一起并成一份 watch 清单 */
+          onWatchDirs={onWatchDirs}
           onOpenLibrary={openLibraryStable}
           onTrash={gotoTrash}
           onAbout={gotoAbout}
@@ -5702,7 +5828,11 @@ export default function App() {
             source={source}
             dirNode={dir}
             onDir={pickDirTop}
+            /* AM-0015：顶栏的「类型计数 / 形状 / 格式 / 标签」读的是**内置**自动标签
+               （`kind:` / `orient:` / `fmt:` / `place:` / `size:`）；`ruleTags` 是用户规则
+               shelf，只在「标签」子菜单里跟着列出来（两套语义不能混）。 */
             autoTags={autoTagCounts}
+            ruleTags={ruleTags}
             rating={ratingFilter}
             onRating={pickRating}
             trashMode={page === "trash"}
@@ -5815,10 +5945,12 @@ export default function App() {
                 onReaddLib={() => toast(t("app.toast.lib_readd_hint"), false)}
                 onItems={onShelfItems}
               />
-            ) : tagFilter !== null && tagShelfId !== null ? (
+            ) : tagFilter !== null && !tagFilterIsAuto && tagShelfId !== null ? (
               /* 标签筛选（0.8）：标签也是 shelf，成员走 `am_shelf_items_page`。
                  `tagShelfId` 由 `tagIdRef` 反查（缺失时 effect 已 `ensureTagShelf` 兜底）；
-                 拿不到 id 时走下面的 AssetView（不会用 id=0 调后端）。 */
+                 拿不到 id 时走下面的 AssetView（不会用 id=0 调后端）。
+                 AM-0015：**内置自动标签不进这里** —— 它不是 shelf，走下面的 AssetView
+                 + `AssetQuery.autoTag`（后端 SQL 现筛、跨库）。 */
               <ShelfView
                 shelfId={tagShelfId}
                 kind={tagFilterIsRule ? "rule" : "tag"}
@@ -5978,8 +6110,15 @@ export default function App() {
           onToast={(m, e) => toast(m, e)}
           tags={selected ? tagMap.get(selected.id) ?? [] : []}
           colors={tagColorMap}
-          autoTags={prefs.autoTags ? selectedAuto.filter((a) => !denied.has(a.tag)) : []}
-          allAutoTags={prefs.autoTags ? autoTagCounts : []}
+          /* AM-0015：详情里的自动标签 = 内置推导 ∪ 规则命中（`selectedAuto` 已经是合并后的）。
+             `prefs.autoTags` 开关与 `denied` 否决名单**只作用于内置那几条**
+             （规则 shelf 是用户自己写的规则，不该被"内置自动标签开关"关掉）。 */
+          autoTags={selectedAuto.filter((a) =>
+            isAutoTag(a.tag) ? prefs.autoTags && !denied.has(a.tag) : true
+          )}
+          /* 「从已有标签选」的候选：全部内置自动标签（带计数）+ 全部规则 shelf。
+             `prefs.autoTags` 关掉时不给内置的候选（和上面同一条口径）。 */
+          allAutoTags={prefs.autoTags ? [...autoTagCounts, ...ruleTags] : ruleTags}
           allTags={tags.map((t) => t.name)}
           onAddTag={(t) => {
             if (selected) void applyTag(t, [selected.id]);
@@ -6013,13 +6152,15 @@ export default function App() {
           color={
             tagEdit.kind === "group"
               ? tagGroups.find((g) => g.name === tagEdit.name)?.color ?? null
+              /* AM-0015：手工标签在 `tags`、规则 shelf 在 `ruleTags`（内置自动标签没有颜色
+                 也不可编辑 —— 它根本不会走到这张卡）。 */
               : (tags.find((t) => t.name === tagEdit.name) ??
-                  autoTagCounts.find((t) => t.name === tagEdit.name))?.color ?? null
+                  ruleTags.find((t) => t.name === tagEdit.name))?.color ?? null
           }
           group={
             tagEdit.kind !== "group"
               ? (tags.find((t) => t.name === tagEdit.name) ??
-                  autoTagCounts.find((t) => t.name === tagEdit.name))?.group ?? null
+                  ruleTags.find((t) => t.name === tagEdit.name))?.group ?? null
               : null
           }
           groups={tagGroups}
@@ -6667,7 +6808,7 @@ function Lightbox({
         {/* T40 鸟瞰图：只在图片比舞台大的时候出现（否则没有"定位"可言） */}
         {showMini && (
           <div
-            className="lb-mini scroll-hot"
+            className="lb-mini"
             ref={miniRef}
             style={{ width: miniW, height: miniH }}
             onClick={(e) => e.stopPropagation()}

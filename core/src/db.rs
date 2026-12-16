@@ -422,6 +422,13 @@ pub fn rebuild_cnt_all(c: &Connection) -> Res<()> {
 ///
 /// 每层只是一次「自己直接几条 + 子目录 cnt_all 之和」，都走索引，
 /// 深度最多几十层，比每次开树现算便宜得多。
+///
+/// **`child_cnt` 也在这里一起重算**（AM-0017 / P17-DEF-1）：子目录行被删/被补之后
+/// 那个「直接子目录数」也是旧的 —— 只算 `cnt_all` 会留下两个毛病：
+/// ① `dir_children` 的 `has_children`（旧实现读的就是这一列）与实际不符；
+/// ② `sync_dir` 的「`old_child_cnt != new_child_cnt` 才重算」触发条件拿**旧值**比新值 ——
+///    真删掉最后一个子目录时 0 == 0，整条链再也不重算了（这就是 QA 实测到的
+///    「行/素材都删了，侧栏计数还停在旧数」）。两个数一次更新到位，不留半新半旧的行。
 pub fn recalc_dir_chain(c: &Connection, dir_id: i64) -> Res<()> {
     let mut cur = Some(dir_id);
     let mut guard = 0;
@@ -430,7 +437,8 @@ pub fn recalc_dir_chain(c: &Connection, dir_id: i64) -> Res<()> {
             "UPDATE dirs SET
                asset_cnt = (SELECT COUNT(*) FROM assets a WHERE a.dir_id=?1 AND a.missing=0),
                cnt_all   = (SELECT COUNT(*) FROM assets a WHERE a.dir_id=?1 AND a.missing=0)
-                         + (SELECT COALESCE(SUM(x.cnt_all),0) FROM dirs x WHERE x.parent_id=?1)
+                         + (SELECT COALESCE(SUM(x.cnt_all),0) FROM dirs x WHERE x.parent_id=?1),
+               child_cnt = (SELECT COUNT(*) FROM dirs x WHERE x.parent_id=?1)
              WHERE id=?1",
             params![id],
         )
@@ -670,6 +678,35 @@ pub fn dir_children(c: &Connection, parent: Option<i64>) -> Res<Vec<DirNode>> {
         })
         .map_err(e2s)?;
     Ok(rows.filter_map(|x| x.ok()).collect())
+}
+
+/// 按 id 取一个目录节点（AM-0017）。行不在了 → `None`。
+///
+/// 用途只有一个：外部删文件夹之后，前端要问一句「我选中的那个目录还在不在」——
+/// 不在了就回退到父目录 / 库根。字段口径与 `dir_children` 完全一致
+/// （`asset_cnt` 也是**整棵子树**的数），否则侧栏那一行会跟列表对不上。
+pub fn dir_node(c: &Connection, id: i64) -> Res<Option<DirNode>> {
+    c.query_row(
+        "SELECT d.id, d.path, d.name, d.parent_id,
+                (SELECT COUNT(*) FROM dirs x WHERE x.parent_id = d.id) AS cc,
+                d.cnt_all AS ac
+         FROM dirs d WHERE d.id = ?1",
+        params![id],
+        |r| {
+            let cc: i64 = r.get(4)?;
+            Ok(DirNode {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                name: r.get(2)?,
+                parent_id: r.get(3)?,
+                child_cnt: cc,
+                asset_cnt: r.get(5)?,
+                has_children: cc > 0,
+            })
+        },
+    )
+    .optional()
+    .map_err(e2s)
 }
 
 /// 目录重命名后修 path 前缀（一条 SQL，不碰 assets）。
@@ -1011,6 +1048,19 @@ pub fn list_assets(c: &Connection, q: &AssetQuery) -> Res<Vec<Asset>> {
         args.push(Box::new(col.to_string()));
     }
 
+    /* 内置自动标签筛选（AM-0015）：**条件全部在 SQL 里生成**（`autotag::parse_filter`），
+       不把素材捞回来在 JS 里筛 —— 跨库分页下"只筛当前页"必然是错的。
+       口径与 `auto_tag_counts` 逐条对齐（kind ∈ {image,video,model}、宽高都要有值），
+       否则会出现"侧栏写 12 张、点进去 9 张"。
+       `parse_filter` 认不出来的写法（`fmt:` 空值 / 不存在的档位 / 乱写的命名空间）
+       一律给**空结果**：用户明确按一条不存在的自动标签筛，给全库比给空更糟。 */
+    if let Some(tag) = q.auto_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match crate::autotag::parse_filter(tag) {
+            None => return Ok(Vec::new()),
+            Some(f) => push_auto_filter(&mut where_sql, &mut args, &f),
+        }
+    }
+
     let order = match sort {
         "name_asc" => " ORDER BY a.name COLLATE NOCASE ASC, a.id ASC ",
         "size_desc" => " ORDER BY a.size DESC, a.id DESC ",
@@ -1251,6 +1301,79 @@ pub fn count_rules(
     Ok(out)
 }
 
+/// 内置自动标签 → SQL 列条件（AM-0015）。
+///
+/// **每一条都与 `auto_tag_counts` 里的聚合条件同口径**（同一张 `PLACE_STEPS` /
+/// `SIZE_STEPS` 表、同样要求 `kind IN (0,1,3)`、同样要求宽高都有值）——
+/// 否则"侧栏那个数字"和"点进去看到的张数"会对不上，那种不一致用户一眼就能看出来。
+///
+/// 宽高为 NULL 的素材（扫描没读到像素的 psd / 刚入库的行）**不命中** `place:` / `orient:`：
+/// 没有尺寸就不该被算进任何一档（`autotag::derive` 的纪律 3 同一条）。
+fn push_auto_filter(
+    where_sql: &mut String,
+    args: &mut Vec<Box<dyn rusqlite::ToSql>>,
+    f: &crate::autotag::AutoFilter,
+) {
+    use crate::autotag::AutoFilter as F;
+    const PIXEL_KINDS: &str = " a.kind IN (0,1,3) ";
+    match f {
+        F::Ext(ext) => {
+            where_sql.push_str(" AND lower(a.ext) = ? ");
+            args.push(Box::new(ext.clone()));
+        }
+        F::Kind(k) => {
+            where_sql.push_str(" AND a.kind = ? ");
+            args.push(Box::new(*k));
+        }
+        F::Place(lo, hi) => {
+            let longest = "MAX(COALESCE(a.width,0), COALESCE(a.height,0))";
+            where_sql.push_str(&format!(" AND {PIXEL_KINDS} AND {longest} >= ? "));
+            args.push(Box::new(*lo));
+            if let Some(up) = hi {
+                where_sql.push_str(&format!(" AND {longest} < ? "));
+                args.push(Box::new(*up));
+            }
+        }
+        F::Orient(o) => {
+            where_sql.push_str(&format!(
+                " AND {PIXEL_KINDS} AND a.width > 0 AND a.height > 0 "
+            ));
+            where_sql.push_str(match *o {
+                "landscape" => " AND a.width > a.height ",
+                "portrait" => " AND a.width < a.height ",
+                _ => " AND a.width = a.height ",
+            });
+        }
+        F::Size(lo, hi) => {
+            where_sql.push_str(" AND a.size >= ? ");
+            args.push(Box::new(*lo));
+            if let Some(up) = hi {
+                where_sql.push_str(" AND a.size < ? ");
+                args.push(Box::new(*up));
+            }
+        }
+    }
+}
+
+/// 自动标签计数的**稳定排序**：维度序（fmt → kind → place → orient → size）→ 计数降序 → 名字。
+///
+/// 单独抽出来是因为 `App::auto_tags` 跨库合并之后要按**同一个口径**重排一遍
+/// （各库内部排好的顺序，计数相加之后不再成立）。
+pub fn sort_auto_tag_counts(out: &mut [TagCount]) {
+    out.sort_by(|a, b| {
+        let rank = |s: &str| {
+            ["fmt:", "kind:", "place:", "orient:", "size:"]
+                .iter()
+                .position(|p| s.starts_with(p))
+                .unwrap_or(9)
+        };
+        rank(&a.name)
+            .cmp(&rank(&b.name))
+            .then(b.count.cmp(&a.count))
+            .then(a.name.cmp(&b.name))
+    });
+}
+
 /// 自动标签计数：0 的桶不出现（与历史行为一致 —— 侧栏不显示"0 张"的自动标签）。
 fn push_count(out: &mut Vec<TagCount>, n: Option<i64>, tag: &str) {
     let n = n.unwrap_or(0);
@@ -1366,18 +1489,7 @@ pub fn auto_tag_counts(c: &Connection) -> Res<Vec<TagCount>> {
     }
 
     // 稳定顺序：先维度（fmt → kind → place → orient → size），同维度内计数降序
-    out.sort_by(|a, b| {
-        let rank = |s: &str| {
-            ["fmt:", "kind:", "place:", "orient:", "size:"]
-                .iter()
-                .position(|p| s.starts_with(p))
-                .unwrap_or(9)
-        };
-        rank(&a.name)
-            .cmp(&rank(&b.name))
-            .then(b.count.cmp(&a.count))
-            .then(a.name.cmp(&b.name))
-    });
+    sort_auto_tag_counts(&mut out);
     Ok(out)
 }
 
@@ -2259,6 +2371,58 @@ pub fn purge_subtree(c: &Connection, dir_path: &str) -> Res<usize> {
     Ok(n)
 }
 
+/// 按 **id** 把一棵目录子树（含自己）从索引里删掉（AM-0017）。返回删掉的素材行数。
+///
+/// 与 `purge_subtree`（按 path 前缀）是同一件事的两个入口，差别只在"手里有什么"：
+/// 外部删文件夹时我们拿到的是**那一行的 id**（`dir_children` 给的），不是要删的路径 ——
+/// 而且走 `parent_id` 递归 CTE 不碰字符串，路径里带 `_` / `%` 或大小写不同都不会误伤。
+///
+/// 顺序：**深的先删**（`dirs.parent_id` 引用 `dirs(id)` 且没有 CASCADE，先删父会撞外键）。
+/// 只动索引，**不碰磁盘**：目录已经被外部删掉了。
+pub fn purge_subtree_by_id(c: &Connection, dir_id: i64) -> Res<usize> {
+    let mut ids: Vec<(i64, String)> = Vec::new();
+    {
+        let mut st = c
+            .prepare(
+                "WITH RECURSIVE sub(id) AS (
+                   SELECT id FROM dirs WHERE id = ?1
+                   UNION ALL
+                   SELECT d.id FROM dirs d JOIN sub s ON d.parent_id = s.id
+                 )
+                 SELECT d.id, d.path FROM dirs d JOIN sub ON sub.id = d.id",
+            )
+            .map_err(e2s)?;
+        let rows = st
+            .query_map(params![dir_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(e2s)?;
+        for row in rows {
+            ids.push(row.map_err(e2s)?);
+        }
+    }
+    ids.sort_by_key(|(_, p)| std::cmp::Reverse(p.len()));
+    let mut n = 0usize;
+    for (id, _) in ids {
+        let files: Vec<(i64, String)> = {
+            let mut st = c
+                .prepare("SELECT id, name FROM assets WHERE dir_id=?1")
+                .map_err(e2s)?;
+            let rows = st
+                .query_map(params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(e2s)?;
+            rows.filter_map(|x| x.ok()).collect()
+        };
+        for (aid, name) in &files {
+            let _ = fts_del(c, *aid, name, "", "");
+        }
+        c.execute("DELETE FROM assets WHERE dir_id=?1", params![id])
+            .map_err(e2s)?;
+        c.execute("DELETE FROM dirs WHERE id=?1", params![id])
+            .map_err(e2s)?;
+        n += files.len();
+    }
+    Ok(n)
+}
+
 /* ---------------- 内容指纹（快照的身份） ----------------
    快照不存 id：拆库/重建索引之后 id 全会变。存的是**文件内容**的 xxh3-128，
    所以改名字、换目录、换到另一个库里，同一张图照样认得出来。 */
@@ -2512,6 +2676,82 @@ mod tests {
         assert_eq!(map.get("fmt:png"), Some(&1));
         assert_eq!(map.get("kind:doc"), Some(&1));
         assert!(map.get("place:8k").is_none(), "0 的桶不出现");
+    }
+
+    /// AM-0015：`list_assets` 的 `auto_tag` 条件必须与 `auto_tag_counts` **同口径**。
+    ///
+    /// 这是「侧栏写 12 张、点进去 9 张」那类不一致的唯一防线：拿同一个库，先算每个桶的
+    /// 计数，再按那条标签筛一次，**条数必须逐个相等**（除了计数为 0、侧栏不显示的桶）。
+    /// 顺带钉住三件事：NULL 尺寸不命中 `place:`/`orient:`、`missing=1` 的行不出现、
+    /// 认不出来的标签写法给空结果（不是"不筛"）。
+    #[test]
+    fn auto_tag_filter_matches_counts() {
+        let d = tmp("autotagfilter");
+        let c = open(&d.join("autotagf.db")).unwrap();
+        c.execute("INSERT INTO dirs (id, path, name) VALUES (1, '/x', 'x')", [])
+            .unwrap();
+        /* (name, ext, kind, size, width, height, missing) */
+        let rows = [
+            ("a.png", "png", 0, 5_000_000i64, Some(4000i64), Some(3000i64), 0), // 4k/landscape/md
+            ("b.jpg", "jpg", 0, 30_000_000, Some(1200), Some(1500), 0),         // hd/portrait/lg
+            ("c.webp", "webp", 0, 100_000, Some(800), Some(800), 0),            // sd/square/xs
+            ("d.json", "json", 4, 10_000, Some(0), Some(0), 0),                 // 文档无尺寸类
+            ("e.psd", "psd", 0, 300_000, None, None, 0),                        // **没有尺寸**
+            ("f.png", "png", 0, 5_000_000, Some(4000), Some(3000), 1),          // 已 missing
+        ];
+        for (name, ext, kind, size, w, h, missing) in rows {
+            c.execute(
+                "INSERT INTO assets (dir_id, name, ext, kind, size, mtime, width, height, added_at, missing)
+                 VALUES (1, ?1, ?2, ?3, ?4, 1, ?5, ?6, 1, ?7)",
+                params![name, ext, kind, size, w, h, missing],
+            )
+            .unwrap();
+        }
+
+        let counts: std::collections::HashMap<String, i64> = auto_tag_counts(&c)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.name, t.count))
+            .collect();
+        let by_tag = |tag: &str| -> usize {
+            let q = AssetQuery {
+                auto_tag: Some(tag.to_string()),
+                limit: Some(500),
+                ..Default::default()
+            };
+            list_assets(&c, &q).unwrap().len()
+        };
+        /* 每个出现的桶：筛出来的条数 == 那个桶的计数 */
+        for (tag, n) in &counts {
+            assert_eq!(by_tag(tag), *n as usize, "{tag} 的计数与筛选结果必须相等");
+        }
+        /* 0 的桶：筛出来也是 0（不是"不筛 = 全列"） */
+        assert_eq!(by_tag("place:8k"), 0);
+        assert_eq!(by_tag("kind:video"), 0);
+
+        /* NULL 尺寸不命中 place: / orient:（e.psd 不该被算进任何像素档） */
+        assert_eq!(by_tag("place:sd"), 1, "只有 800 长边那张；psd 没尺寸不算");
+        assert_eq!(
+            by_tag("orient:square") + by_tag("orient:landscape") + by_tag("orient:portrait"),
+            3,
+            "有尺寸的三张各归一档，psd 与 json 都不进"
+        );
+        /* missing=1 的行一律不出现：png 有两行（一行 missing）→ 只剩 1 张 */
+        assert_eq!(by_tag("fmt:png"), 1, "missing=1 的同名 png 不许被列出来");
+
+        /* 认不出来的写法 → 空结果（不许退化成"不筛"，那会把整个库列出来） */
+        for bad in ["fmt:", "place:99k", "orient:斜的", "nope:x", "fmt:j p g", "size:xxl"] {
+            assert_eq!(by_tag(bad), 0, "非法自动标签 {bad:?} 必须是空结果");
+        }
+        /* 空串 / 空白 = 不筛（前端清掉筛选时就是这个值） */
+        for empty in ["", "   "] {
+            let q = AssetQuery {
+                auto_tag: Some(empty.to_string()),
+                limit: Some(500),
+                ..Default::default()
+            };
+            assert_eq!(list_assets(&c, &q).unwrap().len(), 5, "空 = 不筛，5 张 live 全在");
+        }
     }
 
     /// 递归目录筛的前缀 LIKE 必须转义：目录名 `素材_2024` 不能连带匹配兄弟 `素材X2024`。

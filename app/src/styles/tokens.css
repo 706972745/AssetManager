@@ -172,6 +172,21 @@
   --ease-in: cubic-bezier(0.4, 0, 1, 1);
   --ease-std: cubic-bezier(0.4, 0, 0.2, 1);
 
+  /* 语义补充（AM-0011 UI 对齐）：
+     --on-accent       压在强调色实底上的文字/图标（两主题同值：强调底在两套主题都是深色块）
+     --star            评分「已评分」金色（和选中/链接的强调色分开，故不走 --accent）
+     --board-bg        灵感板板底（浅色主题在下方覆写）
+     --accent-tint-1..3 强调色淡底上的浅文字三阶（沿用板面既有取值，深浅同值）
+     --about-card-bg / --about-card-ink  关于页赞助白卡底色与卡上文字 */
+  --on-accent: #ffffff;
+  --star: #d9a13b;
+  --board-bg: #101013;
+  --accent-tint-1: #EDE9FE;
+  --accent-tint-2: #DDD6FE;
+  --accent-tint-3: #C4B5FD;
+  --about-card-bg: #f7f7f4;
+  --about-card-ink: #56564f;
+
   --r-0: 0px;
   --r-2: 2px;
   --r-4: 4px;
@@ -181,8 +196,22 @@
   --r-anchor: 1px;
 
   --h-icon: 24px;
-  --h-btn: 28px;
-  --h-ctl: 36px; /* 顶栏控件统一高度 */
+  --h-ctl: 36px; /* 顶栏控件统一高度（--h-btn 已迁到 --ctl-h） */
+
+  /* 控件令牌：几何 + 状态（照 FontManager `tokens.css:131-141`）
+     普通 28 / 大 30 / 紧凑 24；圆角 6（紧凑 4）；底 e1→悬停 e2→按下 e3；边 ui-line→悬停 ui-line-hover。
+     引用的都是随主题变化的语义令牌，所以深浅两套主题共用这一组。 */
+  --ctl-h: 28px;
+  --ctl-h-lg: 30px;
+  --ctl-h-sm: 24px;
+  --ctl-radius: 6px;
+  --ctl-radius-sm: 4px;
+  --ctl-font: var(--fs-11);
+  --ctl-bg: var(--e1);
+  --ctl-bg-hover: var(--e2);
+  --ctl-bg-active: var(--e3);
+  --ctl-border: var(--ui-line);
+  --ctl-border-hover: var(--ui-line-hover);
 
   --titlebar-h: 40px;
   --tree-w: 248px;
@@ -261,6 +290,10 @@ html[data-theme="light"] {
   --shadow-ground: 0 1px 2px rgba(20, 20, 18, 0.06);
   --shadow-ambient: 0 12px 32px rgba(20, 20, 18, 0.1);
   --shadow-mass: 0 4px 12px rgba(20, 20, 18, 0.08);
+
+  /* 随主题变的语义补充（对应 :root 里的同名令牌） */
+  --board-bg: #ecebe7;
+  --about-card-bg: #ffffff;
 }
 
 /* ─── 基础 ────────────────────────────────────────────────────────────── */
