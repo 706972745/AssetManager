@@ -3635,7 +3635,12 @@ export function Board() {
          于是"拖手柄改字号"会被判成 `tr` 角的环区、起手旋转（QA 实测 `fs 16→16` +
          `rotate(-2.6deg)`）。手柄本来就长在框上、拖它就该缩放；图片的手柄虽然因为大
          从没踩到这条，但同一条口径不差分毫 —— 和 `grot` 的 `!ghandle` 是一回事。 */
-      const rb = editing || handle ? null : rotBoxOf(key);
+      /* AM081-536：**标注工具开着时也不出旋转区**（`annOpen`）。hover 那侧早就判了 `!annOpen`
+         （不亮 `rot-hot`），这侧若不判，就是"光标不亮却能转" —— 指针移到选区角外环带上按下
+         照样起旋转，光标与手势各说各话（QA 实测单图 `rot 31.03→36.56`）。
+         标注工具开着时，这里的按下只该归标注：`annTool === 'select'` 已在本函数开头放行到
+         "拖图 / 框选"，旋转不在那份放行名单里（AC-5 互斥口径）。 */
+      const rb = editing || handle || annOpen ? null : rotBoxOf(key);
       if (
         rb &&
         root &&
@@ -3699,10 +3704,15 @@ export function Board() {
        · 必须在成员体**之前**：环带在框**外**，`!cell && !noteEl` 保证"压在任何节点上"
          都不算组旋转 —— 旋转过的成员视觉上会凸出到未旋转包围盒外，压着它必须是"拖这个节点"；
        · `!ghandle`：组框手柄那一下归 gsize；
-       · 标注工具开着 / 标注或关联线选中态：不出（互斥口径 AC-5）。 */
+       · 标注工具开着 / 标注或关联线选中态：不出（互斥口径 AC-5）。
+       · `!annOpen`（AM081-536）：上面这句注释原就写着"标注工具开着不出"，但条件里**漏了**
+         这一项 —— 与 hover 侧 `!annOpen` 不同口径时，环带不亮光标、按下却照转整组
+         （QA 实测 `30.53→31.03 / 0.53→1.03`）。hover 与按下是两个独立守卫，互斥开关必须
+         两处都加。 */
     if (
       e.button === 0 &&
       selRef.current.size > 1 &&
+      !annOpen &&
       !cell &&
       !noteEl &&
       !ghandle &&
