@@ -981,6 +981,9 @@ export const mockSource: Source = {
         { key: "tag:参考", label: "参考" },
         { key: "coll:1", label: "精选" },
       ],
+      /* AM-0016：原生覆盖层的「保存到分组 / 快照」面板用的 shelf 快照。
+         预览里是纯前端，走不到原生面板 —— 给空表即可（不编假数据）。 */
+      shelves: [],
     };
   },
   /* 假成功：预览只演示交互，不落任何东西 */

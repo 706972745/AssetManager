@@ -5838,7 +5838,28 @@ fn deliver_targets(a: &mut App) -> snip_native::SnipTargets {
             snip_native::SnipTarget { key, label }
         })
         .collect();
-    snip_native::SnipTargets { boards }
+    /* AM-0016：「保存到分组 / 快照」面板的候选 —— **只列 group / snap**。
+       tag / rule 绝不进来：rule 不接受手工成员（`add_filtered` 会报错），tag 也不是"归档去处"。
+       顺序 = `ShelfStore::list` 的口径（`kind, sort, name`）→ 面板两次打开完全一致（AC-2）。
+       读失败**不当场报错**（一块空面板远好过"F1 按不动"）：记一行日志、给空表。 */
+    let shelves = match am_core::shelf::ShelfStore::list(a.shelf_db(), None) {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|r| matches!(r.kind, ShelfKind::Group | ShelfKind::Snap))
+            .map(|r| snip_native::SnipShelf {
+                id: r.id,
+                kind: r.kind.as_str().to_string(),
+                name: r.name,
+            })
+            .collect(),
+        Err(e) => {
+            if let Some(d) = LOG_DIR.get() {
+                log_runtime(d, &format!("deliver_targets shelf list FAIL {e}"));
+            }
+            Vec::new()
+        }
+    };
+    snip_native::SnipTargets { boards, shelves }
 }
 
 /// 板 key → 它那块窗的 label（`board-3`）。没开就 None。
@@ -10580,8 +10601,145 @@ async fn am_snip_finish(
                「复制」是一个有明确后果的动作，只能由用户按 C / Enter / 点复制按钮显式触发。 */
             remember_shot_dir(&app);
             let _ = app.emit("shot://saved", saved.clone());
+            /* AM-0016：`save` 顺手把这张图加进「覆盖层里勾好的分组 / 快照」
+               （AC-9 / AC-10 / AC-11）。顺序是硬的：
+               `remember_shot_dir` 先跑（要入库才拿得到 gid）→ `shot://saved` 照发（**不因为
+               加成员失败而少发**）→ 最后才是加成员。
+               `action == "saveas"` 走的是同一个 `_` 臂，所以这里**必须**显式判 `save`
+               （AC-10：只有 save 自动加入）。 */
+            if action == "save" {
+                snip_auto_add_to_picked_shelves(&app, &saved);
+            }
             Ok(Some(saved))
         }
+    }
+}
+
+/// 「保存后自动加成员」的**纯筛选**（AC-9 / AC-11）：只留 `kind ∈ {group, snap}` 且
+/// id 在会话勾选里的那些；顺序按 `rows`（= `ShelfStore::list` 的 `kind, sort, name`）。
+///
+/// 抽成纯函数是为了能被单测钉住：**勾选里被删掉 / 改成 tag·rule 的那条必须被丢掉**，
+/// 不能靠"调用方小心"。
+fn snip_save_targets(rows: &[(i64, ShelfKind)], picks: &[i64]) -> Vec<i64> {
+    rows.iter()
+        .filter(|(_, k)| matches!(k, ShelfKind::Group | ShelfKind::Snap))
+        .filter(|(id, _)| picks.contains(id))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// AM-0016：`action == "save"` 之后，把刚存下的这张图挂进**覆盖层里勾好的**分组 / 快照。
+///
+/// 语义全在这一段里（ready.md AC-9 / AC-10 / AC-11 / 硬约束 6）：
+/// · **只在 `save`** 调（`copy` / `pin` / `board` / `saveas` 一律不进来）；
+/// · 只**增成员**：不搬文件、**不进回收站**（`trash_png` 只属于 `pin` 那条老路）；
+/// · 会话勾选是**进程内存**里的状态（`snip_native::session_save_picks`）—— 没勾过就是
+///   空表，于是"未选时的行为与现状逐项一致"；
+/// · **任何一步失败只记日志**：取不到 gid / shelf 被删 / kind 不再是 group·snap /
+///   `add_filtered` 报错 —— 一律不许把"保存成功"说成失败（文件已经在盘上、
+///   `shot://saved` 也早就发出去了）；
+/// · 写成员走**唯一**那条路 `ShelfStore::add_filtered`（存在性过滤 + rule 拒绝），
+///   不改 DDL、不新增表列。
+///
+/// 锁的纪律：持 `AppState` 锁只做内存与 SQLite，**日志与 emit 全在放锁之后**
+/// （与 `am_shelf_items_remove` / `remember_shot_dir` 同一条规矩）。
+fn snip_auto_add_to_picked_shelves(app: &AppHandle, saved: &str) {
+    let picks = snip_native::session_save_picks();
+    if picks.is_empty() {
+        return; /* 默认态（一个分组/快照都没勾）：与改动前逐项一致 */
+    }
+    let mut logs: Vec<String> = Vec::new();
+    let mut changed: Vec<i64> = Vec::new();
+    {
+        let st = app.state::<AppState>();
+        let a = lock(&st);
+        let app_ref: &App = &a;
+        /* gid 的取法与 `paste_bytes_into` **逐句同源**：目录已入库 → `lib_for_path`；
+           再用 `asset_id_by_path` 在索引里找那一行 → `am_core::gid`。拿不到就**只记日志**
+           （索引偶尔还没刷到；重试等于把一次保存放大成一串写盘）。 */
+        let gid = match app_ref.lib_for_path(saved) {
+            None => {
+                logs.push(format!(
+                    "snip save shelf：目录还没进素材库，跳过加成员 {saved}"
+                ));
+                None
+            }
+            Some(lib_id) => match app_ref.conn_for_path(saved) {
+                Err(e) => {
+                    logs.push(format!("snip save shelf：拿不到库连接（{e}），跳过加成员"));
+                    None
+                }
+                Ok(c) => match db::asset_id_by_path(c, saved) {
+                    Ok(Some(local)) => Some(am_core::gid(lib_id, local)),
+                    Ok(None) => {
+                        logs.push(format!(
+                            "snip save shelf：索引里还没有这张图，跳过加成员 {saved}"
+                        ));
+                        None
+                    }
+                    Err(e) => {
+                        logs.push(format!("snip save shelf：查 asset id 失败（{e}）"));
+                        None
+                    }
+                },
+            },
+        };
+        if let Some(g) = gid {
+            let conn = app_ref.shelf_db();
+            let rows = match ShelfStore::list(conn, None) {
+                Ok(v) => v,
+                Err(e) => {
+                    logs.push(format!(
+                        "snip save shelf：读 shelves 失败（{e}），本次不加成员"
+                    ));
+                    Vec::new()
+                }
+            };
+            let pairs: Vec<(i64, ShelfKind)> = rows.iter().map(|r| (r.id, r.kind)).collect();
+            for id in snip_save_targets(&pairs, &picks) {
+                let name = rows
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_default();
+                match ShelfStore::add_filtered(conn, app_ref, id, &[g]) {
+                    Ok(rep) => {
+                        logs.push(format!(
+                            "snip save shelf add id={id} name={name} inserted={} existed={} dropped={}",
+                            rep.inserted, rep.existed, rep.dropped
+                        ));
+                        /* 只有**真插进去了**才值得叫醒界面；本来就有的成员不必刷 */
+                        if rep.inserted > 0 {
+                            changed.push(id);
+                        }
+                    }
+                    /* AC-11：某一条失败**不许影响**其它条（已经写进去的成功项留在库里） */
+                    Err(e) => logs.push(format!(
+                        "snip save shelf add SKIP id={id} name={name}：{e}"
+                    )),
+                }
+            }
+            /* 勾过、但库里已经没有（被删 / 改了 kind）的：记一行 —— QA 核 AC-11 靠它 */
+            for id in &picks {
+                if !pairs
+                    .iter()
+                    .any(|(i, k)| i == id && matches!(k, ShelfKind::Group | ShelfKind::Snap))
+                {
+                    logs.push(format!("snip save shelf skip stale pick id={id}"));
+                }
+            }
+        }
+    }
+    if let Some(d) = LOG_DIR.get() {
+        for line in &logs {
+            log_runtime(d, line);
+        }
+    }
+    /* 成员变了 → 复用既有通道让侧栏计数与已开着的分类视图刷新（AC-9；**不新增事件**）。
+       形状与 `am_shelf_items_remove` 那条一致（`{ id, removed }`），这里 removed = 0 ——
+       主窗 `App.tsx` 收到后走 `afterShelfChange(id)`（对账 + 刷侧栏 + 重载分类视图）。 */
+    for id in changed {
+        let _ = app.emit("shelf://changed", serde_json::json!({ "id": id, "removed": 0 }));
     }
 }
 
@@ -11028,6 +11186,33 @@ fn pick_hotkey_action(slot: &[(String, String)], accel: &str) -> Option<String> 
         .map(|(_, b)| b.clone())
 }
 
+/// F1 这一记热键该往哪走（AM-0016 · DEF-1）。**纯函数，可单测。**
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SnipHotkeyRoute {
+    /// 覆盖层会话还在跑 → 把 F1 **转发**给覆盖层（这一记属于"覆盖层内的 F1"）
+    ForwardToOverlay,
+    /// 没有覆盖层 → 这一记 F1 是"开始截图"
+    BeginSession,
+}
+
+/// 判据只有一条：**覆盖层在不在**（`snip_native::alive()`）。
+///
+/// 为什么不能所有时候都转发 / 都起会话（DEF-1 的根因）：
+/// `F1` 是 `RegisterHotKey` 注册的**全局热键**，Windows 会把按键从焦点窗口吞掉 ——
+/// 覆盖层的 `wnd_proc` 永远收不到 `WM_KEYDOWN 0x70`（QA 自建窗口 oracle 证明：
+/// register 模式 `WM_HOTKEY=1, WM_KEYDOWN=0`）。所以"覆盖层内再按 F1"这一记只能由
+/// **热键这一侧**补投回覆盖层（`snip_native::forward_f1`），否则那条 `0x70` 分支真机不可达。
+/// 覆盖层不在 = 非截图态 → 照旧 `snip_begin`（全局热键语义一字未改）。
+///
+/// 抽成纯函数是为了能单测：`dispatch_hotkey` 自己依赖 AppHandle 与真热键回调，跑不起来。
+fn snip_hotkey_route(overlay_alive: bool) -> SnipHotkeyRoute {
+    if overlay_alive {
+        SnipHotkeyRoute::ForwardToOverlay
+    } else {
+        SnipHotkeyRoute::BeginSession
+    }
+}
+
 fn dispatch_hotkey(app: &AppHandle, accel: &str) {
     if let Some(d) = LOG_DIR.get() {
         log_runtime(d, &format!("hotkey fired {accel}"));
@@ -11046,7 +11231,19 @@ fn dispatch_hotkey(app: &AppHandle, accel: &str) {
     // **必须 spawn**：快捷键回调在主线程上，而开窗口 / 弹对话框都要回主线程，直接做就是自死锁
     tauri::async_runtime::spawn(async move {
         let r = match action.as_str() {
-            "snip" => snip_begin(app).await,
+            /* AM-0016 · DEF-1：覆盖层活着时**转发**这一记 F1（见 `snip_hotkey_route`）——
+               不再去 `snip_begin` 撞 busy：那样做既拿不到面板，还每按一次 F1 往
+               `runtime.log` 写一组 `snip start REJECT busy` + `hotkey snip FAIL` 噪声。 */
+            "snip" => match snip_hotkey_route(snip_native::alive()) {
+                SnipHotkeyRoute::ForwardToOverlay => {
+                    let ok = snip_native::forward_f1();
+                    if let Some(d) = LOG_DIR.get() {
+                        log_runtime(d, &format!("hotkey snip -> overlay alive, forward F1 ok={ok}"));
+                    }
+                    Ok(())
+                }
+                SnipHotkeyRoute::BeginSession => snip_begin(app).await,
+            },
             "clip_peek" => clip_peek_begin(app).await,
             "peek_toggle" => {
                 toggle_peeks(&app);
@@ -12406,6 +12603,56 @@ pub fn log_runtime(data_dir: &Path, line: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// AM-0016 · DEF-1：F1 热键**覆盖层活着时转发**、不在时起会话。
+    ///
+    /// ⚠ 覆盖边界（诚实写清）：这里能测的是**分派判据**（那个纯函数）。真正那一记
+    /// `PostMessageW(hwnd, WM_KEYDOWN, 0x70, 0)` 要有覆盖层窗口存在（真跑一场截图）才验得了，
+    /// 单测跑不起来 —— 由 QA 实机核。测试里**故意不去调** `forward_f1()`
+    /// （`FindWindowW` 不分进程：本机真有别的实例在截图时会被我们投一记 F1，那是对用户现场的副作用）。
+    #[test]
+    fn snip_hotkey_f1_forwards_to_the_overlay_only_when_it_is_alive() {
+        assert_eq!(
+            super::snip_hotkey_route(true),
+            super::SnipHotkeyRoute::ForwardToOverlay,
+            "覆盖层活着 → F1 必须转发（否则覆盖层永远收不到 0x70，AC-1「再按 F1」不成立）"
+        );
+        assert_eq!(
+            super::snip_hotkey_route(false),
+            super::SnipHotkeyRoute::BeginSession,
+            "没有覆盖层 → F1 照旧起截图（非截图态 F1 的语义不变）"
+        );
+    }
+
+    /* ---------------- AM-0016：save 自动加入所选分组 / 快照 ---------------- */
+
+    /// AC-9 / AC-11：**只加 group·snap**，且只加"会话里真勾了"的那些；
+    /// 勾选里被删掉 / 改成 tag·rule 的 id 必须被丢掉（不能靠调用方小心）。
+    #[test]
+    fn snip_save_targets_only_keeps_picked_group_and_snap() {
+        use am_core::shelf::ShelfKind::{Group, Rule, Snap, Tag};
+        let rows = [(1i64, Group), (2, Tag), (3, Snap), (4, Rule), (5, Group)];
+        assert_eq!(
+            super::snip_save_targets(&rows, &[1, 3]),
+            vec![1, 3],
+            "多选要全加（顺序跟 shelves 表走）"
+        );
+        assert_eq!(
+            super::snip_save_targets(&rows, &[2, 4]),
+            Vec::<i64>::new(),
+            "tag / rule 绝不许被加（rule 会被 add_filtered 拒）"
+        );
+        assert_eq!(
+            super::snip_save_targets(&rows, &[5, 99]),
+            vec![5],
+            "勾过但已被删掉的 shelf 直接忽略，其余照加（AC-11）"
+        );
+        assert_eq!(
+            super::snip_save_targets(&rows, &[]),
+            Vec::<i64>::new(),
+            "未勾选（默认态）= 什么都不加，与现状逐项一致"
+        );
+    }
+
     #[test]
     fn log_runtime_creates_file() {
         let d = std::env::temp_dir().join(format!("am-log-{}", std::process::id()));

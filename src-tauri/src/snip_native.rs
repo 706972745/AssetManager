@@ -940,10 +940,29 @@ pub struct SnipTarget {
     pub label: String,
 }
 
+/// 「保存到分组 / 快照」面板要列的一行（AM-0016）。
+///
+/// 为什么不复用 `SnipTarget`：那是**交付目标**（板）的候选，`key` 是 `tag:x` /
+/// `coll:N` / `snap:N` 这种字符串；而这里要的是"往哪个 shelf 加成员"的**数字 id**
+/// —— `ShelfStore::add_filtered` 唯一吃的就是 id。两者长得像但语义不同，
+/// 挤进同一个字段里，后面必然有人拿 `key` 去解析 id。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SnipShelf {
+    /// `shelves.id`
+    pub id: i64,
+    /// `group` / `snap`（`ShelfKind::as_str()` 的口径）；**只有这两类**会进来
+    pub kind: String,
+    /// 分组 / 快照名
+    pub name: String,
+}
+
 /// `snip_begin` 采集一次、塞进 `Ctx.targets`（覆盖层是纯 Win32 消息循环，中途没法再问后端）
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct SnipTargets {
     pub boards: Vec<SnipTarget>,
+    /// AM-0016：`kind ∈ {group, snap}` 的 shelf 快照（**不含** tag / rule）。
+    /// 顺序 = `ShelfStore::list` 的口径（`kind, sort, name`）—— 面板两次打开一样。
+    pub shelves: Vec<SnipShelf>,
 }
 
 impl SnipTargets {
@@ -959,6 +978,209 @@ impl SnipTargets {
     fn latest(&self) -> Option<&SnipTarget> {
         self.boards.first()
     }
+}
+
+/* ================================================================================
+   AM-0016 ·「保存到分组 / 快照」：会话勾选 + 面板几何（覆盖层侧）
+
+   owner 2026-12-16：「F1 截图后在按 F1 是可以设置放入的分组/快照中，可以多选（选择后会在
+   截图中显示（默认记住上次用户选择的分组/快照，重启软件后恢复默认，不选择任何分组/快照），
+   ctrl+s 就会自动将这张图添加到指定的分组/快照中，不会在放入回收站）」。
+   ================================================================================ */
+
+/// **会话勾选**（AC-8）：只活在**进程内存**里 —— 不写 DB、不写文件、不写 localStorage。
+///
+/// 为什么是进程级静态而不是 `Ctx` 的字段：勾选要跨"这一场截图"活到**下一次 F1**
+/// （owner 的原话是「默认记住上次用户选择」），而 `Ctx` 是每场会话新建 / 销毁的
+/// （`run` 返回就 drop）。反过来，**重启进程必然是空的**（静态初值 `Vec::new()`），
+/// 正好就是「重启软件后恢复默认，不选择任何分组/快照」—— 这一条不靠任何清除动作成立，
+/// 靠的是"根本没写出去过"。
+///
+/// 只存**数字 id**（`ShelfStore::add_filtered` 唯一吃的口径）：存名字会在改名 / 同名时
+/// 出错；带 kind 会与「已改 kind 的 shelf 不再呈现」（AC-8）打架 —— 判据一律在**当下**
+/// 的 shelf 表上现算（见 `save_items` 与 `main.rs::am_snip_finish` 的 `save` 分支）。
+static SAVE_PICKS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+
+/// 当前会话勾选了哪些 shelf（顺序 = 勾选先后，无重复）。
+///
+/// `main.rs` 的 `am_snip_finish` `save` 分支**直接读它** —— 于是不用给
+/// `am_snip_finish` 加参数、不用动 `snip_begin` 那处直调、也不用动前端 wrapper：
+/// IPC 契约一个字没改（AC-15「优先零新增 IPC」）。
+pub fn session_save_picks() -> Vec<i64> {
+    SAVE_PICKS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// 某一个 shelf 现在勾着没有。
+fn save_picked(id: i64) -> bool {
+    SAVE_PICKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|p| *p == id)
+}
+
+/// 切换一个 shelf 的勾选（多选：各条互不影响），返回**切换之后**的状态。
+fn save_pick_toggle(id: i64) -> bool {
+    let mut g = SAVE_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = g.iter().position(|p| *p == id) {
+        g.remove(i);
+        false
+    } else {
+        g.push(id);
+        true
+    }
+}
+
+/// 清空会话勾选。**测试钩子**：产品路径上没有任何地方调它 ——
+/// 「重启就恢复默认」靠的是进程退出（静态初值），不靠这段代码。
+/// 所以它只在测试构建里存在（`cfg(test)`）：正式包里没有这个入口，
+/// "谁能把用户的勾选清掉"这件事在结构上就不存在。
+#[cfg(test)]
+pub fn reset_session_save_picks() {
+    SAVE_PICKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// 面板真正列出的条目：只留 `kind ∈ {group, snap}`，**顺序保持快照原样**（AC-2 的稳定）。
+///
+/// 两道过滤各说一句：`main.rs::deliver_targets` 只把 group / snap 塞进快照；
+/// 这里**再判一次**是为了"万一快照里混进了 tag / rule 也不许上屏" ——
+/// 面板上出现一个点下去必被 `add_filtered` 拒掉的按钮（rule 不接受手工成员），
+/// 比"什么都没列"更糟。
+fn save_items(shelves: &[SnipShelf]) -> Vec<SnipShelf> {
+    shelves
+        .iter()
+        .filter(|s| matches!(s.kind.as_str(), "group" | "snap"))
+        .cloned()
+        .collect()
+}
+
+/// 面板里一次点击命中的目标（AM-0016）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SaveHit {
+    /// 第 `i` 个条目（下标指向 `save_items()` 的结果）
+    Item(usize),
+    /// 「重新截图（清空标注）」按钮
+    Restart,
+}
+
+/* ---------- 面板几何（**绘制与命中同一份**：纯函数，可单测） ---------- */
+
+/// 面板宽（比「更多」面板宽：分组名常常 8~12 个字）
+const SAVE_W: i32 = 248;
+/// 面板内距
+const SAVE_PAD: i32 = 10;
+/// 标题行高
+const SAVE_TITLE_H: i32 = 22;
+/// 一个条目行高
+const SAVE_ROW_H: i32 = 26;
+/// 「重新截图（清空标注）」按钮高
+const SAVE_BTN_H: i32 = 28;
+/// 标题 / 列表 / 按钮三块之间的缝
+const SAVE_GAP: i32 = 6;
+/// 列表一屏最多显示几行（多出来的靠滚轮，见 `Ctx::save_scroll`；AC-5）
+const SAVE_MAX_ROWS: usize = 8;
+/// 空态提示那一行的高
+const SAVE_EMPTY_H: i32 = 30;
+/// 已选指示（关面板后的角标）的高
+const SAVE_BADGE_H: i32 = 26;
+/// 已选指示的左右内距
+const SAVE_BADGE_PAD: i32 = 10;
+/// 已选指示离窗口边的距离（**比选区把手的 9px 大**：压在角上时也不会盖住把手）
+const SAVE_BADGE_M: i32 = 10;
+
+/// 一屏**最多**显示几行（条目数的硬上限，与窗口无关）
+fn save_visible_rows(n: usize) -> usize {
+    n.min(SAVE_MAX_ROWS)
+}
+
+/// 面板这一帧**真的画几行**：`min(n, SAVE_MAX_ROWS, 窗口放得下的行数)`。
+///
+/// 为什么要跟窗口高度比：面板矩形被夹进窗口之后，超出去的那几行会"画在面板外、
+/// 也算不到命中" —— AC-4 要的是"任意窗口尺寸都不越界"，所以放不下的行交给滚轮，
+/// **绝不硬画**。窗口正常大（≥ 400px 高）时这一项恒等于 `save_visible_rows(n)`。
+fn save_fit_rows(h: i32, n: usize) -> usize {
+    let chrome = SAVE_PAD * 2 + SAVE_TITLE_H + SAVE_GAP * 2 + SAVE_BTN_H;
+    let fit = ((h - chrome).max(SAVE_ROW_H) / SAVE_ROW_H).max(1) as usize;
+    save_visible_rows(n).min(fit)
+}
+
+/// 列表区高（空态是**一行提示**，不是 0 高 —— 0 高会让面板看着"少了点什么"）
+fn save_body_h(h: i32, n: usize) -> i32 {
+    if n == 0 {
+        SAVE_EMPTY_H
+    } else {
+        SAVE_ROW_H * save_fit_rows(h, n) as i32
+    }
+}
+
+/// 面板矩形：**窗口正中**，且夹在窗口内（任意窗口尺寸都不越界，AC-4）。
+fn save_panel_rect(w: i32, h: i32, n: usize) -> [i32; 4] {
+    let pw = SAVE_W.min(w.max(1));
+    let ph_full =
+        SAVE_PAD + SAVE_TITLE_H + SAVE_GAP + save_body_h(h, n) + SAVE_GAP + SAVE_BTN_H + SAVE_PAD;
+    let ph = ph_full.min(h.max(1));
+    let x = (w - pw).max(0) / 2;
+    let y = (h - ph).max(0) / 2;
+    [x, y, pw, ph]
+}
+
+/// 第 `vi` 个**可见**行的矩形（真实下标 = `save_scroll + vi`）
+fn save_row_rect(panel: [i32; 4], vi: usize) -> [i32; 4] {
+    [
+        panel[0] + SAVE_PAD,
+        panel[1] + SAVE_PAD + SAVE_TITLE_H + SAVE_GAP + vi as i32 * SAVE_ROW_H,
+        (panel[2] - SAVE_PAD * 2).max(1),
+        SAVE_ROW_H,
+    ]
+}
+
+/// 「重新截图（清空标注）」按钮的矩形（由面板矩形 + 条目数算，与绘制同源）
+fn save_restart_rect(panel: [i32; 4], n: usize) -> [i32; 4] {
+    let y = panel[1] + SAVE_PAD + SAVE_TITLE_H + SAVE_GAP + save_body_h(panel[3], n) + SAVE_GAP;
+    let h = SAVE_BTN_H.min((panel[1] + panel[3] - SAVE_PAD - y).max(0));
+    [panel[0] + SAVE_PAD, y, (panel[2] - SAVE_PAD * 2).max(1), h]
+}
+
+/// 分页提示 `"{起}-{止}/{总}"` 的宽度估算（纯函数，只用于占位）。
+///
+/// 口径：三段数字（最多 `2 × 位数 + 1` 位）+ 两个分隔符（`-` `/`），按 -13px 雅黑的
+/// 数字/符号每字 ~7px 算，再留 6px 余量。位数变多（> 99 项）时宽度跟着涨。
+fn save_pager_w(n: usize) -> i32 {
+    let digits = n.to_string().chars().count() as i32;
+    (digits * 2 + 3) * 7 + 6
+}
+
+/// 标题行拆成**两块**（DEF-3）：左 = 标题、右 = 分页提示（`[0; 4]` = 不显示分页）。
+///
+/// 为什么必须拆：QA 实测「1-8/12」与标题「（多选）」画在**同一个矩形**里（两边都居中）
+/// → 叠成一串读不出来的字。这块宽度也算在这里，标题的右界给分页让位 ——
+/// 绘制（`draw_save_panel`）与几何**同源**，两块**结构上不可能重叠**。
+fn save_title_rects(panel: [i32; 4], n: usize, paged: bool) -> ([i32; 4], [i32; 4]) {
+    let top = panel[1] + SAVE_PAD;
+    let left = panel[0] + SAVE_PAD;
+    let inner = (panel[2] - SAVE_PAD * 2).max(1);
+    if !paged {
+        return ([left, top, inner, SAVE_TITLE_H], [0; 4]);
+    }
+    /* 分页最多占内宽的 45%：标题（「保存到分组 / 快照（多选）」）永远还有一半以上 */
+    let pw = save_pager_w(n).min((inner * 45 / 100).max(1)).max(1);
+    let tr = [left, top, (inner - pw).max(1), SAVE_TITLE_H];
+    let pr = [left + inner - pw, top, pw, SAVE_TITLE_H];
+    (tr, pr)
+}
+
+/// 已选指示（关面板后的角标）的矩形：左上角，夹在窗口内。
+/// `text_w` = GDI 量出来的文本宽（纯函数测试给一个常数即可）。
+fn save_badge_rect(w: i32, h: i32, text_w: i32) -> [i32; 4] {
+    let bw = (text_w + SAVE_BADGE_PAD * 2)
+        .min((w - SAVE_BADGE_M * 2).max(8))
+        .min(w.max(1));
+    let bh = SAVE_BADGE_H
+        .min((h - SAVE_BADGE_M * 2).max(8))
+        .min(h.max(1));
+    let x = SAVE_BADGE_M.min((w - bw).max(0));
+    let y = SAVE_BADGE_M.min((h - bh).max(0));
+    [x, y, bw, bh]
 }
 
 /* ---------------- 二级条色板（2 行 × 10 列 = Snipaste 实拍的 20 色） ----------------
@@ -3415,6 +3637,21 @@ struct Ctx {
        不做持久化：owner 要的是"默认隐藏"，不是"记住上次"。 */
     cursor_img: Option<CursorImg>,
     show_cursor: bool,
+    /* ---------- 「保存到分组 / 快照」多选面板 + 已选指示（AM-0016） ---------- */
+    /// 面板开着没有（F1 / Shift+F1 切换；`Esc` / 点面板外 / 「重新截图」都会收起）
+    save_open: bool,
+    /// 面板矩形（`save_layout` 算一次 —— `draw_save_panel` / `save_hit` / `over_ui`
+    /// 读的是同一份；0 宽 = 这一帧没有面板）
+    save: [i32; 4],
+    /// 悬停目标（条目下标；`usize::MAX` = 「重新截图」按钮）
+    save_hover: Option<usize>,
+    /// 列表首行的下标（条目多过 `SAVE_MAX_ROWS` 时用滚轮翻，见 `save_scroll_by`）
+    save_scroll: usize,
+    /// 「重新截图（清空标注）」按钮矩形（0 宽 = 不画）
+    save_restart: [i32; 4],
+    /// 已选指示的矩形（0 宽 = 不画）。`draw_save_badge` 写、`over_ui` 读 ——
+    /// 与 `keys` 同一套纪律（**这是唯一一份几何**，绘制与命中不各算一遍）。
+    save_badge: [i32; 4],
     // 交付结果
     done: Option<Done>,
 }
@@ -4033,6 +4270,9 @@ fn wheel_over_float(c: &Ctx, x: i32, y: i32) -> bool {
         || (c.hint[2] > 0 && inside(c.hint, x, y))
         /* AM-C1：内嵌取色面板是有交互的浮层 —— 在它上面滚轮不许顺手改线宽 */
         || (c.color_open && c.color_panel[2] > 0 && inside(c.color_panel, x, y))
+        /* AM-0016：保存面板 / 已选指示是带字、可点的浮层 —— 在它们上面滚轮不许顺手改线宽 */
+        || (c.save_open && c.save[2] > 0 && inside(c.save, x, y))
+        || (c.save_badge[2] > 0 && inside(c.save_badge, x, y))
         || inside(c.keys, x, y)
 }
 
@@ -5459,7 +5699,8 @@ enum TextDbl {
 /// 逐条对应的实现位置（改键时必须同时改这里与那三处之一）：
 /// · 滚轮 / `[` `]` → `wheel_at` 与 `WM_KEYDOWN 0xDB|0xDD`
 /// · `F` 形状填充 → `WM_KEYDOWN 0x46`
-/// · `F1` 重新截图 → `WM_KEYDOWN 0x70` → `Ctx::restart_snip`
+/// · `F1` / `Shift+F1` 保存到分组 / 快照（多选面板）→ `WM_KEYDOWN 0x70` → `Ctx::toggle_save_panel`
+///   （AM-0016：原来的「F1 = 重新截图（清空标注）」挪进面板里的按钮，AC-1 / AC-12）
 /// · 右键移除当前块 → `WM_RBUTTONDOWN` / `WM_RBUTTONUP`（0.6.18 起**落地在抬起**，
 ///   见 `mouse_hook` 那一节：按下就落地会把抬起漏给底下窗口）→ `Ctx::right_click_rollback`
 /// · `A`（文字工具）描边/填充 → `WM_KEYDOWN 0x41 if !ctrl && tool == Text`
@@ -5477,7 +5718,9 @@ const KEYS_ROWS: [(&[&str], &str, &str); 15] = [
     (&["再点工具"], "回到选框（可拖选区）", "二级条里改样式"),
     (&["滚轮"], "线条粗细（Shift 4px）", "[ ] 也能调"),
     (&["F"], "形状填充", "二级条可切矩形 / 椭圆"),
-    (&["F1"], "重新截图（清空标注）", "覆盖层不退出"),
+    /* AM-0016：F1 换成「保存到分组 / 快照」多选面板（Shift+F1 同效）——
+       **不再**是"重新截图"（那块能力挪进面板里的按钮，见 `draw_save_panel`）。 */
+    (&["F1"], "保存到分组 / 快照（多选）", "Shift+F1 同效"),
     (&["右键"], "移除当前块（没选区就取消）", "还有块就接着调"),
     (&["A"], "描边字 / 填充字", "只在文字工具下"),
     (&["Ctrl", "R"], "旋转选中的文本框", "拖动调角度 · Esc 取消"),
@@ -7221,7 +7464,12 @@ impl Ctx {
         }
     }
 
-    /// **F1：重新截一张**（AM-0007 · R3；R10 补上"真的重抓一帧"）。
+    /// **重新截一张**（AM-0007 · R3；R10 补上"真的重抓一帧"）。
+    ///
+    /// ⚠ **AM-0016 起入口不再是 F1**：覆盖层里的 `F1` / `Shift+F1` 改做「保存到分组 /
+    /// 快照」多选面板（`Ctx::toggle_save_panel`），这块能力挪到了面板里的
+    /// 「重新截图（清空标注）」按钮（`SaveHit::Restart` → 本函数）。开合面板**不许**
+    /// 调这里（AC-4）；下面这些语义一个字没动。
     ///
     /// 语义（owner 逐字）：「当已经截图后，可以在按F1再次截图」——
     /// 有选区 / 有标注时按 F1 = 回到"框选态"重新框一张。
@@ -7315,6 +7563,13 @@ impl Ctx {
         self.color_open = false;
         self.color_drag = None;
         self.color_hsv = None;
+        /* AM-0016：面板也是浮层 —— 重截之后必须收起（不清的话它按旧快照挂在屏上，
+           `over_ui` 还会在"看不见的地方"吃点击）。**会话勾选不清**（那是进程内存状态）。 */
+        self.save_open = false;
+        self.save_hover = None;
+        self.save_scroll = 0;
+        self.save = [0; 4];
+        self.save_restart = [0; 4];
         self.done = None;
     }
 
@@ -7621,6 +7876,13 @@ impl Ctx {
         self.more_hover = false;
         self.sub_open = None;
         self.sub_hover = None;
+        /* AM-0016：右键"移除当前块"之后，保存面板同样必须收 —— 它挂在同一场会话上，
+           留着就是一块点不动又不走的浮层。 */
+        self.save_open = false;
+        self.save_hover = None;
+        self.save_scroll = 0;
+        self.save = [0; 4];
+        self.save_restart = [0; 4];
     }
 
     /// **复位交互现场**（R11-5.3）：右键移除一块之后，上一块留下的
@@ -11116,6 +11378,382 @@ impl Ctx {
         self.solidify(self.more);
     }
 
+    /* ================================================================
+       AM-0016 ·「保存到分组 / 快照」多选面板 + 已选指示
+
+       纪律与主条 / 二级条 / 「更多」面板完全一致：
+       · 几何只算一次（`save_layout`）：`draw_save_panel` 与 `save_hit` 读同一份矩形，
+         `save_row_rect` / `save_restart_rect` 是两边共用的纯函数；
+       · 面板与指示都进 `over_ui`（放大镜 / 指针 / 滚轮都要给它们让路）；
+       · 两者**只往 `self.bits` 画**（`render()` 里 `fill_base` 之后），
+         而 `deliver_from` 出图走的是 `fill_base() + draw_ops()` 的重算路径 ——
+         所以它们结构上不可能进导出的 PNG（AC-7）。
+       ================================================================ */
+
+    /// 面板当前该列出的条目（`kind ∈ {group, snap}`，顺序 = 快照顺序）
+    fn save_items(&self) -> Vec<SnipShelf> {
+        save_items(&self.targets.shelves)
+    }
+
+    /// 已选指示要显示的名字（**与会话勾选取交**）。
+    ///
+    /// 勾选里已经被删掉 / 改了 kind 的 shelf 不在这里 —— AC-8 的"不再呈现"就是这一句。
+    /// 一个都没勾（或全都失效）→ 空表 → 不画指示（AC-6 的"未选时不显示"）。
+    fn save_picked_names(&self) -> Vec<String> {
+        let items = self.save_items();
+        let picks = session_save_picks();
+        items
+            .into_iter()
+            .filter(|s| picks.contains(&s.id))
+            .map(|s| s.name)
+            .collect()
+    }
+
+    /// F1 / Shift+F1：开 / 关「保存到分组 / 快照」面板（AC-1）。
+    ///
+    /// 除此之外**什么都不做**：不碰 `sel` / `areas` / `ops` / `redo` / `el_undo` / 文本，
+    /// 也不调 `reset_snip_state` / `restart_snip`（AC-4 / 硬约束 2）。
+    /// 旧 F1 的「重新截图」挪进了面板里的按钮（AC-12 / 硬约束 1）。
+    fn toggle_save_panel(&mut self) {
+        /* 长截图里不提供面板入口（ready 待明确项 4）：`long_on` 期间滚轮已经被抓帧
+           占满、工具栏也只剩 5 格，这时开一块可勾选的面板只会让人以为"现在能改保存位置"。
+           **不动长截图态**（AC-1：不许破坏长截图）。 */
+        if self.long_on {
+            self.show_notice("长截图结束后，再按 F1 选保存位置".into());
+            return;
+        }
+        /* 文字输入框比一切浮层都"模态"（见 Esc 那一档的顺序）。它开着时**不替用户提交**
+           —— 提交会改 `ops`，而 AC-4 要求开关面板不动已有标注。给一句能照做的话。 */
+        if self.editor != 0 {
+            self.show_notice("先把文字输入收掉（Enter / Esc），再按 F1 选保存位置".into());
+            return;
+        }
+        self.save_open = !self.save_open;
+        self.save_hover = None;
+        if self.save_open {
+            /* 每次打开都从第一行看起：上次滚到第 6 行、这回列表短了会"打开就缺一行" */
+            self.save_scroll = 0;
+        }
+        self.render();
+    }
+
+    /// 收起面板（含几何清零 / 悬停与滚动复位）。
+    ///
+    /// 抽成一处是因为有 4 个地方要收它（Esc / 点面板外 / 再按一次 F1 / 「重新截图」）——
+    /// 各写一遍必然有一处漏清 `save_restart`，那之后 `over_ui` 就会在**看不见的地方**
+    /// 吃点击。`save_open` 在这里改，几何一律交给 `save_layout`（唯一一份算术）。
+    fn close_save_panel(&mut self) {
+        self.save_open = false;
+        self.save_hover = None;
+        self.save_scroll = 0;
+        self.save_layout();
+    }
+
+    /// 面板几何：`save` / `save_restart` 都在这里算清（关着就清零）。
+    fn save_layout(&mut self) {
+        if !self.save_open {
+            self.save = [0; 4];
+            self.save_restart = [0; 4];
+            self.save_hover = None;
+            return;
+        }
+        let n = self.save_items().len();
+        let max_scroll = n.saturating_sub(save_fit_rows(self.h, n));
+        if self.save_scroll > max_scroll {
+            self.save_scroll = max_scroll;
+        }
+        let p = save_panel_rect(self.w, self.h, n);
+        self.save = p;
+        self.save_restart = save_restart_rect(p, n);
+    }
+
+    /// 面板命中（**只在面板开着时有效**；几何与 `draw_save_panel` 同源）
+    fn save_hit(&self, x: i32, y: i32) -> Option<SaveHit> {
+        if !self.save_open || self.save[2] <= 0 || !inside(self.save, x, y) {
+            return None;
+        }
+        if self.save_restart[2] > 0 && self.save_restart[3] > 0 && inside(self.save_restart, x, y)
+        {
+            return Some(SaveHit::Restart);
+        }
+        let n = self.save_items().len();
+        for vi in 0..save_fit_rows(self.save[3], n) {
+            if inside(save_row_rect(self.save, vi), x, y) {
+                let i = self.save_scroll + vi;
+                return if i < n { Some(SaveHit::Item(i)) } else { None };
+            }
+        }
+        /* 标题 / 内距 / 缝隙：None（调用方按"面板内 = 吃掉"处理） */
+        None
+    }
+
+    /// 悬停目标（**与点击同一份几何**：`save_hit` 的 `Item(i)` / `Restart` 折成下标）
+    fn save_hover_at(&self, x: i32, y: i32) -> Option<usize> {
+        match self.save_hit(x, y) {
+            Some(SaveHit::Item(i)) => Some(i),
+            Some(SaveHit::Restart) => Some(usize::MAX),
+            None => None,
+        }
+    }
+
+    /// 面板里点中一样东西。
+    fn save_apply(&mut self, hit: SaveHit) {
+        match hit {
+            /* 点条目 = **只切换这一条的勾选**（多选、互不影响，AC-2）；
+               不动 `sel` / `areas` / `ops` / `redo` / `el_undo` / 文本（AC-4）。 */
+            SaveHit::Item(i) => {
+                let items = self.save_items();
+                let Some(s) = items.get(i) else { return };
+                save_pick_toggle(s.id);
+                self.render();
+            }
+            /* 「重新截图（清空标注）」= 原来那记 F1 的能力（AC-12）。走的是**同一个**
+               `restart_snip`：清 ops / sel / areas、重抓底图、退出长截图态。
+               **会话勾选不清** —— 它在进程静态里，本来就不归 `Ctx` 管。 */
+            SaveHit::Restart => {
+                self.close_save_panel();
+                /* `restart_snip` 自身是 `unsafe fn`（它要重抓屏、换 DIB）：这里显式收口，
+                   保持 `save_apply` 是**安全函数**（单测能直接调）。 */
+                unsafe { self.restart_snip() };
+            }
+        }
+    }
+
+    /// 面板列表滚动（滚轮，AC-5）：夹在 `[0, n - SAVE_MAX_ROWS]`，返回"滚了没有"。
+    fn save_scroll_by(&mut self, ticks: i32) -> bool {
+        let n = self.save_items().len();
+        let max = n.saturating_sub(save_fit_rows(self.h, n));
+        if max == 0 {
+            /* 条目少 → **不许出现多余滚动**（AC-5 后半） */
+            return false;
+        }
+        let before = self.save_scroll.min(max);
+        /* **减** ticks，不能加（DEF-2：QA 实测"向下滚不动、向上滚才往后翻"）。
+           与 `drop_scroll_by` 同一个口径，那里写着整段理由（owner 2026-12-07 报过
+           "字体列表滚轮反了"）：`ticks` 的正方向是**向上滚**，而"向上"对应"看更前面的
+           项" → 偏移要**减小**。写成 `+ ticks` 会让整列反向：往下滚，列表往上跑。 */
+        let next = (before as i32 - ticks).clamp(0, max as i32) as usize;
+        if next == before {
+            return false;
+        }
+        self.save_scroll = next;
+        self.save_hover = None;
+        self.render();
+        true
+    }
+
+    /// 画「保存到分组 / 快照」面板（开着）**或**已选指示（关着且勾了东西）。
+    fn draw_save(&mut self) {
+        if self.save_open {
+            self.save_badge = [0; 4];
+            self.draw_save_panel();
+            return;
+        }
+        self.draw_save_badge();
+    }
+
+    /// 面板本体：标题 + 列表（勾选框 + 名字）+「重新截图（清空标注）」按钮。
+    fn draw_save_panel(&mut self) {
+        if self.save[2] <= 0 || self.save[3] <= 0 {
+            return;
+        }
+        let [x, y, w, h] = self.save;
+        let items = self.save_items();
+        let n = items.len();
+        let pal = self.pal;
+        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
+        self.bar_plate(x, y, w, h, 8);
+        unsafe {
+            let f_small =
+                CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f_row =
+                CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let oldf = SelectObject(self.mem, f_small);
+            SetBkMode(self.mem, TRANSPARENT);
+            /* 标题行拆两块（DEF-3）：左 = 标题、右 = 分页提示。矩形来自 `save_title_rects`，
+               两块**不相交**（QA 实测过"1-8/12 压在（多选）上"的那一版）。 */
+            let vis = save_fit_rows(self.save[3], n);
+            let paged = n > vis;
+            let (tr, pr) = save_title_rects(self.save, n, paged);
+            /* 标题（不是命中目标）：说明这块面板是干嘛的 */
+            SetTextColor(self.mem, rgb(pal.text2));
+            let title: Vec<u16> = "保存到分组 / 快照（多选）".encode_utf16().collect();
+            let mut trc = RectPos {
+                left: tr[0],
+                top: tr[1],
+                right: tr[0] + tr[2],
+                bottom: tr[1] + tr[3],
+            };
+            DrawTextW(
+                self.mem,
+                title.as_ptr(),
+                title.len() as i32,
+                &mut trc,
+                DT_VCENTER | DT_SINGLELINE,
+            );
+            /* 条目多过一屏：在**自己那一块**报一句"第几到第几 / 共几项"，让人知道还能滚（AC-5） */
+            if paged && pr[2] > 0 {
+                let page: Vec<u16> = format!(
+                    "{}-{}/{}",
+                    self.save_scroll + 1,
+                    self.save_scroll + vis,
+                    n
+                )
+                .encode_utf16()
+                .collect();
+                SetTextColor(self.mem, rgb(pal.text3));
+                let mut prc = RectPos {
+                    left: pr[0],
+                    top: pr[1],
+                    right: pr[0] + pr[2],
+                    bottom: pr[1] + pr[3],
+                };
+                DrawTextW(
+                    self.mem,
+                    page.as_ptr(),
+                    page.len() as i32,
+                    &mut prc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            /* 空态（AC-3）：一句提示，**没有任何可勾选的行**（下面那个循环 0 次） */
+            if n == 0 {
+                let empty: Vec<u16> = "还没有分组或快照".encode_utf16().collect();
+                SetTextColor(self.mem, rgb(pal.text3));
+                let by = y + SAVE_PAD + SAVE_TITLE_H + SAVE_GAP;
+                let mut erc = RectPos {
+                    left: x + SAVE_PAD,
+                    top: by,
+                    right: x + w - SAVE_PAD,
+                    bottom: by + SAVE_EMPTY_H,
+                };
+                DrawTextW(
+                    self.mem,
+                    empty.as_ptr(),
+                    empty.len() as i32,
+                    &mut erc,
+                    DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            /* 条目行：勾选框 + 名字（勾选态读的是**进程内存**里的会话勾选） */
+            for vi in 0..vis {
+                let i = self.save_scroll + vi;
+                let Some(s) = items.get(i) else { break };
+                let r = save_row_rect(self.save, vi);
+                let picked = save_picked(s.id);
+                if Some(i) == self.save_hover {
+                    self.pfill_round(r[0], r[1], r[0] + r[2], r[1] + r[3], 6, pal.hover);
+                }
+                /* 勾选框 14×14：勾上 = accent 实底 + 一笔白勾；未勾 = 只有描边 */
+                let bx = r[0] + 6;
+                let by = r[1] + (r[3] - 14) / 2;
+                if picked {
+                    self.pfill_round(bx, by, bx + 14, by + 14, 3, pal.accent);
+                    self.pline(bx + 4, by + 7, bx + 7, by + 10, 2, pal.sel_ink);
+                    self.pline(bx + 7, by + 10, bx + 11, by + 4, 2, pal.sel_ink);
+                } else {
+                    self.pstroke_round_a(bx, by, bx + 14, by + 14, 3, pal.text3, 0.55);
+                }
+                SelectObject(self.mem, f_row);
+                SetTextColor(self.mem, rgb(if picked { pal.icon } else { pal.text2 }));
+                let u: Vec<u16> = s.name.encode_utf16().collect();
+                let mut nrc = RectPos {
+                    left: bx + 22,
+                    top: r[1],
+                    right: r[0] + r[2] - 4,
+                    bottom: r[1] + r[3],
+                };
+                DrawTextW(
+                    self.mem,
+                    u.as_ptr(),
+                    u.len() as i32,
+                    &mut nrc,
+                    DT_VCENTER | DT_SINGLELINE,
+                );
+                SelectObject(self.mem, f_small);
+            }
+            /* 「重新截图（清空标注）」按钮（AC-12：能力不丢；旧 F1 入口已按 AC-1 撤掉） */
+            let br = self.save_restart;
+            if br[2] > 0 && br[3] > 0 {
+                if self.save_hover == Some(usize::MAX) {
+                    self.pfill_round(br[0], br[1], br[0] + br[2], br[1] + br[3], 6, pal.hover);
+                }
+                self.pstroke_round_a(
+                    br[0],
+                    br[1],
+                    br[0] + br[2],
+                    br[1] + br[3],
+                    6,
+                    pal.edge,
+                    0.9,
+                );
+                let t: Vec<u16> = "重新截图（清空标注）".encode_utf16().collect();
+                SetTextColor(self.mem, rgb(pal.icon));
+                let mut brc = RectPos {
+                    left: br[0],
+                    top: br[1],
+                    right: br[0] + br[2],
+                    bottom: br[1] + br[3],
+                };
+                DrawTextW(
+                    self.mem,
+                    t.as_ptr(),
+                    t.len() as i32,
+                    &mut brc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            SelectObject(self.mem, oldf);
+            DeleteObject(f_small);
+            DeleteObject(f_row);
+        }
+        /* GDI 写的字只写 RGB，不压 alpha 真机上会透底（同 draw_keys / draw_more） */
+        self.solidify([x, y, w, h]);
+    }
+
+    /// 已选指示（关面板后的角标）：**未选就不画**（AC-6 的"与现状一致、无新增噪声"）。
+    ///
+    /// 它只是"这次 Ctrl+S 会顺手加进哪些分组/快照"的读出来源 ——
+    /// 不改任何行为，也不进导出图（同 `draw_save_panel`）。
+    fn draw_save_badge(&mut self) {
+        let names = self.save_picked_names();
+        if names.is_empty() {
+            self.save_badge = [0; 4];
+            return;
+        }
+        let text = format!("保存到：{}", names.join(" · "));
+        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
+        let pal = self.pal;
+        unsafe {
+            let f = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let oldf = SelectObject(self.mem, f);
+            SetBkMode(self.mem, TRANSPARENT);
+            let u: Vec<u16> = text.encode_utf16().collect();
+            let (tw, _) = self.text_metrics(&u);
+            /* **几何只算这一处**：`over_ui` / 点击吞掉 / 绘制读的都是这个矩形 */
+            self.save_badge = save_badge_rect(self.w, self.h, tw);
+            let r = self.save_badge;
+            self.bar_plate(r[0], r[1], r[2], r[3], 8);
+            SetTextColor(self.mem, rgb(pal.text2));
+            let mut rc = RectPos {
+                left: r[0] + SAVE_BADGE_PAD,
+                top: r[1],
+                right: r[0] + r[2] - SAVE_BADGE_PAD,
+                bottom: r[1] + r[3],
+            };
+            DrawTextW(
+                self.mem,
+                u.as_ptr(),
+                u.len() as i32,
+                &mut rc,
+                DT_VCENTER | DT_SINGLELINE,
+            );
+            SelectObject(self.mem, oldf);
+            DeleteObject(f);
+        }
+        self.solidify(self.save_badge);
+    }
+
     fn draw_menu(&mut self) {
         if !self.menu_open || !self.has_sel() || self.menu[2] <= 0 {
             return;
@@ -12037,6 +12675,9 @@ impl Ctx {
         self.menu_layout();
         /* 「更多」面板的锚点是主条上的格子，且要避开二级条 → 排在两者之后 */
         self.more_layout();
+        /* AM-0016：「保存到分组 / 快照」面板的几何 —— 必须在 `over_ui`（绘制段要用）
+           之前算好，与「更多」面板同一套纪律（`save_layout` 是唯一一处算术）。 */
+        self.save_layout();
         /* AM-0004：提示条的几何必须在**布局段**算完（`over_ui` 在绘制段要用它） */
         self.hint_layout();
         /* ⑤ 长截图的常驻提示条同理：几何要在 `over_ui` 之前算好 */
@@ -12086,6 +12727,11 @@ impl Ctx {
             self.draw_color_panel();
             self.draw_bar_tip();
         }
+        /* AM-0016：保存面板 / 已选指示 —— **与有没有选区无关**（F1 一开始就能先挑保存
+           位置，那会儿还没有选区）。画在 `fill_base` 之后 → 只落在 `self.bits` 上，
+           `deliver_from` 的重算路径（`fill_base + draw_ops`）读的是 `base` / `ops`，
+           所以它俩进不了导出的 PNG（AC-7）。 */
+        self.draw_save();
         self.draw_keys();
         /* ⑤ 长截图提示条：**常驻**，画在工具栏之后、`notice` 之前 ——
            它比工具栏重要（不滚就出不了图），但没有"刚才那下失败了"那么急。 */
@@ -12456,6 +13102,12 @@ impl Ctx {
         if self.editor != 0 {
             return false;
         }
+        /* ①-a AM-0016：「保存到分组 / 快照」面板开着且鼠标在面板上 → 滚轮 = 翻列表
+           （条目多过 `SAVE_MAX_ROWS` 时靠它把屏外的行滚进来，AC-5）。
+           必须排在"二级条控件 / 浮层卡片 / 改线宽"之前 —— 否则滚面板会把线宽改掉。 */
+        if self.save_open && self.save[2] > 0 && inside(self.save, x, y) {
+            return self.save_scroll_by(ticks);
+        }
         /* ①-b **字体下拉开着且鼠标在列表上：滚轮 = 滚列表**（AM-0007 · R1）。
            必须排在下面"二级条两个控件"之前：下拉挂在二级条下沿，两者的矩形虽然
            不重叠，但列表会盖住色板那一列 —— 落在列表上的滚轮绝不能被当成
@@ -12576,6 +13228,13 @@ impl Ctx {
             /* 快捷键面板被"鼠标压上来"收起时不算 UI：看不见的挡板比挡内容更糟
                （点下去什么都不发生，用户会以为画布坏了）。 */
             || (!self.keys_hidden && inside(self.keys, x, y))
+            /* AM-0016：「保存到分组 / 快照」面板 —— 它要能点条目、要挡住滚轮改线宽，
+               放大镜压上去就没法选了。`save[2] > 0` 是"这一帧真有这块面板"的判据
+               （与 `more` / `sub` 同一套惯例）。 */
+            || (self.save_open && self.save[2] > 0 && inside(self.save, x, y))
+            /* AM-0016：已选指示（关面板后的角标）—— 它是文字，放大镜盖上去就读不了了。
+               未选时 `save_badge` 是全 0（宽 0），这一项自然为假 → 与现状一致。 */
+            || (self.save_badge[2] > 0 && inside(self.save_badge, x, y))
     }
 
     /// 放大镜面板矩形；None = 这一帧不显示。
@@ -16362,6 +17021,29 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
             c.commit_text();
             c.render();
         }
+        /* ⓪-a AM-0016：「保存到分组 / 快照」面板 —— 它开着时**独占左键**：
+           · 点条目 / 「重新截图」→ 走 `save_apply`；
+           · 点面板内距 / 标题（`save_hit` 给 None 但在面板里）→ **吃掉**；
+           · 点面板外 → **只关面板，这一下也吃掉**（AC-4：不许顺手开始新区选、
+             不许落一笔标注）。与「更多」面板那句"点外面继续往下分派"**故意不同** ——
+             owner 的口径是"这一次点击是在关面板"，不是"关完顺便画一笔"。 */
+        if c.save_open {
+            if let Some(h) = c.save_hit(x, y) {
+                c.save_apply(h);
+                return;
+            }
+            if inside(c.save, x, y) {
+                return;
+            }
+            c.close_save_panel();
+            c.render();
+            return;
+        }
+        /* ⓪-b AM-0016：已选指示（关面板后的角标）同样**吃掉点击** ——
+           它可能压在选区角上的把手上，不吞的话"想看一眼角标"会变成拉把手（AC-6）。 */
+        if c.save_badge[2] > 0 && inside(c.save_badge, x, y) {
+            return;
+        }
         /* R4：选中元素的两个浮层按钮（旋转 / 删除）**优先于点画布** ——
            它们压在标注上方，漏了这条就会"想点按钮，结果在画布上画了一笔"。
            按钮只在选中一个文本框时才存在（`draw_edit_sel` 是唯一写 `el_acts` 的地方），
@@ -17160,6 +17842,17 @@ unsafe fn on_move(x: i32, y: i32) {
         c.render();
         painted = true;
     }
+    /* AM-0016：「保存到分组 / 快照」面板里的悬停（条目 / 「重新截图」按钮）。
+       几何与点击**同一份**（`save_hover_at` 就是 `save_hit` 折成下标）——
+       不然会出现"看着指到了、点下去是另一条"。 */
+    if c.save_open {
+        let sv = c.save_hover_at(x, y);
+        if sv != c.save_hover {
+            c.save_hover = sv;
+            c.render();
+            painted = true;
+        }
+    }
     /* 窗口识别：拖拽中一律不识别（按下那一刻已经清空高亮，避免"上一个悬停框"残留）。 */
     let wh = if matches!(c.drag, Drag::None) {
         c.hover_window(x, y)
@@ -17716,7 +18409,13 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                                它开着时按 Esc，用户要的是"收输入框"，不是"取消整个会话"。
                                判据只认状态（`editor != 0`）不认焦点 —— 自动化会把
                                WM_KEYDOWN 直接投给覆盖层窗口，焦点判断拦不住那一路。 */
-                            if c.esc_closes_color_panel() {
+                            if c.save_open {
+                                /* AM-0016：面板开着 → Esc **只收面板**（AC-4）：
+                                   不退出截图、不清选区、不动标注。它排在最前 ——
+                                   面板是这一轮最新打开的浮层，而且画在其它浮层之上。 */
+                                c.close_save_panel();
+                                c.render();
+                            } else if c.esc_closes_color_panel() {
                                 /* AM-C1 新增的**第一档**：内嵌取色面板开着 → 只收面板，
                                    会话继续。排在输入框之前：面板是最近打开、画得最靠上的
                                    那一层，顺序反了会出现"面板还开着、输入框却先没了"。 */
@@ -17790,12 +18489,18 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                             c.sync_edit_style();
                             c.render();
                         }
-                        /* ---- AM-0007 · R3：F1 = 重新截图 ----------------------------------
-                           已有选区 / 已有标注时按 F1 → 回到"框选态"重新框一张。
-                           **覆盖层不退出**（`restart_snip` 只是把状态清回开局），所以
-                           看不到"闪一下再回来"。输入框开着时先提交再重来。 */
+                        /* ---- AM-0016：F1 / Shift+F1 = 「保存到分组 / 快照」面板开合 ----
+                           覆盖层外的 F1 仍然是"开始截图"（全局热键在 `main.rs`，一个字没动）；
+                           这里只管**覆盖层内**这一记：只切换面板，**不再** `restart_snip`
+                           （旧的「F1 = 重新截图（清空标注）」按 owner 的口径撤掉，
+                           那块能力挪进了面板里的按钮 —— AC-1 / AC-12）。
+
+                           为什么 F1 与 Shift+F1 是同一个分支：`shift` 不参与判据，
+                           两条键自然同效（AC-1 要的"两者都只做面板开/关"）。
+                           输入框开着 / 长截图进行中的处置在 `toggle_save_panel` 里
+                           （两处都**不破坏现场**）。 */
                         0x70 => {
-                            c.restart_snip();
+                            c.toggle_save_panel();
                         }
                         /* ---- AM-0007 · R6 / R4：旋转文本框的进入 / 退出 ----------------
                            `Ctrl+R` 与浮层那个「旋转」按钮是同一件事（面板上写的就是它）。
@@ -18220,11 +18925,38 @@ pub struct Delivered {
 /// 挡回去 —— 用户看到的就是「F1 坏了，再也截不了图」。窗口都不在了，就不该算
 /// "还在截图中"。
 pub fn alive() -> bool {
+    hwnd() != 0
+}
+
+/// 覆盖层窗口句柄（没有就 `0`）。`alive()` 与 `forward_f1()` 共用这一个查找。
+pub fn hwnd() -> isize {
     #[link(name = "user32")]
     extern "system" {
         fn FindWindowW(class: *const u16, title: *const u16) -> isize;
     }
-    unsafe { FindWindowW(cls().as_ptr(), std::ptr::null()) != 0 }
+    unsafe { FindWindowW(cls().as_ptr(), std::ptr::null()) }
+}
+
+/// **把一记 F1 转发给正在进行的覆盖层会话**（AM-0016 · DEF-1）。返回 `true` = 真投出去了。
+///
+/// 为什么必须有这一手：`F1` 是 `RegisterHotKey` 注册的**全局热键**，Windows 会把按键从
+/// 焦点窗口吞掉 —— 覆盖层的 `wnd_proc` 永远收不到 `WM_KEYDOWN 0x70`（QA 2026-12-16 用
+/// 自建窗口的 oracle 证明：register 模式 `WM_HOTKEY=1, WM_KEYDOWN=0`）。所以"覆盖层内按
+/// F1"必须由热键那一侧**补投**一记，0x70 那条分支在真机上才可达。
+///
+/// 为什么用 `PostMessageW` 而不是直接调 `Ctx::toggle_save_panel`：
+/// ① 它投给**覆盖层自己的消息循环**，走的是和真实按键**完全同一条** `wnd_proc` 分支
+///    （`0x70 => toggle_save_panel`）—— 不留第二条"热键专用"的状态路径；
+/// ② 热键回调跑在 async 运行时线程上，直接调就是跨线程碰 `CTX` 锁与 GDI 的 `mem` DC，
+///    投消息回它自己的线程最安全（也不会在持锁时自锁）。
+///
+/// `lparam` 传 0：`0x70` 那一支不读它（只有 Shift 的连发判定读 bit30），与真实按键等价。
+pub fn forward_f1() -> bool {
+    let h = hwnd();
+    if h == 0 {
+        return false;
+    }
+    unsafe { PostMessageW(h, WM_KEYDOWN, 0x70, 0) != 0 }
 }
 
 /// 截图会话期间把**本进程的 topmost 浮窗**临时降到 topmost 之下，会话一结束就恢复。
@@ -18572,6 +19304,13 @@ pub fn run(
                 /* T2：上面锁外抓好的那一块（`None` = 按下 F1 时屏幕上没有指针） */
                 cursor_img,
                 show_cursor: false,
+                /* AM-0016：面板开局收起、指示没有（勾选在进程静态里，不在 `Ctx`） */
+                save_open: false,
+                save: [0; 4],
+                save_hover: None,
+                save_scroll: 0,
+                save_restart: [0; 4],
+                save_badge: [0; 4],
                 done: None,
             });
             /* 第一帧就把放大镜摆在光标旁边：不能等第一次 WM_MOUSEMOVE ——
@@ -18922,6 +19661,13 @@ mod bar_preview {
             /* T2：离屏上下文不抓指针（不真画、也拿不到屏幕光标），用例自己造 */
             cursor_img: None,
             show_cursor: false,
+            /* AM-0016：离屏测试同样从"面板收起 / 没有指示 / 没勾过"起步 */
+            save_open: false,
+            save: [0; 4],
+            save_hover: None,
+            save_scroll: 0,
+            save_restart: [0; 4],
+            save_badge: [0; 4],
             done: None,
             /* AM-0003 的二级面板：默认收起、无候选（几何单测自己造 targets）。 */
             targets: SnipTargets::default(),
@@ -19302,6 +20048,8 @@ mod bar_preview {
                             label: "分组 #3".into(),
                         },
                     ],
+                    /* AM-0016：保存面板的 shelf 快照（这一张预览不画它，给空表） */
+                    shelves: Vec::new(),
                 };
                 cm.menu_hover = Some(1);
                 cm.menu_layout();
@@ -21417,7 +22165,19 @@ mod bar_preview {
                 .iter()
                 .any(|(keys, d, _)| keys.contains(&cap) && d.contains(desc))
         };
-        assert!(has("F1", "重新截图"), "面板缺 F1 重新截图");
+        /* AM-0016：F1 换成「保存到分组 / 快照（多选）」—— 面板**不许**再写"重新截图"
+           （坑 #46：面板写着有、按下去没反应，比不写更糟）。 */
+        assert!(has("F1", "保存到分组"), "面板缺 F1 保存到分组 / 快照");
+        assert!(
+            !KEYS_ROWS.iter().any(|(_, d, _)| d.contains("重新截图")),
+            "F1 已不再是「重新截图」（AM-0016 把它挪进面板按钮）：面板文案不许留旧说法"
+        );
+        assert!(
+            KEYS_ROWS
+                .iter()
+                .any(|(keys, _, extra)| keys.contains(&"F1") && extra.contains("Shift+F1")),
+            "F1 那行的次级说明要写明 Shift+F1 同效（AC-1 / AC-13）"
+        );
         assert!(has("右键", "移除当前块"), "面板缺 右键移除当前块");
         assert!(has("A", "描边"), "面板缺 A 描边/填充");
         assert!(has("R", "旋转"), "面板缺 Ctrl+R 旋转文本框");
@@ -24901,6 +25661,8 @@ mod menu_tests {
                     label: "分组 #1".into(),
                 },
             ],
+            /* AM-0016：这条只验板候选，保存面板的 shelf 快照给空表 */
+            shelves: Vec::new(),
         };
         assert_eq!(ts.latest().map(|t| t.key.as_str()), Some("tag:参考"));
         assert_eq!(ts.get(1).map(|t| t.label.as_str()), Some("分组 #1"));
@@ -30223,7 +30985,8 @@ mod am0007_qa_tests {
             ("再点工具", "回到选框"),
             ("滚轮", "线条粗细"),
             ("F", "形状填充"),
-            ("F1", "重新截图"),
+            /* AM-0016：F1 从「重新截图」改成「保存到分组 / 快照（多选）」 */
+            ("F1", "保存到分组"),
             ("右键", "移除当前块"),
             ("A", "描边字"),
             ("Ctrl+R", "旋转"),
@@ -34721,5 +35484,594 @@ mod am0013_tests {
         /* 空类名 / 别家类名也不该被误判 */
         assert!(!own_window_class_excluded(""));
         assert!(!own_window_class_excluded("Notepad"));
+    }
+}
+
+/* ================================================================================
+   AM-0016 ·「保存到分组 / 快照」多选面板 + 会话记忆 + 已选指示（覆盖层侧）
+
+   对应 ready.md 的验收项：
+   AC-1（F1 / Shift+F1 开合面板、长截图里不入口）、AC-2（只列 group/snap、多选、
+   顺序稳定）、AC-3（空态）、AC-4（不破坏选区 / 标注、`over_ui`、rect 不越界、
+   Esc 只关面板）、AC-5（长列表可达）、AC-6（已选指示）、AC-7（UI 不进导出）、
+   AC-8（会话记忆只在进程内存）、AC-12（重新截图能力不丢）、AC-13（KEYS_ROWS）。
+
+   ⚠ 诚实边界：`WM_KEYDOWN 0x70` 的**按键分派**在 `wnd_proc` 里，单测跑不起来
+   （要真窗口 + 消息泵，见 `qa_keys_panel_*` 那段同样的自述）。这里钉住的是它调的
+   那条路径（`Ctx::toggle_save_panel`）以及"面板开着 / 关着"时的全部状态不变量；
+   按键本身由 QA 实机核。
+   ================================================================================ */
+#[cfg(test)]
+mod am0016_save_shelf {
+    use super::bar_preview::mk_ctx;
+    use super::*;
+
+    /// 会话勾选是**进程级静态**，而 cargo 默认多线程跑用例 —— 动它的用例必须串行
+    /// （与 `CTX` 那把串行锁同一条理由：并行会让"我刚清空、你又勾上"随机发生）。
+    static PICK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 每次上锁顺手清空：用例之间不互相背状态（等价于"新进程"）。
+    fn pick_guard() -> std::sync::MutexGuard<'static, ()> {
+        let g = PICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_session_save_picks();
+        g
+    }
+
+    /// 一份快照：group 2 / snap 1 / tag 1 / rule 1 —— 后两类**必须**上不了面板。
+    fn targets_fixture() -> SnipTargets {
+        SnipTargets {
+            boards: Vec::new(),
+            shelves: vec![
+                SnipShelf {
+                    id: 11,
+                    kind: "group".into(),
+                    name: "客户截图".into(),
+                },
+                SnipShelf {
+                    id: 12,
+                    kind: "tag".into(),
+                    name: "待整理".into(),
+                },
+                SnipShelf {
+                    id: 13,
+                    kind: "snap".into(),
+                    name: "设计参考".into(),
+                },
+                SnipShelf {
+                    id: 14,
+                    kind: "rule".into(),
+                    name: "自动·今天".into(),
+                },
+                SnipShelf {
+                    id: 15,
+                    kind: "group".into(),
+                    name: "报销".into(),
+                },
+            ],
+        }
+    }
+
+    /// 造一条 op（矩形）当"已有标注"，用来钉"开 / 关面板、点条目都不动它"。
+    fn a_rect_op() -> Op {
+        Op::Rect([140, 140, 80, 40], 0xFF0000, 3, false)
+    }
+
+    /// 读一个像素（BGRA）
+    fn px_at(c: &Ctx, x: i32, y: i32) -> [u8; 4] {
+        if x < 0 || y < 0 || x >= c.w || y >= c.h {
+            return [0; 4];
+        }
+        unsafe {
+            let px = std::slice::from_raw_parts(c.bits as *const u8, (c.w * c.h * 4) as usize);
+            let o = ((y as usize) * (c.w as usize) + x as usize) * 4;
+            [px[o], px[o + 1], px[o + 2], px[o + 3]]
+        }
+    }
+
+    /* ---------------- AC-2：只列 group / snap，顺序稳定 ---------------- */
+
+    #[test]
+    fn save_items_only_lists_group_and_snap_in_a_stable_order() {
+        let ts = targets_fixture();
+        let got = save_items(&ts.shelves);
+        let names: Vec<&str> = got.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["客户截图", "设计参考", "报销"],
+            "面板只列 group / snap，且顺序 = 快照顺序（两次打开一致）"
+        );
+        assert!(
+            got.iter().all(|s| s.kind == "group" || s.kind == "snap"),
+            "tag / rule 一条都不许上屏（rule 会被 add_filtered 拒）"
+        );
+        /* 同数据再来一次：顺序必须逐项一致（AC-2 的"顺序稳定"） */
+        let again = save_items(&ts.shelves);
+        assert_eq!(got, again);
+    }
+
+    /* ---------------- AC-4：几何不越界 ---------------- */
+
+    #[test]
+    fn save_geometry_never_leaves_the_window() {
+        for (w, h) in [
+            (2560, 1400),
+            (1400, 900),
+            (640, 480),
+            (320, 240),
+            (200, 160),
+        ] {
+            for n in [0usize, 1, 3, SAVE_MAX_ROWS, SAVE_MAX_ROWS + 4] {
+                let p = save_panel_rect(w, h, n);
+                assert!(
+                    p[0] >= 0 && p[1] >= 0 && p[0] + p[2] <= w && p[1] + p[3] <= h,
+                    "面板 {p:?} 越界了（窗口 {w}x{h}、{n} 条）"
+                );
+                /* 每一条**画出来的**行都要落在面板内（放不下的行交给滚轮，不硬画） */
+                for vi in 0..save_fit_rows(h, n) {
+                    let r = save_row_rect(p, vi);
+                    assert!(
+                        r[0] >= p[0]
+                            && r[1] >= p[1]
+                            && r[0] + r[2] <= p[0] + p[2]
+                            && r[1] + r[3] <= p[1] + p[3],
+                        "第 {vi} 行 {r:?} 跑出了面板 {p:?}（窗口 {w}x{h}、{n} 条）"
+                    );
+                }
+                let br = save_restart_rect(p, n);
+                assert!(br[2] > 0, "「重新截图」按钮在任何尺寸下都要在");
+                assert!(
+                    br[0] >= p[0]
+                        && br[1] >= p[1]
+                        && br[0] + br[2] <= p[0] + p[2]
+                        && br[1] + br[3] <= p[1] + p[3],
+                    "「重新截图」按钮 {br:?} 跑出了面板 {p:?}"
+                );
+            }
+            /* 已选指示同样夹在窗口里 */
+            let b = save_badge_rect(w, h, 260);
+            assert!(
+                b[0] >= 0 && b[1] >= 0 && b[0] + b[2] <= w && b[1] + b[3] <= h,
+                "已选指示 {b:?} 越界了（窗口 {w}x{h}）"
+            );
+            /* 指示离边要**大于**选区把手（9px）—— 压在角上也不盖住把手 */
+            assert!(b[0] >= 10 && b[1] >= 10, "指示离窗口边至少要 10px（把手是 9px）");
+        }
+    }
+
+    /* ---------------- AC-3：空态 ---------------- */
+
+    #[test]
+    fn empty_list_shows_a_hint_and_has_nothing_to_tick() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            c.targets = SnipTargets::default(); /* 一条分组 / 快照都没有 */
+            c.save_open = true;
+            c.save_layout();
+            assert_eq!(c.save_items().len(), 0);
+            assert!(c.save[2] > 0, "空态面板照样要画出来（提示就在里面）");
+            /* 一行都不许命中：把第 0 行的中心点交给 `save_hit`，必须 None */
+            let r = save_row_rect(c.save, 0);
+            assert!(
+                c.save_hit(r[0] + 4, r[1] + 4).is_none(),
+                "空态不许出现可勾选的行"
+            );
+            /* 「重新截图」按钮照旧可点（能力不因没有分组而丢） */
+            let br = c.save_restart;
+            assert_eq!(
+                c.save_hit(br[0] + 4, br[1] + 4),
+                Some(SaveHit::Restart),
+                "空态下面板里的「重新截图」按钮必须还在"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------------- AC-2 / AC-4：命中与绘制同源 ---------------- */
+
+    #[test]
+    fn hit_testing_uses_the_same_geometry_as_drawing() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            c.targets = targets_fixture();
+            c.save_open = true;
+            c.save_layout();
+            let items = c.save_items();
+            assert_eq!(items.len(), 3);
+            for vi in 0..save_fit_rows(c.save[3], items.len()) {
+                let r = save_row_rect(c.save, vi);
+                assert_eq!(
+                    c.save_hit(r[0] + r[2] / 2, r[1] + r[3] / 2),
+                    Some(SaveHit::Item(vi)),
+                    "第 {vi} 行的中心必须命中第 {vi} 条（下标指向 save_items 的结果）"
+                );
+            }
+            let br = c.save_restart;
+            assert_eq!(c.save_hit(br[0] + 2, br[1] + 2), Some(SaveHit::Restart));
+            /* 面板外的点一律不命中（不许"隔着面板点到画布"） */
+            assert!(c.save_hit(c.save[0] - 2, c.save[1]).is_none());
+            assert!(c.save_hit(0, 0).is_none(), "左上角不是面板");
+            /* 关掉面板之后，命中必须整个失效（`save` 归零） */
+            c.close_save_panel();
+            assert!(c.save[2] == 0 && c.save_restart[2] == 0, "收起要连几何一起清");
+            assert!(c.save_hit(br[0] + 2, br[1] + 2).is_none());
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------------- AC-2 / AC-8：多选切换 + 会话记忆 ---------------- */
+
+    #[test]
+    fn ticking_rows_is_multi_select_and_remembers_across_sessions() {
+        let _g = pick_guard();
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            c.targets = targets_fixture();
+            c.save_open = true;
+            c.save_layout();
+            /* 点第 0 条（group#11）、再点第 1 条（snap#13）—— 两条都要留着 */
+            c.save_apply(SaveHit::Item(0));
+            c.save_apply(SaveHit::Item(1));
+            assert_eq!(session_save_picks(), vec![11, 13], "多选：各条互不影响");
+            /* 再点第 0 条 = 只取消它自己 */
+            c.save_apply(SaveHit::Item(0));
+            assert_eq!(session_save_picks(), vec![13], "取消一条不许动另一条");
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+        /* 换一场会话（新的 Ctx）：勾选还在（进程内存），但**没勾的那几条还是没勾** */
+        unsafe {
+            let (mut c2, bmp2) = mk_ctx(1400, 900, Palette::dark());
+            c2.targets = targets_fixture();
+            c2.save_open = true;
+            c2.save_layout();
+            assert!(
+                save_picked(13) && !save_picked(11) && !save_picked(15),
+                "下一场会话沿用最后那套勾选（AC-8 的『默认记住上次』）"
+            );
+            assert_eq!(
+                c2.save_picked_names(),
+                vec!["设计参考".to_string()],
+                "已选指示从**当前会话勾选**派生"
+            );
+            DeleteDC(c2.mem);
+            DeleteObject(bmp2);
+        }
+        /* 「重启进程」= 静态回到初值（测试里由 reset 钩子模拟） */
+        reset_session_save_picks();
+        assert!(session_save_picks().is_empty(), "重启后默认一个都不选");
+    }
+
+    /// AC-8 / AC-11：勾过、但**现在库里已经没有 / 已改 kind** 的 shelf 不再呈现。
+    #[test]
+    fn stale_picks_are_not_presented_anymore() {
+        let _g = pick_guard();
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            c.targets = targets_fixture();
+            c.save_open = true;
+            c.save_layout();
+            c.save_apply(SaveHit::Item(1)); /* snap#13 */
+            assert_eq!(c.save_picked_names(), vec!["设计参考".to_string()]);
+            /* 下一场会话里 #13 被删了（快照里没有它）→ 指示里也不许有 */
+            c.targets = SnipTargets {
+                boards: Vec::new(),
+                shelves: vec![SnipShelf {
+                    id: 11,
+                    kind: "group".into(),
+                    name: "客户截图".into(),
+                }],
+            };
+            c.save_layout();
+            assert!(
+                c.save_picked_names().is_empty(),
+                "已删 / 已改 kind 的 shelf 不再呈现（记忆里那个 id 不该露出来）"
+            );
+            /* 但它**不许**被悄悄删掉：勾选仍是会话态，QA 核 DB 时才看得见"跳过" */
+            assert_eq!(session_save_picks(), vec![13]);
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------------- AC-1 / AC-4：开合面板不动现场 ---------------- */
+
+    #[test]
+    fn opening_and_closing_the_panel_never_touches_ops_selection_or_text() {
+        let _g = pick_guard();
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            c.targets = targets_fixture();
+            /* 现场：一块选区 + 一笔标注 + 一条撤销记录 */
+            c.sel = Some([100, 100, 400, 300]);
+            c.areas = vec![[100, 100, 400, 300]];
+            c.ops = vec![a_rect_op()];
+            c.el_undo = vec![(0, None)];
+            let (ops0, areas0, sel0) = (c.ops.clone(), c.areas.clone(), c.sel);
+            assert!(!c.save_open);
+            /* F1 那一下走的就是这个函数 —— 它**不许**再调 restart_snip（AC-1） */
+            c.toggle_save_panel();
+            assert!(c.save_open, "F1 要能打开面板");
+            assert_eq!(c.ops.len(), ops0.len(), "开面板不许动 ops（不是重新截图）");
+            assert_eq!(c.areas, areas0);
+            assert_eq!(c.sel, sel0);
+            assert_eq!(c.el_undo.len(), 1, "撤销栈也不许被清");
+            /* 点一条（只改勾选） */
+            c.save_apply(SaveHit::Item(0));
+            assert_eq!(c.ops.len(), ops0.len(), "点条目不许动画布");
+            assert_eq!(c.sel, sel0);
+            assert_eq!(c.areas, areas0);
+            /* 再按一次 F1 = 关面板（toggle） */
+            c.toggle_save_panel();
+            assert!(!c.save_open, "再按 F1 要能收起来");
+            assert_eq!(c.ops.len(), ops0.len(), "关面板同样不许动 ops");
+            assert_eq!(c.sel, sel0, "关面板不许清选区");
+            assert_eq!(c.areas, areas0);
+            assert_eq!(session_save_picks(), vec![11], "关面板不丢勾选");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// AC-1：长截图进行中 F1 不开面板、也不破坏长截图态。
+    #[test]
+    fn panel_is_not_available_while_long_shot_is_running() {
+        let _g = pick_guard();
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            c.targets = targets_fixture();
+            c.long_on = true;
+            c.toggle_save_panel();
+            assert!(!c.save_open, "long_on 期间 F1 不许开面板（AC-1）");
+            assert!(c.long_on, "也不许顺手把长截图态关掉");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------------- AC-4 / AC-6：over_ui ---------------- */
+
+    #[test]
+    fn over_ui_covers_the_panel_and_the_badge_only() {
+        let _g = pick_guard();
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            c.targets = targets_fixture();
+            /* 面板开着：面板内的点算 UI，面板外不算 */
+            c.save_open = true;
+            c.save_layout();
+            let cx = c.save[0] + c.save[2] / 2;
+            let cy = c.save[1] + c.save[3] / 2;
+            assert!(c.over_ui(cx, cy), "面板必须算 UI（放大镜 / 指针 / 滚轮都靠它）");
+            assert!(!c.over_ui(0, 0), "面板外不该算 UI");
+            /* 关掉面板 + 一条都没勾 → 没有指示、也没有任何 over_ui 残留 */
+            c.close_save_panel();
+            c.render();
+            assert_eq!(c.save_badge, [0; 4], "没勾东西就不画指示（AC-6 的『未选不显示』）");
+            assert!(!c.over_ui(0, 0));
+            /* 勾上一条 → 指示出现、且指示那块算 UI */
+            c.save_open = true;
+            c.save_layout();
+            c.save_apply(SaveHit::Item(0));
+            c.close_save_panel();
+            c.render();
+            assert!(c.save_badge[2] > 0, "勾了东西关面板后必须看得见指示");
+            let bx = c.save_badge[0] + 4;
+            let by = c.save_badge[1] + 4;
+            assert!(c.over_ui(bx, by), "已选指示也要算 UI（放大镜不许盖它）");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------------- AC-5：长列表可达 ---------------- */
+
+    #[test]
+    fn a_long_list_scrolls_so_every_row_stays_reachable() {
+        let _g = pick_guard();
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            c.targets = SnipTargets {
+                boards: Vec::new(),
+                shelves: (1..=12)
+                    .map(|i| SnipShelf {
+                        id: 100 + i,
+                        kind: if i % 2 == 0 { "snap".into() } else { "group".into() },
+                        name: format!("分组 {i}"),
+                    })
+                    .collect(),
+            };
+            c.save_open = true;
+            c.save_layout();
+            let n = c.save_items().len();
+            assert_eq!(n, 12);
+            assert_eq!(save_fit_rows(c.save[3], n), SAVE_MAX_ROWS, "正常窗口一屏 8 行");
+            /* 没滚之前：第 0 行命中 Item(0)，最后一行（第 11 条）压根点不到 */
+            let r0 = save_row_rect(c.save, 0);
+            assert_eq!(c.save_hit(r0[0] + 4, r0[1] + 4), Some(SaveHit::Item(0)));
+            /* ---- 方向（DEF-2）----
+               `ticks` 的**正方向是向上滚**（`WM_MOUSEWHEEL` 的 delta 正 = 滚轮朝远离用户），
+               所以「向下滚」= ticks 为负 = 看**后面**的条目。QA 2026-12-16 实测过反的那一版：
+               向下滚不动、向上滚才往后翻。这一条钉死方向。 */
+            assert!(c.save_scroll_by(-1), "向下滚要能往后翻");
+            assert_eq!(c.save_scroll, 1, "一格 = 一行（向下）");
+            assert!(c.save_scroll_by(1), "向上滚要能往前翻");
+            assert_eq!(c.save_scroll, 0, "一格 = 一行（向上，回到第 0 行）");
+            assert!(!c.save_scroll_by(1), "已经在顶，再往上滚不动（不许滚成 -1）");
+            /* 滚到底 → 最后一条必须落进某个可见行（"全部可触达"，AC-5） */
+            assert!(c.save_scroll_by(-100), "往下滚到底");
+            assert_eq!(c.save_scroll, n - SAVE_MAX_ROWS, "滚到底就停（夹在 n - 一屏）");
+            let last = save_row_rect(c.save, SAVE_MAX_ROWS - 1);
+            assert_eq!(
+                c.save_hit(last[0] + 4, last[1] + 4),
+                Some(SaveHit::Item(n - 1)),
+                "滚到最后一屏时，最后一条必须点得到"
+            );
+            /* 已经到底：再往下滚不动了（不许滚成空白） */
+            assert!(!c.save_scroll_by(-1), "已经到底，不再动");
+            assert!(c.save_scroll_by(100), "往回滚要能滚");
+            assert_eq!(c.save_scroll, 0, "往回滚要能回到第一行");
+            /* 条目少的时候**不许**有多余滚动（AC-5 后半） */
+            c.targets = targets_fixture();
+            c.save_layout();
+            assert!(!c.save_scroll_by(-1), "3 条不该有滚动");
+            assert!(!c.save_scroll_by(1), "3 条不该有滚动（反方向也一样）");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// DEF-3：标题与分页提示**各占一块、不相交**（QA 实测过"1-8/12"压住"（多选）"那一版）。
+    #[test]
+    fn title_and_pager_never_share_the_same_rect() {
+        for (w, h) in [(2560, 1400), (1400, 900), (640, 480)] {
+            for n in [0usize, 1, 8, 9, 12, 100, 1200] {
+                let p = save_panel_rect(w, h, n);
+                /* 不分页：分页矩形必须是全 0（不画），标题独占整行 */
+                let (tr0, pr0) = save_title_rects(p, n, false);
+                assert_eq!(pr0, [0; 4], "不分页就不该有分页矩形（n={n}）");
+                assert_eq!(tr0[2], (p[2] - SAVE_PAD * 2).max(1), "不分页时标题吃满整行");
+                /* 分页：两块不相交、都在面板内 */
+                let (tr, pr) = save_title_rects(p, n, true);
+                assert!(
+                    tr[2] > 0 && pr[2] > 0,
+                    "标题 / 分页都要有宽（n={n}，{tr:?} {pr:?}）"
+                );
+                assert!(
+                    tr[0] + tr[2] <= pr[0],
+                    "标题 {tr:?} 与分页 {pr:?} 重叠了（n={n}）—— 这就是 DEF-3 的原样"
+                );
+                assert!(
+                    tr[0] >= p[0] && pr[0] + pr[2] <= p[0] + p[2],
+                    "标题 / 分页跑出了面板（n={n}，panel={p:?}）"
+                );
+                assert_eq!(tr[1], pr[1], "两块在同一行（标题行）");
+                /* 分页那一块要放得下 `12-19/1200` 这种最长串：至少位数×7 宽 */
+                let need = save_pager_w(n).min((p[2] - SAVE_PAD * 2).max(1) * 45 / 100);
+                assert!(
+                    pr[2] >= need.max(1),
+                    "分页矩形 {pr:?} 放不下 {n} 的分页串（要 {need}px）"
+                );
+            }
+        }
+    }
+
+    /* ---------------- AC-7：只有 UI，不进导出的 PNG ---------------- */
+
+    #[test]
+    fn panel_and_badge_never_enter_the_exported_pixels() {
+        let _g = pick_guard();
+        unsafe {
+            /* 同一份底图 + 同一笔标注，跑两遍：一遍开过面板、一遍没有。
+               `deliver_from` 出图读的是 `fill_base() + draw_ops()`（从 `base` 重算），
+               所以两遍的 `bits` 必须**逐像素一致** —— 面板 / 指示一个像素都不许漏进去。 */
+            let mk = || {
+                let (mut c, bmp) = mk_ctx(320, 240, Palette::dark());
+                for (i, p) in c.base.chunks_exact_mut(4).enumerate() {
+                    p[0] = (i % 251) as u8;
+                    p[1] = (i % 199) as u8;
+                    p[2] = (i % 173) as u8;
+                    p[3] = 255;
+                }
+                c.dim = c.base.clone();
+                c.sel = Some([20, 20, 200, 140]);
+                c.areas = vec![[20, 20, 200, 140]];
+                c.ops = vec![a_rect_op()];
+                (c, bmp)
+            };
+            /* ① 基准：没碰过面板 */
+            let (mut a, bmpa) = mk();
+            let base0 = a.base.clone();
+            let ops0 = a.ops.clone();
+            a.render();
+            a.fill_base();
+            a.draw_ops();
+            /* ② 开过面板、勾过、关掉（指示还在屏上） */
+            let (mut b, bmpb) = mk();
+            b.targets = targets_fixture();
+            b.save_open = true;
+            b.save_layout();
+            b.render();
+            b.save_apply(SaveHit::Item(0));
+            b.close_save_panel();
+            b.render();
+            assert!(b.save_badge[2] > 0, "前提：这一遍屏上确实有已选指示");
+            assert_eq!(b.base, base0, "面板 / 指示不许写进 base（AC-7）");
+            /* `Op` 不实现 `Debug`：用 `assert!` 走 `PartialEq` 判等（别为测试去改产品类型的 derive） */
+            assert!(b.ops == ops0, "面板 / 指示不许写进 ops（AC-7）");
+            b.fill_base();
+            b.draw_ops();
+            for y in 0..240 {
+                for x in 0..320 {
+                    assert_eq!(
+                        px_at(&a, x, y),
+                        px_at(&b, x, y),
+                        "({x},{y}) 的像素被覆盖层 UI 污染了 —— 导出的图会带上它"
+                    );
+                }
+            }
+            DeleteDC(a.mem);
+            DeleteObject(bmpa);
+            DeleteDC(b.mem);
+            DeleteObject(bmpb);
+        }
+    }
+
+    /* ---------------- AC-12：重新截图能力不丢 ---------------- */
+
+    #[test]
+    fn the_restart_button_clears_marks_and_keeps_the_session_picks() {
+        let _g = pick_guard();
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            c.targets = targets_fixture();
+            c.sel = Some([100, 100, 400, 300]);
+            c.areas = vec![[100, 100, 400, 300]];
+            c.ops = vec![a_rect_op()];
+            c.save_open = true;
+            c.save_layout();
+            c.save_apply(SaveHit::Item(0)); /* 先勾一条 */
+            assert_eq!(session_save_picks(), vec![11]);
+            /* 点面板里的「重新截图（清空标注）」= 原来那记 F1 的能力 */
+            c.save_apply(SaveHit::Restart);
+            assert!(c.ops.is_empty(), "重新截图要清空标注");
+            assert!(c.sel.is_none(), "选区也要清掉（回到框选态）");
+            assert!(c.areas.is_empty());
+            assert!(!c.save_open, "按钮点完面板要收起");
+            assert!(!c.long_on, "长截图态也要退掉");
+            assert_eq!(
+                session_save_picks(),
+                vec![11],
+                "重新截图**不清**会话勾选（它属于会话记忆）"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------------- AC-13：面板文案与实现同步 ---------------- */
+
+    #[test]
+    fn keys_panel_f1_row_describes_the_save_panel_not_restart() {
+        let f1: Vec<_> = KEYS_ROWS
+            .iter()
+            .filter(|(keys, _, _)| keys.contains(&"F1"))
+            .collect();
+        assert_eq!(f1.len(), 1, "F1 只能占一行");
+        assert!(
+            f1[0].1.contains("保存到分组"),
+            "F1 那行的动作必须是『保存到分组 / 快照』：{:?}",
+            f1[0].1
+        );
+        assert!(
+            !f1[0].1.contains("重新截图"),
+            "F1 已经不是『重新截图』了（AM-0016）"
+        );
+        assert!(
+            f1[0].2.contains("Shift+F1"),
+            "次级说明要写明 Shift+F1 同效（AC-1）"
+        );
     }
 }

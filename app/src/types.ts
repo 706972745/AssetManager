@@ -410,9 +410,21 @@ export interface SnipTarget {
   label: string;
 }
 
-/** `am_deliver_targets` 的返回：**只有板**（库列表随 `library` 去向一起删除） */
+/** 「保存到分组 / 快照」面板的一项（AM-0016）：只会是 `group` / `snap` */
+export interface SnipShelf {
+  /** `shelves.id` */
+  id: number;
+  /** `group` / `snap`（后端口径；tag / rule 不会出现在这里） */
+  kind: string;
+  name: string;
+}
+
+/** `am_deliver_targets` 的返回：板候选 + （AM-0016）保存面板要列的 group/snap 快照
+ *  （库列表随 `library` 去向一起删除） */
 export interface DeliverTargets {
   boards: SnipTarget[];
+  /** AM-0016：原生覆盖层「保存到分组 / 快照」面板用的 shelf 快照（贴图窗用不到） */
+  shelves: SnipShelf[];
 }
 
 /** `am_board_mount` 的返回（贴图窗 → 板） */
