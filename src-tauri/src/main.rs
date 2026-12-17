@@ -10802,9 +10802,43 @@ async fn am_snip_finish(
                 }
                 e
             })?;
+            /* AM-0028（owner 2026-12-17）：Ctrl+C 除复制到剪贴板外，也把这张截图存进
+               **软件回收站**（同「贴图」落点：先落截图目录 → `trash_png` 收进回收站），
+               不再只是复制完就什么都不留；想找回 / 另存就从回收站还原。
+               剪贴板写成功之后才做；存回收站失败**不反悔**（复制已经成功，照样关窗），
+               只记日志、文件留在截图目录不丢（`trash_png` 同口径）。 */
+            {
+                let dir = shot_dir();
+                match std::fs::create_dir_all(&dir) {
+                    Ok(_) => {
+                        let raw = shot_target(&dir, &today_day());
+                        match std::fs::write(&raw, &bytes) {
+                            Ok(_) => {
+                                let _ = trash_png(&app, &raw);
+                            }
+                            Err(e) => {
+                                if let Some(d) = LOG_DIR.get() {
+                                    log_runtime(
+                                        d,
+                                        &format!(
+                                            "snip copy->trash FAIL 写截图失败 {}：{e}",
+                                            raw.display()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(d) = LOG_DIR.get() {
+                            log_runtime(d, &format!("snip copy->trash FAIL 建不了截图目录：{e}"));
+                        }
+                    }
+                }
+            }
             close_snip();
-            /* 复制是**没有痕迹**的动作：截完窗一关、剪贴板里有什么用户看不见，
-               很容易以为"什么都没发生"。给主窗一个事件，让它弹一句「已复制」。 */
+            /* 复制后窗一关、剪贴板里有什么用户看不见，容易以为"什么都没发生"；
+               给主窗一个事件，让它弹一句「已复制」。 */
             let _ = app.emit("shot://copied", ());
             Ok(None)
         }

@@ -120,6 +120,22 @@ pub fn png_of_raw(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// PNG 字节 → `(w, h, RGBA)`（AM-0027：截图历史回放的整屏帧）。
+///
+/// 为什么放这里：`src-tauri` 没有 `image` 依赖（它一直只经 `am_core::screen` 用图），
+/// 而历史帧的编解码必须与 `png_of_raw` 走同一套 `image` 版本，否则"写进去读不回来"。
+/// **永不 panic**：坏字节 → `Err`（调用方跳过这条记录）。
+pub fn png_decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .map_err(|e| format!("解码 PNG 失败：{e}"))?;
+    let rgba = img.into_rgba8(); // 8bit RGBA（非 RGBA 的源图由 image 内部转）
+    let (w, h) = (rgba.width(), rgba.height());
+    if w == 0 || h == 0 {
+        return Err("解码出来的图是空的".into());
+    }
+    Ok((w, h, rgba.into_raw()))
+}
+
 /// 把虚拟桌面整块抓下来
 pub fn capture_virtual() -> Result<Shot, String> {
     imp::capture_virtual()
@@ -371,4 +387,26 @@ mod stamp {
 /// 只读文件头拿宽高（不解码像素）
 pub fn dims(p: &std::path::Path) -> (u32, u32) {
     image::image_dimensions(p).unwrap_or((0, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AM-0027：`png_of_raw` → `png_decode_rgba` 往返：尺寸与像素逐字节一致；
+    /// 坏字节 / 空字节 → `Err`、不 panic（截图历史遇到坏帧只丢那一条）。
+    #[test]
+    fn png_decode_roundtrip_matches_png_of_raw() {
+        /* 3×2 的 RGBA，每像素都不一样（alpha 恒 255） */
+        let mut rgba = Vec::new();
+        for i in 0u8..6 {
+            rgba.extend_from_slice(&[i.wrapping_mul(30), 255 - i * 10, i * 7 + 3, 255]);
+        }
+        let png = png_of_raw(&rgba, 3, 2).expect("编码 PNG 必须成功");
+        let (w, h, back) = png_decode_rgba(&png).expect("解码 PNG 必须成功");
+        assert_eq!((w, h), (3, 2), "尺寸必须原样往返");
+        assert_eq!(back, rgba, "像素必须逐字节往返（PNG 是无损的）");
+        assert!(png_decode_rgba(b"not a png").is_err(), "坏字节必须 Err、不 panic");
+        assert!(png_decode_rgba(&[]).is_err(), "空字节必须 Err、不 panic");
+    }
 }

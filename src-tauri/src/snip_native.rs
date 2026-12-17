@@ -3186,28 +3186,27 @@ struct Ctx {
     sel: Option<[i32; 4]>,
     sel0: [i32; 4],
     /// 多框选（0.4.24）：已确认的选区块集合。在已有块**外面**再拖 = 追加一块，
-    /// 右键 = 移除当前块；交付取所有块的**并集**（块内不透明、块间透明）。
-    /// 单块时行为与老版本完全一致。
+    /// **右键 = 取消整次框选**（AM-0027：不再逐块移除；无选区再按 = 退出会话）；
+    /// 交付取所有块的**并集**（块内不透明、块间透明）。单块时行为与老版本完全一致。
     areas: Vec<[i32; 4]>,
-    /// **框选遮罩的历史**（0.7.0，owner：`, / .` 回溯截图历史）。
-    ///
-    /// 存的是"每次提交改选区手势之后的 `(areas, sel)`"，`mask_at` 是当前所在的那一帧。
-    /// 为什么只记遮罩、不记 `ops`：这两个键的语义是"让用户重新框选范围"——
-    /// 标注是**画在遮罩之上**的，回退遮罩时留着更符合直觉（重新框好范围，
-    /// 之前画的箭头还在，不用重画）。
-    mask_hist: Vec<(Vec<[i32; 4]>, Option<[i32; 4]>)>,
-    /// 当前停在 `mask_hist` 的哪一帧（`.len()-1` = 最新；**`== len` = "当前/未框选"**）
-    mask_at: usize,
-    /// `,` / `.` 能不能从最新一帧再往前走到"当前（未框选）"：
-    /// 只在**本会话开局就从持久历史载入过帧**时为 true；任何时候 `mask_push` 压了新帧就置 false
-    /// （= 会话内的 40 帧栈语义与改前逐字相同：到最新帧再按 `.` 仍提示"已经是最新"）。
-    mask_tail_live: bool,
-    /// **当前显示的 `areas` / `sel` 是不是从 `mask_hist` 翻出来的**（AM081-537）：
-    /// `mask_step` 翻到历史帧置 true，`mask_push`（本次手势确认了选区）置 false。
-    ///
-    /// 为什么不拿 `mask_at < mask_hist.len()` 当判据：`mask_push` 之后 `mask_at == len - 1`
-    /// 同样满足 `< len` —— 用它去清 `areas` 会把会话内的多框选（框外再拖 = 追加一块）清掉。
-    mask_replayed: bool,
+    /// **截图历史**（AM-0027）：每条 = 该次**成功交付**的整屏冻结画面 + 它的
+    /// `areas`/`sel` + 帧几何。只在开局从 `<data_dir>/snip_history/index.json` 读一次
+    /// **元数据**（不读任何帧图）；画面在 `,`/`.` 切到那一条时才解码（AC-27-20）。
+    hist: Vec<HistRec>,
+    /// 游标：`0..hist.len()` = 正在回放第几条；**`== hist.len()` = live（当前整屏帧）**。
+    hist_at: usize,
+    /// 历史目录（开局从 `DATA_DIR` 取一次）。`None` = 历史功能整体降级（读空写丢）。
+    /// **单测直接写这个字段注入临时目录**（不动 `OnceLock`）。
+    hist_dir: Option<PathBuf>,
+    /// **本会话开局的冻结帧**（`run` 的 `shot.rgba` 副本，RGBA 原始像素）。
+    /// 用途：① 回到 live 时把底图换回来（不重新抓屏 —— 桌面可能已经变了）；
+    /// ② 在 live 帧上交付时，被编码进历史的就是它。
+    live: Frame,
+    /// 正在回放的记录帧；`None` = 当前显示的就是 live。`Some` 时它才是"当前帧"。
+    replay: Option<Frame>,
+    /// 当前 `areas`/`sel` 是不是从历史记录翻出来的（AM081-537 判据）：
+    /// `hist_step` 翻到记录置 true，手势确认（`sync_areas_on_up`）置 false。
+    frame_replayed: bool,
     /// `Tab` 检测模式的第二档：true = 检测**界面元素**（子控件），false = 检测**窗口**。
     /// 判据落在 `pick_window_hwnd_ex`：窗口档取 `GA_ROOT`，元素档从根窗口逐层往下钻。
     detect_elem: bool,
@@ -5712,8 +5711,9 @@ enum TextDbl {
 /// · `F` 形状填充 → `WM_KEYDOWN 0x46`
 /// · `F1` / `Shift+F1` 保存到分组 / 快照（多选面板）→ `WM_KEYDOWN 0x70` → `Ctx::toggle_save_panel`
 ///   （AM-0016：原来的「F1 = 重新截图（清空标注）」挪进面板里的按钮，AC-1 / AC-12）
-/// · 右键移除当前块 → `WM_RBUTTONDOWN` / `WM_RBUTTONUP`（0.6.18 起**落地在抬起**，
-///   见 `mouse_hook` 那一节：按下就落地会把抬起漏给底下窗口）→ `Ctx::right_click_rollback`
+/// · 右键 = 取消整次框选（无选区再按 = 退出）→ `WM_RBUTTONUP` / `WM_APP_RCLICK`
+///   （0.6.18 起**落地在抬起**，见 `mouse_hook` 那一节：按下就落地会把抬起漏给底下窗口）
+///   → `Ctx::right_click_rollback`
 /// · `A`（文字工具）描边/填充 → `WM_KEYDOWN 0x41 if !ctrl && tool == Text`
 /// · `Ctrl+R` 旋转 → `WM_KEYDOWN 0x52 if ctrl` → `Ctx::rotate_enter`
 /// · `Del` 删除选中元素 → `WM_KEYDOWN 0x2E` → `Ctx::delete_edit_op`
@@ -5732,7 +5732,7 @@ const KEYS_ROWS: [(&[&str], &str, &str); 15] = [
     /* AM-0016：F1 换成「保存到分组 / 快照」多选面板（Shift+F1 同效）——
        **不再**是"重新截图"（那块能力挪进面板里的按钮，见 `draw_save_panel`）。 */
     (&["F1"], "保存到分组 / 快照（多选）", "Shift+F1 同效"),
-    (&["右键"], "移除当前块（没选区就取消）", "还有块就接着调"),
+    (&["右键"], "取消框选 · 无选区再按退出", "标注编辑中先收笔"),
     (&["A"], "描边字 / 填充字", "只在文字工具下"),
     (&["Ctrl", "R"], "旋转选中的文本框", "拖动调角度 · Esc 取消"),
     (&["Del"], "删除选中的元素", "Ctrl+Z 可撤销"),
@@ -5745,35 +5745,49 @@ const KEYS_ROWS: [(&[&str], &str, &str); 15] = [
        （`bar_label("pin")` = 「贴图 Ctrl+P · 中键」）。 */
     (&["O"], "显示 / 隐藏鼠标指针", "默认隐藏"),
     /* 0.7.0 三条：历史回溯 / 检测档 / 指针微调（owner 2026-12-11） */
-    (&[",", "."], "回溯 / 前进框选历史", "回到上一次的框选"),
+    (&[",", "."], "回溯 / 前进截图记录", "回放旧画面的整屏帧"),
     (&["Tab"], "切换窗口 / 界面元素检测", "Shift+Tab 切拼接方向"),
     (&["W", "A", "S", "D"], "指针移动 1 像素", "有选区时"),
 ];
 
-/// 遮罩历史的深度上限（0.7.0）。40 帧足够翻回"这张图刚打开时"，
-/// 再多就是白占内存（一帧 = 几个矩形，其实很便宜，但栈长了翻起来没意义）。
-const MASK_HIST_MAX: usize = 40;
-
 /* ================================================================================
-   AM-0024 · 框选历史的**跨会话持久化**
+   AM-0027 · 截图历史 = **整屏帧记录**（整屏 PNG + areas/sel + 帧几何）
 
-   口径（owner 2026-12-17）：每次截图**最终选区记一条**，全局只留最近 `HIST_MAX`(10) 条，
-   满 10 挤掉最旧；`/`（`,` 与 `.`）在「已交付的历史帧」与「当前选区」之间回溯；
-   跨重启仍可回看；**不提供条数设置项**。
+   口径（owner 2026-12-17 16:33 + 主理人 Snipaste 2.11.3 实测）：
+   · 一条记录 = **该次成功交付时的整屏冻结画面**（原始像素，不含压暗 / 选区框 /
+     把手 / 工具条 / 提示条）+ 该次 `areas`/`sel` + 帧几何 `(w, h, ox, oy)`；
+   · **只收录成功交付**的截图（会话内拖动 / 调整的中间帧不再进 `,`/`.`）；
+   · ≤ `HIST_MAX`(10) 条，满 10 挤掉最旧**并删掉它的帧图**；**不可配置**；
+   · `,` / `.` 在「live 当前整屏帧」与「这 10 条记录」之间前后走，回放时**换整屏底图**。
 
-   存哪儿：`<data_dir>/snip_mask_history.json`（与 `ui-prefs.json` 同级）。
+   存哪儿：`<data_dir>/snip_history/`
+     · `index.json`   —— 元数据（≤10 条，只有数字与文件名，没有像素）
+     · `f000012.png`  —— 每帧一张整屏 PNG（2560×1600 约 2–3MB，10 条约 20–30MB）
    这一层是原生 GDI、拿不到 `AppState`，所以由 `main.rs` 启动时调一次 `set_data_dir`。
    没设 = 历史功能整体降级（读空、写丢），绝不影响截图主流程。
 
-   纪律：**任何 IO 失败一律静默**（不 `?`、不 `unwrap`、不 panic、不阻断交付）。
+   纪律：**任何 IO 失败一律静默**（不 `?`、不 `unwrap`、不 panic、不阻断交付）；
+   **整屏编码 / 落盘一律在 `CTX` 锁外**（挂点在 `run()` 收尾，见 `take_hist_job`）；
+   开局**只读 `index.json`**，不碰任何帧图（AC-27-20）。
+
+   数据安全（data-safety D-01/02/07/08/11）：只写 `am_data_dir` 下本功能自有目录；
+   不碰素材库 / 用户库 / 回收站 / DB；清理只发生在**本目录内**、只删本功能自己产出的
+   `f*.png` / `*.tmp`；**旧 v1 `snip_mask_history.json` 不读不删不改名**（AC-27-12）。
    ================================================================================ */
 
-/// 持久历史的条数上限（固定 10，**不可配置**）。
+/// 截图历史条数上限（固定 10，**不可配置**；沿用 AM-0024 AC-3）。
 const HIST_MAX: usize = 10;
-/// 历史文件名（数据目录下，与 `ui-prefs.json` 同级同风格）。
-const HIST_FILE: &str = "snip_mask_history.json";
+/// 历史目录名（数据目录下的**本功能自有子目录**）。
+const HIST_DIR: &str = "snip_history";
+/// 索引文件名（只有元数据，没有像素）。
+const HIST_INDEX: &str = "index.json";
+/// 帧图文件名前缀（清理时只认这个形状 —— 见 `hist_frame_ok_name`）。
+const HIST_FRAME_PREFIX: &str = "f";
 /// 存档版本。读到别的版本当空历史（不猜、不迁移）。
-const HIST_VERSION: u32 = 1;
+const HIST_VERSION: u32 = 2;
+/// 帧几何的合法上限（防坏索引让我们按巨型尺寸分配内存）。
+const HIST_MAX_SIDE: i32 = 20_000;
+const HIST_MAX_PIXELS: i64 = 40_000_000;
 
 /// 数据目录（`main.rs` 启动时调一次）。**没设 = 历史功能整体降级**。
 static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -5783,31 +5797,113 @@ pub fn set_data_dir(p: PathBuf) {
     let _ = DATA_DIR.set(p);
 }
 
-/// 历史文件路径；`None` = `set_data_dir` 还没调过（功能降级）。
-fn hist_path() -> Option<PathBuf> {
-    DATA_DIR.get().map(|d| d.join(HIST_FILE))
+/// 历史目录；`None` = `set_data_dir` 还没调过（功能整体降级）。
+fn hist_dir() -> Option<PathBuf> {
+    DATA_DIR.get().map(|d| d.join(HIST_DIR))
 }
 
-/// 磁盘上的历史存档（`v` 是版本号，`frames` **旧 → 新**）。
+/// 磁盘索引（`<data>/snip_history/index.json`）。
 #[derive(serde::Serialize, serde::Deserialize, Default)]
-struct HistFile {
+struct HistIndex {
     #[serde(default)]
     v: u32,
+    /// 下一张帧图的序号（只增不减；文件名 `f{seq:06}.png`）
     #[serde(default)]
-    frames: Vec<HistFrame>,
+    next: u32,
+    /// **旧 → 新**，`len <= HIST_MAX`(10)
+    #[serde(default)]
+    frames: Vec<HistRec>,
 }
 
-/// 一帧 = 当时的 `(areas, sel)`（与 `Ctx.areas` / `Ctx.sel` 同一空间、同一口径）。
+/// 一条记录 = 整屏帧（`file` 指向的 PNG）+ 该次 `areas`/`sel` + 帧几何。
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
-struct HistFrame {
+struct HistRec {
     #[serde(default)]
     areas: Vec<[i32; 4]>,
     #[serde(default)]
     sel: Option<[i32; 4]>,
+    #[serde(default)]
+    w: i32,
+    #[serde(default)]
+    h: i32,
+    #[serde(default)]
+    ox: i32,
+    #[serde(default)]
+    oy: i32,
+    /// 帧图文件名（**只允许** `f<6+位数字>.png`，不许带路径 —— 见 `hist_frame_ok_name`）
+    #[serde(default)]
+    file: String,
+    /// 整屏 RGBA 的 FNV-1a 64（只用于"与最新一条画面全等就不重复记"）
+    #[serde(default)]
+    hash: u64,
 }
 
-/// 任一矩形必须完整落在本次快照内，且 `sel` 必须有（没有 `sel` 的帧对回放无意义）。
-fn frame_fits(fr: &(Vec<[i32; 4]>, Option<[i32; 4]>), w: i32, h: i32) -> bool {
+/// 一帧整屏画面（RGBA 原始像素：无压暗、无标注、alpha=255）。
+/// 会话开局那张冻结帧（`Ctx.live`）与回放帧（`Ctx.replay`）都用它。
+/// ⚠ 与 `LongGrab::Frame(..)`（长截图抓帧的枚举变体）无关，只是同名不同物。
+struct Frame {
+    w: i32,
+    h: i32,
+    rgba: Vec<u8>,
+}
+
+/// 一次成功交付要记的东西（**锁内只 `mem::take` 搬出来，编码与落盘在锁外**）。
+struct HistJob {
+    areas: Vec<[i32; 4]>,
+    sel: [i32; 4],
+    w: i32,
+    h: i32,
+    ox: i32,
+    oy: i32,
+    rgba: Vec<u8>,
+}
+
+fn hist_index_path(dir: &Path) -> PathBuf {
+    dir.join(HIST_INDEX)
+}
+
+fn hist_frame_name(seq: u32) -> String {
+    format!("{HIST_FRAME_PREFIX}{seq:06}.png")
+}
+
+/// **只认自家命名的帧图**：`f` + 至少 6 位纯数字 + `.png`。
+/// 这一条同时是"删文件白名单"（`hist_sweep` / 截断清理都只删它认的），
+/// 也是"索引里的 `file` 字段不许带路径"的闸门。
+fn hist_frame_ok_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(HIST_FRAME_PREFIX) else {
+        return false;
+    };
+    let Some(digits) = rest.strip_suffix(".png") else {
+        return false;
+    };
+    digits.len() >= 6 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// FNV-1a 64（只用于"与最新一条画面全等就不重复记"）。
+fn hist_hash(rgba: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in rgba {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// 一条记录**自己**是否自洽：几何在合法上限内、`sel` 合法、
+/// 所有 `areas` 落在 `0..w × 0..h` 内、`file` 是自家命名。
+/// ⚠ **不拿当前屏幕尺寸当判据**（记录自带 `w/h`）；"能不能在本屏显示"是
+/// `goto_record` 里"几何与本会话 live 帧全等"那一关的事。
+fn frame_fits(rec: &HistRec) -> bool {
+    let (w, h) = (rec.w, rec.h);
+    if w <= 0 || h <= 0 || w > HIST_MAX_SIDE || h > HIST_MAX_SIDE {
+        return false;
+    }
+    if (w as i64) * (h as i64) > HIST_MAX_PIXELS {
+        return false;
+    }
+    if !hist_frame_ok_name(&rec.file) {
+        return false;
+    }
     let ok = |r: &[i32; 4]| {
         r[2] > 0
             && r[3] > 0
@@ -5816,107 +5912,234 @@ fn frame_fits(fr: &(Vec<[i32; 4]>, Option<[i32; 4]>), w: i32, h: i32) -> bool {
             && r[0].saturating_add(r[2]) <= w
             && r[1].saturating_add(r[3]) <= h
     };
-    fr.1.map(|s| ok(&s)).unwrap_or(false) && fr.0.iter().all(ok)
+    rec.sel.map(|s| ok(&s)).unwrap_or(false) && rec.areas.iter().all(ok)
 }
 
-/// 从指定路径读历史（**单测注入路径用**）。
-///
-/// 永不 panic：缺失 / 坏 JSON / 权限 / 版本不符 → 空历史；越界帧被丢掉
-/// （跨分辨率/多显示器后旧帧可能不在本屏内：不裁剪、不重映射）。
-fn hist_load_at(p: &Path, w: i32, h: i32) -> Vec<(Vec<[i32; 4]>, Option<[i32; 4]>)> {
-    let Ok(s) = std::fs::read_to_string(p) else {
-        return Vec::new();
+/// 读索引（永不 panic）：缺失 / 坏 JSON / 版本不符 → 空索引。
+fn hist_read_index(dir: &Path) -> HistIndex {
+    let Ok(s) = std::fs::read_to_string(hist_index_path(dir)) else {
+        return HistIndex::default();
     };
-    let Ok(f) = serde_json::from_str::<HistFile>(&s) else {
-        return Vec::new();
+    let Ok(idx) = serde_json::from_str::<HistIndex>(&s) else {
+        return HistIndex::default();
     };
-    if f.v != HIST_VERSION {
-        return Vec::new();
+    if idx.v != HIST_VERSION {
+        return HistIndex::default();
     }
-    let mut out: Vec<(Vec<[i32; 4]>, Option<[i32; 4]>)> = f
+    idx
+}
+
+/// 写索引：`.tmp` + `rename` 原子替换。失败静默（返回 false）。
+fn hist_write_index(dir: &Path, idx: &HistIndex) -> bool {
+    let Ok(s) = serde_json::to_string(idx) else {
+        return false;
+    };
+    let p = hist_index_path(dir);
+    let tmp = p.with_extension("json.tmp");
+    if std::fs::write(&tmp, s).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, &p).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+/// 开局载入历史元数据（**只读 `index.json`，不碰任何帧图** → AC-27-20）。
+/// 坏条目（`frame_fits` 不通过）被丢掉；文件被手改成更多条时只留最新 10 条。
+fn hist_load_dir(dir: &Path) -> Vec<HistRec> {
+    let mut out: Vec<HistRec> = hist_read_index(dir)
         .frames
         .into_iter()
-        .map(|fr| (fr.areas, fr.sel))
-        .filter(|fr| frame_fits(fr, w, h))
+        .filter(frame_fits)
         .collect();
     let n = out.len();
     if n > HIST_MAX {
-        out.drain(..n - HIST_MAX); // 文件被手改成更多 → 只留最新 10 条
+        out.drain(..n - HIST_MAX);
     }
     out
 }
 
-/// 会话启动时载入持久历史（≤ `HIST_MAX` 条，旧 → 新）。
-fn hist_load(w: i32, h: i32) -> Vec<(Vec<[i32; 4]>, Option<[i32; 4]>)> {
-    let Some(p) = hist_path() else {
+/// 生产开局入口（路径取 `DATA_DIR`；没设 = 降级成 0 条）。
+fn hist_load() -> Vec<HistRec> {
+    let Some(dir) = hist_dir() else {
         return Vec::new();
     };
-    hist_load_at(&p, w, h)
+    hist_load_dir(&dir)
 }
 
-/// 把帧写进指定路径（**单测注入路径用**）。`.tmp` + `rename` 原子替换；失败静默。
-fn hist_save_at(p: &Path, frames: &[(Vec<[i32; 4]>, Option<[i32; 4]>)]) {
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
+/// 读 + 解码一条记录的整屏帧。任何一步失败 → `None`（调用方跳过这条记录）。
+fn hist_load_frame(dir: &Path, rec: &HistRec) -> Option<Frame> {
+    if !frame_fits(rec) {
+        return None;
     }
-    let body = HistFile {
-        v: HIST_VERSION,
-        frames: frames
-            .iter()
-            .map(|(a, s)| HistFrame {
-                areas: a.clone(),
-                sel: *s,
-            })
-            .collect(),
-    };
-    let Ok(s) = serde_json::to_string(&body) else {
+    let bytes = std::fs::read(dir.join(&rec.file)).ok()?;
+    let (w, h, rgba) = screen::png_decode_rgba(&bytes).ok()?;
+    /* 索引与图不符 → 当坏记录（不信任任何一个） */
+    if w as i32 != rec.w || h as i32 != rec.h {
+        return None;
+    }
+    if rgba.len() < (rec.w as usize) * (rec.h as usize) * 4 {
+        return None;
+    }
+    Some(Frame {
+        w: rec.w,
+        h: rec.h,
+        rgba,
+    })
+}
+
+/// 清孤儿：**本目录内**、自家命名形状、且不在索引里的文件（含 `*.tmp`）。
+/// 只删本功能自己产出的东西（D-07/D-08）；失败静默。
+fn hist_sweep(dir: &Path, idx: &HistIndex) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    let tmp = p.with_extension("json.tmp");
-    if std::fs::write(&tmp, s).is_ok() {
-        let _ = std::fs::rename(&tmp, p);
+    let keep: Vec<&str> = idx.frames.iter().map(|f| f.file.as_str()).collect();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(e.path());
+            continue;
+        }
+        if !hist_frame_ok_name(&name) {
+            continue;
+        }
+        if keep.iter().any(|k| *k == name) {
+            continue;
+        }
+        let _ = std::fs::remove_file(e.path());
     }
 }
 
-/// **交付成功**时记一条（会话收尾）：去重 → 追加 → 截断到 10 → 落盘（整文件很小，读改写）。
-///
-/// `path` 由调用方给（单测注入）；生产走 `hist_record`。`sel` 为 `None` 不记。
-fn hist_record_at(p: &Path, areas: &[[i32; 4]], sel: Option<[i32; 4]>) {
-    let Some(sel) = sel else { return }; // 没框选（整屏交付）不占历史
-    /* 归一：`deliver_from` 会把 `sel` 补进 `areas`，这里做同一件事 ——
-       否则"回放帧再交付"会与存的那条不相等而重复记。 */
-    let mut a: Vec<[i32; 4]> = areas.to_vec();
-    if !a.contains(&sel) {
-        a.push(sel);
+/// 记一条（**锁外**、会话收尾时调一次）。
+/// 写序：① 编码 → 写帧图；② 写索引（截断到 10）；③ **索引写成功后**才删被挤掉的旧帧图。
+/// 任何一步失败 → 静默返回 false，绝不 panic、绝不阻断交付。
+fn hist_commit_dir(dir: &Path, job: HistJob) -> bool {
+    if job.sel[2] <= 0 || job.sel[3] <= 0 {
+        return false;
     }
-    /* 读现有（不按 w/h 过滤：那是"能不能在本屏回放"的事，与"记不记"无关） */
-    let mut cur: Vec<(Vec<[i32; 4]>, Option<[i32; 4]>)> = std::fs::read_to_string(p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<HistFile>(&s).ok())
-        .filter(|f| f.v == HIST_VERSION)
-        .map(|f| f.frames.into_iter().map(|fr| (fr.areas, fr.sel)).collect())
-        .unwrap_or_default();
-    cur.retain(|(_, s)| s.is_some()); // 防御：文件里不该有 sel=None
-    /* 与最新一条**全等**（areas 与 sel 都比）→ 不重复记（AC-2 / AC-6） */
-    if cur
-        .last()
-        .map(|(x, y)| *x == a && *y == Some(sel))
-        .unwrap_or(false)
-    {
-        return;
+    let need = (job.w as usize)
+        .saturating_mul(job.h as usize)
+        .saturating_mul(4);
+    if job.w <= 0 || job.h <= 0 || job.rgba.len() < need {
+        return false;
     }
-    cur.push((a, Some(sel)));
-    let n = cur.len();
+    let _ = std::fs::create_dir_all(dir);
+
+    /* ① 读现有索引（坏 / 缺 / 版本不符 → 当空；顺手把坏条目清掉 = 自愈） */
+    let mut idx = hist_read_index(dir);
+    idx.frames.retain(|r| frame_fits(r));
+    let n = idx.frames.len();
     if n > HIST_MAX {
-        cur.drain(..n - HIST_MAX);
+        idx.frames.drain(..n - HIST_MAX);
     }
-    hist_save_at(p, &cur);
+
+    /* ② 去重：与**最新一条**「画面（hash + 尺寸）+ areas + sel」全等 → 不重复记 */
+    let hash = hist_hash(&job.rgba);
+    if let Some(last) = idx.frames.last() {
+        if last.hash == hash
+            && last.w == job.w
+            && last.h == job.h
+            && last.areas == job.areas
+            && last.sel == Some(job.sel)
+        {
+            return true;
+        }
+    }
+
+    /* ③ 编码 + 落帧图（**先写图、再写索引**：宁可留孤儿图，也不要索引指向不存在的文件） */
+    let Ok(png) = screen::png_of_raw(&job.rgba, job.w as u32, job.h as u32) else {
+        return false;
+    };
+    let mut seq = idx.next.max(1);
+    while dir.join(hist_frame_name(seq)).exists() {
+        seq = seq.saturating_add(1);
+    }
+    let name = hist_frame_name(seq);
+    let fpath = dir.join(&name);
+    let ftmp = fpath.with_extension("png.tmp");
+    if std::fs::write(&ftmp, &png).is_err() {
+        let _ = std::fs::remove_file(&ftmp);
+        return false;
+    }
+    if std::fs::rename(&ftmp, &fpath).is_err() {
+        let _ = std::fs::remove_file(&ftmp);
+        return false;
+    }
+
+    /* ④ 追加 + 截断到 10 + 写索引 */
+    idx.v = HIST_VERSION;
+    idx.next = seq.saturating_add(1);
+    idx.frames.push(HistRec {
+        areas: job.areas,
+        sel: Some(job.sel),
+        w: job.w,
+        h: job.h,
+        ox: job.ox,
+        oy: job.oy,
+        file: name,
+        hash,
+    });
+    let n = idx.frames.len();
+    let dropped: Vec<HistRec> = if n > HIST_MAX {
+        idx.frames.drain(..n - HIST_MAX).collect()
+    } else {
+        Vec::new()
+    };
+    if !hist_write_index(dir, &idx) {
+        /* 索引写不进去（只读 / 满盘）→ 刚写的帧图成孤儿，交给下次成功提交时 `hist_sweep` 扫掉 */
+        return false;
+    }
+
+    /* ⑤ **索引已落地**，这时删旧图才不会让索引指向已删文件 */
+    for r in &dropped {
+        if hist_frame_ok_name(&r.file) {
+            let _ = std::fs::remove_file(dir.join(&r.file));
+        }
+    }
+    hist_sweep(dir, &idx);
+    true
 }
 
-/// 交付成功后把本次最终选区记进持久历史（生产入口，路径取 `DATA_DIR`）。
-fn hist_record(areas: &[[i32; 4]], sel: Option<[i32; 4]>) {
-    let Some(p) = hist_path() else { return };
-    hist_record_at(&p, areas, sel);
+/// 生产入口（路径取 `DATA_DIR`）。**只在 `run()` 收尾、锁外调一次**。
+fn hist_commit(job: HistJob) {
+    let Some(dir) = hist_dir() else {
+        return;
+    };
+    hist_commit_dir(&dir, job);
+}
+
+/// 由 RGBA 生成 `base`（BGRA、alpha=255）与 `dim`（45%）—— 与 `run` 开局那一段、
+/// `adopt_shot` 里那一段**同一套算法**（三处各写一份的话，"回放之后画面比 live 亮/暗一档"
+/// 这种 bug 会永远查不出来；等差的 `/ 100` 也与那两处逐字节一致）。
+/// 换帧（`Ctx::install_current_frame`）靠它把当前帧贴成底图。
+fn base_dim_of(rgba: &[u8], w: i32, h: i32) -> Option<(Vec<u8>, Vec<u8>)> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let n = (w as usize).checked_mul(h as usize)?;
+    let need = n.checked_mul(4)?;
+    if rgba.len() < need {
+        return None;
+    }
+    let mut base = vec![0u8; n * 4];
+    for i in 0..n {
+        let o = i * 4;
+        base[o] = rgba[o + 2];
+        base[o + 1] = rgba[o + 1];
+        base[o + 2] = rgba[o];
+        base[o + 3] = 255;
+    }
+    let mut dim = base.clone();
+    for p in dim.chunks_exact_mut(4) {
+        p[0] = ((p[0] as u32 * 45) / 100) as u8;
+        p[1] = ((p[1] as u32 * 45) / 100) as u8;
+        p[2] = ((p[2] as u32 * 45) / 100) as u8;
+    }
+    Some((base, dim))
 }
 
 /// 快捷键面板的总高（`draw_keys` 与单测共用的**唯一公式**）
@@ -7713,6 +7936,9 @@ impl Ctx {
         self.sel = None;
         self.sel0 = [0; 4];
         self.areas.clear();
+        /* AM-0027：「重来一次」= 回到 live（回放帧与游标一并复位） */
+        self.replay = None;
+        self.hist_at = self.hist.len();
         self.ops.clear();
         self.redo.clear();
         self.el_undo.clear();
@@ -7860,173 +8086,398 @@ impl Ctx {
         self.long_rect = [0; 4];
         /* 模糊 / 马赛克的取样源就是 `base` —— 换掉它之后，旧的 `preview` 已经无意义 */
         self.preview = None;
+        /* AM-0027：换底图之后「本会话的 live 帧」也要跟着换 —— 否则回放帧交付 /
+           回到 live 记的还是开局那张旧像素，画面与选区已经对不上了。 */
+        self.live = Frame {
+            w: nw,
+            h: nh,
+            rgba: shot.rgba.to_vec(),
+        };
         true
     }
 
-    /// **右键 / Esc 的最后一档：一次退到底**（AM-0007 · R3）。
+    /// **右键 ④ / Esc 的最后一档：一次退到底**（AM-0007 · R3；AM-0027 起只剩这两条路）。
     ///
-    /// owner：「右键取消后就和正常取消截图一样直接取消（而不是取消当前截图，
-    /// 然后之前截图还可以调整，用户只需要取消一次）」。
+    /// owner：「右键取消后就和正常取消截图一样直接取消，而不是取消当前截图、
+    /// 然后之前截图还可以调整，用户只需要取消一次」。
     /// 所以这里**不删块、不留中间态** —— 直接写 `done = cancel`，会话结束。
-    /// 旧行为（右键 = 移除当前块、其余块留着继续调）按 owner 指示作废。
     ///
-    /// ⚠ **R11-1 起这一档只剩两个入口**：Esc 的最后一档、以及**右键在没有选区时**
-    /// （见 `right_click_rollback`）。有选区时右键走的是"移除当前块"。
+    /// ⚠ **AM-0027 起这一档只剩两个入口**：Esc 的最后一档、以及**右键在没有选区时**
+    /// （见 `right_click_rollback` 的 ④）。有选区时右键走的是 ③「取消整次框选」。
     fn cancel_session(&mut self) {
         self.done = Some(Done::cancel());
     }
 
     /* ================================================================================
-       R11-1 · 右键 = **移除当前块**（恢复 0.6.8 语义）
+       AM-0027 · 右键 = **两段式**（覆盖 AM-0007 R3 与 R11-1 的"移除当前块"）
 
-       owner 原话：「右键回退不对，要和老版本 0.6.8 版本一样的」。
+       owner 原话（2026-12-17 16:33）：「f1 后拖动框选，右键应该是取消框选，在右键才是
+       取消截图」。主理人 Snipaste 2.11.3 实测：拖框后右键 #1 只取消框选（覆盖层还在、
+       画面不动），#2 才退出；回放态 #1 仍停在旧画面整屏。
 
-       0.6.8 的 `WM_RBUTTONDOWN` 分支（`git show v0.6.8:src-tauri/src/snip_native.rs`）
-       **逐句照抄**，不自己发明：
+       四档**优先级**（下面的顺序就是优先级，不许换）：
+       ① 标注 / 元素手势进行中 → 先结束这一笔（AM-0007 既有语义，**不碰选区**）
+       ② 最上层浮层开着 → 只收那一层（与 Esc 同序、但**只退一层不越级**）
+       ③ 有选区（`sel` 或 `areas` 任一）→ **取消整次框选**：清选区 + 标注 + 浮层 + 手势，
+          **会话 / 当前画面（live 或回放帧）/ `hist_at` 一律不动**
+       ④ 都没有 → `cancel_session()`（与 Esc 最后一档一致）
 
-       ```text
-       if c.sel.is_some() {
-           if let Some(cur) = c.sel {
-               c.areas.retain(|&a| a != cur);            // ① 移除当前块
-               let rest = c.areas.clone();
-               c.ops.retain(|op| rest.iter().any(|&a| overlap4(a, op.bbox()))); // ②
-               c.redo.clear();                            // ③
-           }
-           if c.areas.is_empty() { c.done = cancel; return; }  // ④
-           c.sel = c.areas.last().copied();              // ⑤ 工具条不许闪掉
-           c.open = None; c.tray_hover = None; c.palette = false; c.hover_due = None;
-           c.render();
-       } else {
-           c.done = cancel;                              // ⑥ 没选区 = 一次退到底
-       }
-       ```
-
-       **② 的判据是"包围盒与还剩下的块有交叠"，不是"每个采样点都在选区里"** ——
-       一笔横跨两块的长线整体都在场，删掉一块时它必须留下（否则用户看到的是
-       "明明只删了一块，另一块里的半截线也没了"）。这是本轮最容易写错的一条。
-
-       **① 的块与"当前块"用同一个矩形**：`sel` 就是 `areas` 里的活动块，
-       `retain(|&a| a != cur)` 删掉的正是它。
+       `cancel_session` 只剩两个入口：Esc 的最后一档、这里的 ④。
+       `editor != 0`（文字输入框开着）的守卫在 `right_click_cancel` 里，原样保留；
+       `long_on` 的屏蔽在 `WM_APP_RCLICK` 里，原样保留；抬起唯一落地（0.6.18）不变。
        ================================================================================ */
 
-    /// 右键：0.6.8 语义的「移除当前块、其余块留着继续调」。
-    ///
-    /// 返回 `true` = 会话还在继续（调用方需要重算指针）。
+    /// 右键（**唯一落地口**是 `right_click_cancel`）。四档优先级见上面的横幅。
+    /// 返回 `true` = 会话还在继续（调用方要重算指针形状）。
     fn right_click_rollback(&mut self) -> bool {
-        let Some(cur) = self.sel else {
-            /* ⑥ 没有选区 = 一次退到底（与 Esc 同一档） */
-            self.cancel_session();
+        /* ---- ① 标注 / 元素手势进行中：先结束它（不碰选区） ---- */
+        match self.drag {
+            Drag::Draw => {
+                let (a, b) = (self.anchor, self.cur);
+                let pts = self.pts.clone();
+                if let Some(op) = self.make_op(a, b, &pts) {
+                    self.ops.push(op);
+                    self.redo.clear();
+                    let i = self.ops.len() - 1;
+                    self.note_new_op(i);
+                }
+                self.preview = None;
+                self.release_drag_capture();
+                self.drag = Drag::None;
+                self.render();
+                return true;
+            }
+            Drag::MoveOp(i) => {
+                /* 先放捕获再结算（`release_drag_capture` 的判据带 `drag`，顺序不许换） */
+                self.release_drag_capture();
+                self.commit_move_op(i);
+                self.drag = Drag::None;
+                self.preview = None;
+                self.render();
+                return true;
+            }
+            Drag::ArrowEnd(i, _) => {
+                self.release_drag_capture();
+                self.commit_arrow_end(i);
+                self.drag = Drag::None;
+                self.render();
+                return true;
+            }
+            Drag::Rotate => {
+                self.rotate_settle();
+                self.drag = Drag::None;
+                self.render();
+                return true;
+            }
+            Drag::MoveImg(_) => {
+                self.release_drag_capture();
+                self.drag = Drag::None;
+                self.render();
+                return true;
+            }
+            /* 拖选区（NewSel / MoveSel / Resize）不算"标注编辑态" → 落到 ③ 清场 */
+            _ => {}
+        }
+        /* ---- ② 浮层：只收最上面那一层（`save → color → more → drop → sub → menu`） ---- */
+        if self.save_open {
+            self.close_save_panel();
+            self.render();
+            return true;
+        }
+        if self.esc_closes_color_panel() {
+            self.render();
+            return true;
+        }
+        if self.more_open {
+            self.more_open = false;
+            self.more_row = None;
+            self.render();
+            return true;
+        }
+        if self.drop.is_some() {
+            self.drop = None;
+            self.drop_hover = None;
+            self.render();
+            return true;
+        }
+        if self.sub_open.is_some() {
+            self.sub_open = None;
+            self.sub_hover = None;
+            self.render();
+            return true;
+        }
+        if self.menu_open {
+            self.menu_open = false;
+            self.menu_hover = None;
+            self.render();
+            return true;
+        }
+        /* ---- ③ 有选区 → 取消整次框选（画面 / 游标 / 会话一个字节都不动） ---- */
+        if self.sel.is_some() || !self.areas.is_empty() {
+            self.sel = None;
+            self.sel0 = [0; 4];
+            self.areas.clear();
+            self.clear_annotations();
             self.close_all_overlays();
             self.reset_interaction_scene();
-            return false;
-        };
-        /* ① 移除当前块 */
-        self.areas.retain(|&a| a != cur);
-        /* ② 只保留与"还剩下的块"有交叠的元素（0.6.8 判据：bbox + overlap4）。
-           跨块的笔迹靠这条活下来 —— 改成"删掉选区里的所有 op"会误删它。 */
+            self.render();
+            return true;
+        }
+        /* ---- ④ 无选区 → 一次退到底（= Esc 最后一档） ---- */
+        self.cancel_session();
+        self.close_all_overlays();
+        self.reset_interaction_scene();
+        false
+    }
+
+    /// 删掉一块（R11-1 的"移除当前块"引擎）。
+    ///
+    /// **AM-0027 起右键不再逐块移除**（右键 = 取消整次框选），生产路径没有调用点了；
+    /// 留它是为了让"删块之后 `ops` 下标搬家 / `reedit_op` 跟着搬家 / 元素级撤销栈
+    /// 重映射"这三条不变量继续被钉住 —— `r11_tests` 两条**不许删**，改指向它。
+    #[cfg(test)]
+    fn drop_block(&mut self, block: [i32; 4]) {
+        self.areas.retain(|&a| a != block);
         let rest = self.areas.clone();
         self.retain_ops_over(&rest);
-        /* ③ 全局重做栈清空（0.6.8 同款） */
         self.redo.clear();
-        /* ④ 块全没了 = 一次退到底 */
-        if self.areas.is_empty() {
-            self.cancel_session();
-            self.close_all_overlays();
-            self.reset_interaction_scene();
+    }
+
+    /* ---------------- AM-0027 · 截图历史回放 / 换帧 / 游标（`,` `.`） ----------------
+
+       owner 2026-12-17 16:33：「回溯历史的 , . 应该是上次截图的整个屏幕的灰色区域，
+       并且还可以重新在那个区域截图」。主理人 Snipaste 2.11.3 实测：每条历史 = 当时
+       的**整屏快照** + 该次成功选区；`, .` 回放时整屏换成那张旧画面。
+
+       · 游标 `hist_at`：`0..hist.len()` = 第几条记录；**`== hist.len()` = live（当前帧）**；
+       · 换帧 = **纯内存** `install_current_frame()`（由当前帧 RGBA 重算 `base/dim` +
+         清场）—— **不碰** `w/h/ox/oy` / DIB / 窗口（见它的注释）；
+       · 换帧清场 = `clear_frame_scene()`（**不动**用户手上的工具）；
+       · 会话内改选区**不再压帧**（Snipaste 只收录成功交付的截图，AC-27-7）。 */
+
+    /// 当前显示的整屏帧：回放中 = 记录帧，否则 = 本会话开局的 live 帧。
+    fn current_frame(&self) -> &Frame {
+        self.replay.as_ref().unwrap_or(&self.live)
+    }
+
+    /// 用 `current_frame()` 重算 `base` / `dim`，并把依赖底图的一切复位。
+    ///
+    /// **不动** `w/h/ox/oy` / DIB / 窗口 —— 换帧只在"几何全等"时发生（见 `goto_record`），
+    /// 所以这里不需要 `adopt_shot` 那套 `CreateDIBSection` + `SetWindowPos`
+    /// （那套会把窗口挪到记录的几何上，鼠标一旦离开窗口就再也收不到
+    /// `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` —— 用户在新帧上根本框不动）。
+    /// 全是内存操作 ⇒ `#[cfg(test)]` 下可直接跑。
+    fn install_current_frame(&mut self) -> bool {
+        let (w, h) = (self.w, self.h);
+        let made = {
+            let f = self.current_frame();
+            if f.w != w || f.h != h {
+                None
+            } else {
+                base_dim_of(&f.rgba, w, h)
+            }
+        };
+        let Some((base, dim)) = made else {
+            return false;
+        };
+        self.base = base;
+        self.dim = dim;
+        self.clear_frame_scene();
+        true
+    }
+
+    /// 换帧清场：画面换了，落在旧画面上的标注 / 撤销栈 / 手势现场 / 浮层 /
+    /// 荧光笔遮罩全部作废（长截图那张成品同样是**旧画面**拼的）。
+    /// **选区与游标不在这里动**（由 `goto_*` 决定）；也**不动**
+    /// `tool/shape/color/width/number_next/stack_dir/detect_elem` ——
+    /// 那是"用户手上的工具"，与画面无关（换帧不该把工具打回选择）。
+    fn clear_frame_scene(&mut self) {
+        self.clear_annotations();
+        /* 长截图：整张成品是**旧画面**拼出来的（与 `adopt_shot` 同一张清单） */
+        self.long_shot = None;
+        self.long_live_prev = None;
+        self.long_step = None;
+        self.long_hole = None;
+        self.long_miss = 0;
+        self.long_capped = false;
+        self.long_maxh_told = false;
+        self.long_render_at = None;
+        self.long_rect = [0; 4];
+        /* 浮层都是"指着某一刀"的（二级条 / 菜单 / 取色面板 / 保存面板） */
+        self.close_all_overlays();
+        self.reset_interaction_scene();
+    }
+
+    /// 清"标注类"现场（换帧与右键第 ③ 档共用）。
+    fn clear_annotations(&mut self) {
+        self.ops.clear();
+        self.redo.clear();
+        self.el_undo.clear();
+        self.el_redo.clear();
+        self.preview = None;
+        self.sel_op = None;
+        self.reset_edit(); // cur_op / edit_op / rot_drag / el_acts / el_ends / end_before / move_from
+        self.reedit_op = None;
+        self.last_click = None; // 双击判定不许跨帧
+        self.dbl_pending = false;
+        self.marker_mask.fill(0);
+        self.marker_touched.clear();
+    }
+
+    /// 把第 `i` 条记录**整屏画面 + 它的 areas/sel** 装进画布。
+    /// 失败（缺图 / 坏 PNG / 几何与本会话 live 帧不符）→ `false`，
+    /// **画布与选区一个字节都不动**（不半换）。
+    fn goto_record(&mut self, i: usize) -> bool {
+        let Some(rec) = self.hist.get(i).cloned() else {
+            return false;
+        };
+        /* 几何必须与本会话的 live 帧**全等**（w/h/ox/oy 四项）：画面按 1:1 贴进同一块
+           画布，坐标（`areas` / 鼠标 / 放大镜 / HUD 绝对坐标 / 窗口识别）才全部自洽。
+           跨分辨率 / 多显示器换了布局 → **跳过**这条（不缩放、不重映射 —— 缩放会让
+           AC-27-5 的"逐像素 == 旧帧该区域"失真）。 */
+        if rec.w != self.w || rec.h != self.h || rec.ox != self.ox || rec.oy != self.oy {
             return false;
         }
-        /* ⑤ 活动块落到最后一个还剩的块上 —— 工具条不许闪掉 */
-        self.sel = self.areas.last().copied();
-        self.sel0 = self.sel.unwrap_or(self.sel0);
-        /* 浮层全收 + 交互现场复位（R11-5.3） */
-        self.close_all_overlays();
-        self.reset_interaction_scene();
-        self.render();
-        true
-    }
-
-    /* ---------------- 遮罩历史 / 指针微调 / 检测档（0.7.0） ----------------
-
-       owner 2026-12-11：「加入 , 和 . 快捷键回溯截屏历史（会回溯截图成功之前的
-       截图遮罩的历史，让用户重新框选范围截图）；加入 tab 快捷键，切换检测窗口 /
-       检测界面元素；加入 w a s d 控制将鼠标指针移动 1 像素」。
-
-       三个键都只改**状态**，不交付、不退出会话 —— 和 `,` `.` 在别的截图工具里
-       的语义一致（往回翻，而不是"取消这一张"）。 */
-
-    /// 压一帧遮罩历史。**每次"提交改选区手势"之后调一次**（`on_up` 里那段
-    /// `matches!(d, Drag::NewSel | Drag::MoveSel | Drag::Resize(_))` 之后）。
-    fn mask_push(&mut self) {
-        /* AM-0024：压了新帧 → 会话进入"自己的 40 帧栈"语义，`.` 不再走到空白"当前"态 */
-        self.mask_tail_live = false;
-        /* AM081-537：手势已确认了这一帧 → 不再算"回放态"（下次新框可以照常追加块） */
-        self.mask_replayed = false;
-        /* 从历史中间改了选区：后面的分支全部作废（和所有编辑器的 undo 一样） */
-        if self.mask_at + 1 < self.mask_hist.len() {
-            self.mask_hist.truncate(self.mask_at + 1);
-        }
-        let frame = (self.areas.clone(), self.sel);
-        /* 连续两帧一模一样就不记：拖动/缩放里每个 mouseup 都记一帧，
-           40 帧的栈几次点击就满了，翻起来也全是重复的。 */
-        if self.mask_hist.last() == Some(&frame) {
-            self.mask_at = self.mask_hist.len().saturating_sub(1);
-            return;
-        }
-        self.mask_hist.push(frame);
-        if self.mask_hist.len() > MASK_HIST_MAX {
-            self.mask_hist.remove(0);
-        }
-        self.mask_at = self.mask_hist.len().saturating_sub(1);
-    }
-
-    /// `,` = 往回一帧，`.` = 往前一帧。返回 true = 真的动了（调用方已经重绘过）。
-    fn mask_step(&mut self, back: bool) -> bool {
-        let len = self.mask_hist.len();
-        /* AM-0024：边界改在 `mask_at` 上判（`mask_at == len` = "当前/未框选"）。
-           空历史时：back → `0.checked_sub(1)` = None；forward → 0+1 < 0 假、tail_live 假 → None，
-           与改前的早退逐字等价（空历史按 `,` / `.` 都什么都不做）。 */
-        let target = if back {
-            self.mask_at.checked_sub(1) // 从"当前"(=len) 往回 = 最新一帧
-        } else if self.mask_at + 1 < len {
-            Some(self.mask_at + 1)
-        } else if self.mask_tail_live && self.mask_at + 1 == len {
-            Some(len) // 走到"当前"：空选区（新开截图态）
-        } else {
-            None
+        let Some(dir) = self.hist_dir.clone() else {
+            return false;
         };
-        let Some(i) = target else { return false };
-        self.mask_at = i;
-        /* AM081-537：这一帧是被翻出来的历史帧（不是本次会话里手势确认的） */
-        self.mask_replayed = true;
-        let (areas, sel) = if i < len {
-            self.mask_hist[i].clone()
-        } else {
-            (Vec::new(), None) // i == len = "当前"
+        let Some(frame) = hist_load_frame(&dir, &rec) else {
+            return false;
         };
-        self.areas = areas;
-        self.sel = sel;
-        if let Some(s) = sel {
+        /* ---- 到这里为止都还没动现场 ---- */
+        self.replay = Some(frame);
+        if !self.install_current_frame() {
+            self.replay = None;
+            return false;
+        }
+        self.areas = rec.areas.clone();
+        self.sel = rec.sel;
+        if let Some(s) = self.sel {
             self.sel0 = s;
         }
-        /* 浮层都是"指着某一刀"的（二级条/菜单/取色面板），换了遮罩就必须收掉 */
-        self.close_all_overlays();
-        self.reset_interaction_scene();
+        self.frame_replayed = true;
         self.render();
         true
     }
 
-    /// 抬起时把活动选区并入块集合并压一帧遮罩历史（0.4.24 多框选 + AM-0024 回放 + AM081-537）。
+    /// 回到 live（本会话开局那张冻结帧）：**不重新抓屏**（桌面可能已经变了）。
+    fn goto_live(&mut self) -> bool {
+        self.replay = None;
+        if !self.install_current_frame() {
+            return false;
+        }
+        self.areas.clear();
+        self.sel = None;
+        self.sel0 = [0; 4];
+        self.frame_replayed = false;
+        self.render();
+        true
+    }
+
+    /// `,` = 往回一条、`.` = 往前一条（`hist_at == hist.len()` 是 live 哨兵）。
+    /// 返回 `true` = 真的换了帧（已经 `render`）。**所有提示都在这里给**
+    /// （调用点 `0xBC/0xBE` 只剩一句 `c.hist_step(true/false);`）。
+    ///
+    /// 边界与跳过：
+    /// · `0` 条历史 → 提示「还没有截图记录（成功截图后会自动记入）」，不崩、不退出；
+    /// · 目标记录不可回放（缺图 / 坏 PNG / 几何与本屏不符）→ **跳过并继续同方向**；
+    ///   跳过过就提示「已跳过 N 条无法回放的截图记录」；全都不可用 → 给一句总提示、
+    ///   `hist_at` 与画面**保持原样**（不半换、不留脏帧）；
+    /// · 到头了 → `,` 给「已经是最早的截图记录」、`.` 给「已经是最新的截图记录」。
+    fn hist_step(&mut self, back: bool) -> bool {
+        /* 长截图模式吞单键、EDIT 是子窗会吃掉按键 —— 这两条路本来就走不到，
+           防御性挡一下，免得给出误导性的提示。 */
+        if self.long_on || self.editor != 0 {
+            return false;
+        }
+        let len = self.hist.len();
+        if len == 0 {
+            self.show_notice("还没有截图记录（成功截图后会自动记入）".to_string());
+            return false;
+        }
+        let mut i = self.hist_at;
+        let mut skipped = 0usize;
+        loop {
+            if back {
+                if i == 0 {
+                    break;
+                }
+                i -= 1;
+            } else {
+                if i >= len {
+                    break;
+                }
+                i += 1;
+            }
+            let ok = if i == len {
+                self.goto_live()
+            } else {
+                self.goto_record(i)
+            };
+            if ok {
+                self.hist_at = i;
+                if skipped > 0 {
+                    self.show_notice(format!("已跳过 {skipped} 条无法回放的截图记录"));
+                }
+                return true;
+            }
+            skipped += 1;
+        }
+        if skipped > 0 {
+            self.show_notice("这些截图记录的画面无法显示（缺图 / 坏图 / 屏幕尺寸不同）".to_string());
+        } else if back {
+            self.show_notice("已经是最早的截图记录".to_string());
+        } else {
+            self.show_notice("已经是最新的截图记录".to_string());
+        }
+        false
+    }
+
+    /// 会话**以成功交付收尾**时把要记的那一条搬出来（`mem::take`，零拷贝 ——
+    /// `Ctx` 紧接着就整个丢掉）。**这是"每条成功交付只记一条、失败不记"的唯一闸门。**
+    fn take_hist_job(&mut self) -> Option<HistJob> {
+        let ok = self
+            .done
+            .as_ref()
+            .map(|d| d.action != "cancel")
+            .unwrap_or(false);
+        if !ok {
+            return None;
+        }
+        let sel = self.sel?; // 整屏无选区交付不占历史
+        /* 归一：`deliver_from` 会把 `sel` 补进 `areas`，这里再兜一次（幂等） */
+        let mut areas = self.areas.clone();
+        if !areas.contains(&sel) {
+            areas.push(sel);
+        }
+        let (w, h, ox, oy) = (self.w, self.h, self.ox, self.oy);
+        let rgba = match self.replay.as_mut() {
+            Some(f) => std::mem::take(&mut f.rgba),      // 回放帧交付 → 记的就是那张旧画面
+            None => std::mem::take(&mut self.live.rgba), // live 帧交付 → 记本会话的冻结帧
+        };
+        Some(HistJob {
+            areas,
+            sel,
+            w,
+            h,
+            ox,
+            oy,
+            rgba,
+        })
+    }
+
+    /// 抬起时把活动选区并入块集合并复位"回放态"（0.4.24 多框选 + AM-0027 回放 + AM081-537）。
     ///
     /// `new_sel` = 本次手势是 `Drag::NewSel`（新拖框，或单击截窗 —— 两者共用这个手势类型）。
     /// 为什么回放态下要先 `areas.clear()`：`,` 翻出来的块**不是本次手势确认的块**，
     /// 留着就是把上帧的遮罩一起交出去（交付按 `areas.len() > 1` 拼多块 → 尺寸暴涨）。
-    /// 判据用 `mask_replayed`（翻帧置 true、`mask_push` 置 false）而不是 `mask_at < mask_hist.len()`：
-    /// 后者在会话内压过帧之后同样成立，会把"框外再拖 = 追加一块"的老语义清掉。
+    /// 判据用 `frame_replayed`（翻帧置 true、手势确认置 false）而不是 `hist_at < hist.len()`：
+    /// 翻完帧再确认手势之后 `hist_at < hist.len()` 仍然成立，用它就会把会话内多框选清掉。
     /// 回放态下对某一块 `MoveSel` / `Resize`（`new_sel == false`）仍按老块原地替换、其余块保留。
     /// 微拖回退（`sel` 落到 `areas.last()`）与"新选区恰好等于某个已有块"都被 `contains` 挡住，不清场。
     fn sync_areas_on_up(&mut self, new_sel: bool) {
         let Some(s) = self.sel else { return };
-        if new_sel && self.mask_replayed && !self.areas.contains(&s) {
+        if new_sel && self.frame_replayed && !self.areas.contains(&s) {
             self.areas.clear();
         }
         match self.areas.iter().position(|&a| a == self.sel0) {
@@ -8037,10 +8488,9 @@ impl Ctx {
                 }
             }
         }
-        /* 0.7.0：改完遮罩压一帧历史 —— `,` / `.` 就是在这条栈上前后走。
-           只在这三种"改选区"的手势之后压（画标注不算），
-           否则画一笔就多一帧，翻起来全是同一块遮罩。 */
-        self.mask_push();
+        /* AM-0027：会话内的选区手势**不再压帧**（Snipaste 只收录成功交付的截图）。
+           `hist` / `hist_at` 一个字都不动 —— `,`/`.` 永远只翻"已交付的记录"。 */
+        self.frame_replayed = false;
     }
 
     /// WASD：把**系统指针**挪 1px。
@@ -8093,7 +8543,7 @@ impl Ctx {
         self.more_hover = false;
         self.sub_open = None;
         self.sub_hover = None;
-        /* AM-0016：右键"移除当前块"之后，保存面板同样必须收 —— 它挂在同一场会话上，
+        /* AM-0016：右键取消框选之后，保存面板同样必须收 —— 它挂在同一场会话上，
            留着就是一块点不动又不走的浮层。 */
         self.save_open = false;
         self.save_hover = None;
@@ -8147,6 +8597,11 @@ impl Ctx {
     /// 施加到**另一个元素**上（比"撤销不了"更坏）。
     /// 指向**已被剔除的那个元素**的条目直接丢掉：那一条撤销的内容已经不在场了，
     /// 留着它等于"撤销 = 让已经删掉的元素复活"，与"移除这块"直接矛盾。
+    ///
+    /// ⚠ **AM-0027 起生产路径没有调用点了**：右键 = 取消整次框选（不再逐块移除），
+    /// 唯一调用点是 `#[cfg(test)] drop_block`（`r11` / 删块引擎的用例靠它钉判据）。
+    /// 所以非测试构建里它是"按设计保留"的死代码 —— 别删，删了那几条不变量就没人守。
+    #[cfg_attr(not(test), allow(dead_code))]
     fn retain_ops_over(&mut self, areas: &[[i32; 4]]) -> Vec<usize> {
         let keep: Vec<usize> = (0..self.ops.len())
             .filter(|&i| {
@@ -8182,8 +8637,8 @@ impl Ctx {
         self.sel_op = remap(self.sel_op);
         self.reedit_op = remap(self.reedit_op);
         /* R12-B11：**"拖动元素本体"的快照**也要搬家。
-           今天唯一的调用点（`right_click_rollback`）紧跟 `reset_interaction_scene()`
-           把它清掉了，所以走不到这里 —— 但那是"靠调用点纪律"的不变量，不符合本仓
+           AM-0027 的调用点（`drop_block`）紧跟 `reset_interaction_scene()` 把它清掉了，
+           所以走不到这里 —— 但那是"靠调用点纪律"的不变量，不符合本仓
            "结构上成立"的口径。补法与上面 `reedit_op` 同源：被剔除（`usize::MAX`）
            就清掉，活下来的按下标搬家。
            **`drag` 必须跟着一起处理**：只搬快照不搬手势，会留下
@@ -8209,6 +8664,8 @@ impl Ctx {
     }
 
     /// 元素级撤销栈的下标搬家（`None` = 被剔除的元素 → 这条丢掉）。
+    /// （AM-0027：唯一调用方 = `retain_ops_over`，两者在非测试构建里都按设计保留 —— 见那条注释。）
+    #[cfg_attr(not(test), allow(dead_code))]
     fn remap_el_stack(stack: &[(usize, Option<Op>)], map: &[usize]) -> Vec<(usize, Option<Op>)> {
         stack
             .iter()
@@ -17026,14 +17483,11 @@ fn deliver_from(c: &mut Ctx, action: &str, target: Option<&str>, from: Option<&s
     /* 交付失败（写盘出错等）时窗口还开着，把选区框补回来，别让用户看着一块没有框的画面。 */
     if c.done.is_none() {
         c.draw_sel();
-    } else if c.sel.is_some() {
-        /* AM-0024：**交付成功**才算这一刀（`done` 已就绪 = 出图/落盘/贴图/到板 任一出口成功）。
-           只记 `(areas, sel)` 两个矩形（不含 `ops`，与 `mask_push` 同口径）；
-           与最新一条全等则不重复记（`hist_record` 内部判）；写失败静默、不阻断交付。
-           注意：此处**仍在 `deliver_from` 内、锁内**，IO 只写一个 ≤1KB 的 JSON（与既有
-           `crop_png` 落临时 png 同量级），不做任何剪贴板/窗口 I/O。 */
-        hist_record(&c.areas, c.sel);
     }
+    /* AM-0027：历史记录**不在这里记**（旧 `hist_record` 那一支已删）。
+       记录挂点搬到 `run()` 收尾（`take_hist_job` → `hist_commit`）：整屏 PNG 编码 +
+       写盘（2–3MB）不能留在 `CTX` 锁内，也不该挡在交付返回之前。
+       「只记成功交付」由「会话以 `done` 收尾」这一个点结构性保证（见 `take_hist_job`）。 */
 }
 
 fn deliver(action: &str) {
@@ -18522,25 +18976,18 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
             }
             0
         }
-        /* ---------- 右键 = **移除当前块**（R11-1 · 恢复 0.6.8 语义） ----------
-           owner 原话：「右键回退不对，要和老版本 0.6.8 版本一样的」。
+        /* ---------- 右键 = **两段式**（AM-0027 · 覆盖 AM-0007 R3 与 R11-1） ----------
+           owner 2026-12-17 16:33：「f1 后拖动框选，右键应该是取消框选，在右键才是
+           取消截图」。主理人 Snipaste 2.11.3 实测：拖框后右键 #1 只取消框选（覆盖层
+           还在、画面不动），#2 才退出；回放态 #1 仍停在旧画面整屏。
 
-           0.6.8 的语义（逐句照抄，见 `Ctx::right_click_rollback` 的注释）：
-           · **有选区** → 移除当前块 + 剔掉只属于这一块的标注 + 选中剩下的最后一块，
-             工具条**不许闪掉**（还有块就继续调）；块全没了才退到底；
-           · **没有选区** → 一次退到底（与 Esc 同一档）。
+           四档优先级写在 `Ctx::right_click_rollback` 的横幅里（① 收笔 → ② 收最上层
+           浮层 → ③ 取消整次框选 → ④ 退到底）；面板 `KEYS_ROWS` 的右键行与它逐字对齐。
 
-           AM-0007 · R3 那条"右键一次取消到底"的口径**已被 owner 推翻**，
-           这次是回到 0.6.8 的行为（见交付说明里的「原期望 → 新期望 → 为什么」）。
-
-           注意：**没有**"先收浮层再取消"的层级 —— 浮层是在移除块时**一起收掉**
-           （`right_click_rollback` 里的 `close_all_overlays`）。
-
-           ★ 0.6.18：这套语义一个字没改，改的是**落地的时刻** —— 从 `WM_RBUTTONDOWN`
-           挪到了 `WM_RBUTTONUP`（钩子模式下则是 `WM_APP_RCLICK`）。原因很难看但很实：
-           在按下那一刻写 `done = cancel` 会把窗口连同会话一起销毁，而用户的手指还
-           按着右键；随后那一记抬起没有窗口可投，被系统给了光标底下的真实窗口，
-           于是"截图关了、底下菜单弹出来"。详见 `mouse_hook` 那一节。 */
+           ★ 0.6.18：**落地的时刻**没变 —— 按下只吞、抬起才办：在按下那一刻写
+           `done = cancel` 会把窗口连同会话一起销毁，而用户的手指还按着右键；随后那
+           一记抬起没有窗口可投，被系统给了光标底下的真实窗口，于是"截图关了、底下
+           菜单弹出来"。详见 `mouse_hook` 那一节。 */
         WM_RBUTTONDOWN => {
             /* **只吞、不取消**（0.6.18）。取消推迟到抬起那一刻 —— 见 `mouse_hook` 那一节：
                在这里写 `done = cancel` 会让消息循环立刻 break → `DestroyWindow`，
@@ -18779,18 +19226,13 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                             }
                         }
                         0x09 => c.toggle_detect(),
-                        /* `,` / `.`：遮罩历史前后翻（0xBC = VK_OEM_COMMA，0xBE = VK_OEM_PERIOD）。
-                           放在 Tab 之后、交付键之前：只改状态、不交付。
-                           没有历史时给一句提示，不静默（"键坏了"是最难查的反馈）。 */
+                        /* `,` / `.`：截图历史前后翻（0xBC = VK_OEM_COMMA，0xBE = VK_OEM_PERIOD）。
+                           只改状态、不交付、不退出；**提示都在 `hist_step` 里给**（AM-0027）。 */
                         0xBC => {
-                            if !c.mask_step(true) {
-                                c.show_notice("已经是最早的一次框选".into());
-                            }
+                            c.hist_step(true);
                         }
                         0xBE => {
-                            if !c.mask_step(false) {
-                                c.show_notice("已经是最新的一次框选".into());
-                            }
+                            c.hist_step(false);
                         }
                         // Ctrl+Shift+S 另存为（自己选路径），Ctrl+S 存到截图库
                         0x53 if ctrl && shift => deliver_to(c, "saveas"),
@@ -19366,11 +19808,14 @@ pub fn run(
            —— 与剪贴板那节同一条纪律：`CTX` 是全局锁，锁内只做纯内存拼装。
            （同一时刻：窗口还没 `ShowWindow`，所以拿到的是底下那个程序的指针。） */
         let cursor_img = grab_cursor_tile(shot);
-        /* AM-0024：开局把持久框选历史载进会话栈（≤10 帧，越界帧已丢），游标停在"当前"。
-           **锁外读盘**（与上面几节同一条纪律）。 */
-        let hist = hist_load(w, h);
-        let hist_at = hist.len();
-        let hist_live = !hist.is_empty();
+        /* AM-0027：开局三件**都在锁外**做完 ——
+           ① 冻结本会话的 live 帧（RGBA 副本）：`,`/`.` 回 live 与"记历史"都靠它；
+           ② 历史**元数据**（只读 `index.json`，不碰任何帧图 → AC-27-20）；
+           ③ 历史目录（`DATA_DIR` 解析一次，降级时是 `None`）。 */
+        let live_rgba = shot.rgba.clone();
+        let hist = hist_load();
+        let hist_at = hist.len(); // 游标 = live（哨兵）
+        let hist_dir = hist_dir();
         {
             let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
             let mut c = Box::new(Ctx {
@@ -19387,11 +19832,17 @@ pub fn run(
                 sel: None,
                 sel0: [0; 4],
                 areas: Vec::new(),
-                mask_hist: hist,
-                mask_at: hist_at,
-                mask_tail_live: hist_live,
+                hist,
+                hist_at,
+                hist_dir,
+                live: Frame {
+                    w,
+                    h,
+                    rgba: live_rgba,
+                },
+                replay: None,
                 /* AM081-537：开局没翻过历史（`areas` 本来也是空的） */
-                mask_replayed: false,
+                frame_replayed: false,
                 detect_elem: false,
                 keys_hidden: false,
                 ops: Vec::new(),
@@ -19618,6 +20069,9 @@ pub fn run(
             }
         }
 
+        /* ★ AM-0027：会话收尾时把「要记的那一条」从 `Ctx` 里**搬**出来（`mem::take`，
+           零拷贝），整屏 PNG 编码与写盘放到锁外、窗口销毁之后（见 `hist_commit`）。 */
+        let mut job: Option<HistJob> = None;
         let (out, leftover_editor) = {
             let mut g = CTX.lock().unwrap_or_else(|e| e.into_inner());
             /* 会话结束时还开着的输入框（用户直接按了 Esc / 交付）：**必须显式销毁**。
@@ -19645,6 +20099,9 @@ pub fn run(
                `take()` 语义，重复调用无副作用）。 */
             if let Some(c) = taken.as_mut() {
                 c.long_cursor_restore();
+                /* ★ AM-0027：**唯一的记录挂点**。判据 = `done` 就绪且不是 `cancel`，
+                   且 `sel.is_some()`（整屏无选区交付不记）。锁内只做 `mem::take`。 */
+                job = c.take_hist_job();
             }
             let out = taken.and_then(|mut c| {
                 c.done.take().and_then(|d| {
@@ -19680,6 +20137,12 @@ pub fn run(
            右键抬起），所以收尾必须在这里摘；它幂等、几乎零成本，而漏掉的代价是整台
            机器的右键。钩子回调里还有一道 `CUR == 0` 的看门狗，两道都失效才会出事。 */
         hook_off();
+        /* ★ AM-0027：锁已放开、覆盖层已销毁 → 整屏 PNG 编码（~60ms）+ 落盘（2–3MB）
+           在这里做：不挡交互（AC-27-10）、不挡覆盖层关闭；失败静默（只读 / 满盘
+           不阻断交付，AC-27-9）。 */
+        if let Some(j) = job {
+            hist_commit(j);
+        }
         out
     }
 }
@@ -19740,10 +20203,16 @@ mod bar_preview {
             h,
             ox: 0,
             areas: Vec::new(),
-            mask_hist: Vec::new(),
-            mask_at: 0,
-            mask_tail_live: false,
-            mask_replayed: false,
+            hist: Vec::new(),
+            hist_at: 0,
+            hist_dir: None,
+            live: Frame {
+                w,
+                h,
+                rgba: vec![0u8; (w as usize) * (h as usize) * 4],
+            },
+            replay: None,
+            frame_replayed: false,
             detect_elem: false,
             keys_hidden: false,
             oy: 0,
@@ -21783,11 +22252,12 @@ mod bar_preview {
         }
     }
 
-    /// **R12-B14（第二轮 QA 抓到的 P2）**：拖动中右键移除一块之后，拖拽期间抓的鼠标
-    /// **必须还回去**，且手势 / 快照一起复位。
+    /// **R12-B14（第二轮 QA 抓到的 P2）**：拖动中右键 = 先结束这次拖动（AM-0027 起右键
+    /// 不再移除块，但"拖拽期间抓的鼠标**必须还回去**、手势 / 快照一起复位"这条不变）。
     ///
-    /// 现场：`right_click_rollback` → `retain_ops_over`（它把 `drag` 清成 `None`）→
-    /// `reset_interaction_scene`（它的 `ReleaseCapture` 判据带 `drag` 类型，此刻已进不去）
+    /// 现场（AM-0027 之前的右键路径）：`right_click_rollback` → `retain_ops_over`
+    /// （它把 `drag` 清成 `None`）→ `reset_interaction_scene`（它的 `ReleaseCapture`
+    /// 判据带 `drag` 类型，此刻已进不去）
     /// ⇒ 捕获泄漏：整块屏幕的鼠标仍归覆盖层、别的程序点不动，松手也救不回来
     /// （`on_mouse` 抬起只在 `Drag::MoveOp(i)` 分支里释放）。
     /// 只影响"≥2 个块、拖动中按右键"这条路径：1 个块时是 `cancel_session` + 窗口销毁，
@@ -21837,7 +22307,7 @@ mod bar_preview {
 
             /* ② 真实路径端到端 */
             setup(&mut c);
-            assert!(c.right_click_rollback(), "还有块剩着，右键应当只移除这一块");
+            assert!(c.right_click_rollback(), "拖动中的右键 = 先结束这次拖动，会话继续");
             assert!(!c.capture_held, "右键移除一块之后鼠标捕获没放掉");
             assert!(matches!(c.drag, Drag::None), "手势必须复位");
             assert!(c.move_from.is_none(), "拖动快照必须清掉");
@@ -22156,23 +22626,17 @@ mod bar_preview {
         }
     }
 
-    /* ==================== R11-1：右键 = 移除当前块（恢复 0.6.8） ==================== */
+    /* ========== AM-0027：右键 = 取消整次框选（覆盖 R11-1「移除当前块」） ========== */
 
-    /// 右键 = **移除当前块**（0.6.8 语义），不是"一次取消到底"。
+    /// **删块引擎** `drop_block`：只移除那一块，其余块与其余块上的标注留着。
     ///
-    /// **原期望**（AM-0007 · R3）：右键 = 一次取消到底 ——
-    /// `done.action == "cancel"` 且 `areas.len()` 仍为 2（当时明写"右键不许改成'删掉当前块'"）。
-    ///
-    /// **新期望**（R11-1，owner：「右键回退不对，要和老版本 0.6.8 版本一样的」）：
-    /// 有选区时右键**移除当前块**，其余块留着继续调（工具条不许闪掉）；
-    /// 块全没了才退到底。
-    ///
-    /// **为什么**：AM-0007 · R3 的"一次退到底"是 owner 当时拍板的口径，
-    /// 这一轮 owner 明确说那条**不对**、要回到 0.6.8 的**逐块回退**。
-    /// 两者是两种不同的产品语义（"一键全退" vs "一块一块退"），不是同一行为的两种写法，
-    /// 所以这条断言必须连同名字一起改掉 —— 留着旧名会让下一个人以为语义没变。
+    /// **AM-0027 起右键不再逐块移除** —— 右键 = 取消**整次**框选（见
+    /// `right_click_rollback` 的 ③；owner 2026-12-17 16:33：「右键应该是取消框选，
+    /// 在右键才是取消截图」，覆盖 R11-1 的「移除当前块」）。
+    /// 这条用例原来走 `right_click_rollback`，现在改指向 `drop_block` —— 断言钉的是
+    /// **引擎**那三句的语义（块集合 / 标注 / 重做栈），那三句一个字没改。
     #[test]
-    fn right_click_removes_the_current_block_and_keeps_the_rest() {
+    fn drop_block_removes_the_current_block_and_keeps_the_rest() {
         unsafe {
             let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
             /* 多框选现场：两块 + 每块各一条标注 */
@@ -22182,24 +22646,26 @@ mod bar_preview {
             c.areas = vec![a, b];
             c.ops.push(Op::Rect([20, 20, 40, 40], 0xFF0000, 3, false));
             c.ops.push(Op::Rect([220, 60, 40, 40], 0x00FF00, 3, false));
-            c.right_click_rollback();
+            /* AM-0027：右键 = 取消整次框选（不再逐块移除），"删一块"由 `drop_block` 承接 */
+            c.drop_block(a);
             /* ① 当前块没了，另一个块还在 */
-            assert_eq!(c.areas.len(), 1, "右键必须只移除当前块");
+            assert_eq!(c.areas.len(), 1, "`drop_block` 只移除那一块");
             assert_eq!(c.areas[0], b, "剩下的必须是另一个块");
-            /* ② 活动块落到剩下的块上 —— 工具条不许闪掉 */
-            assert_eq!(c.sel, Some(b), "活动块必须落到剩下的块");
+            /* ② 引擎不碰 `sel`（界面层的"活动块"由 `goto_*` / 右键 ③ 决定） */
+            assert_eq!(c.sel, Some(a), "删块引擎不动 `sel`");
             /* ③ 只属于被删块的标注被剔掉，另一块的标注留着 */
             assert_eq!(c.ops.len(), 1, "只属于被删块的标注必须被剔掉");
-            /* ④ 会话还在（没有 done） */
-            assert!(c.done.is_none(), "还有块就不许退到底");
+            /* ④ 引擎不碰会话状态（没有 done） */
+            assert!(c.done.is_none(), "删块引擎不碰会话状态");
             DeleteDC(c.mem);
             DeleteObject(bmp);
         }
     }
 
-    /// 右键删掉**最后一块** → 块全没了 → 一次退到底（0.6.8 的 `areas.is_empty()` 那一档）。
+    /// **最后一块**也由右键 #1 一起清掉（AM-0027：取消**整次**框选，不是逐块移除）；
+    /// #2（此时已无选区）才一次退到底 —— 覆盖 R11-1「右键删掉最后一块才退」的旧口径。
     #[test]
-    fn right_click_on_the_last_block_cancels_the_session() {
+    fn right_click_on_the_last_block_clears_then_cancels() {
         unsafe {
             let (mut c, bmp) = mk_ctx(400, 300, Palette::dark());
             let a = [10, 10, 100, 100];
@@ -22208,15 +22674,15 @@ mod bar_preview {
             c.areas = vec![a, b];
             c.ops.push(Op::Rect([20, 20, 40, 40], 0xFF0000, 3, false));
             c.ops.push(Op::Rect([220, 60, 40, 40], 0x00FF00, 3, false));
-            c.right_click_rollback();
-            assert_eq!(c.areas.len(), 1, "第一记右键只删一块");
-            assert!(c.done.is_none(), "还有块不许退到底");
-            /* 第二记右键：只剩一块了 → 删掉它 → 块全没 → 退到底 */
-            c.right_click_rollback();
-            assert!(c.areas.is_empty(), "最后一块也必须被移除");
-            let done = c.done.as_ref().expect("块全没了必须退到底");
+            /* #1：取消整次框选（两块一起清、标注也一起清），会话还在 */
+            assert!(c.right_click_rollback(), "#1 只取消框选，会话继续");
+            assert!(c.areas.is_empty(), "两块（含最后一块）必须一起清掉");
+            assert!(c.ops.is_empty(), "块上的标注必须一起清掉");
+            assert!(c.done.is_none(), "#1 不许退到底");
+            /* #2：没有选区了 → 一次退到底 */
+            assert!(!c.right_click_rollback(), "无选区再右键 = 退到底");
+            let done = c.done.as_ref().expect("无选区右键必须退到底");
             assert_eq!(done.action, "cancel", "退到底 = cancel");
-            assert!(c.ops.is_empty(), "块全没了，标注不许留着");
             DeleteDC(c.mem);
             DeleteObject(bmp);
         }
@@ -22238,6 +22704,7 @@ mod bar_preview {
     }
 
     /// **跨块的笔迹必须活下来**（0.6.8 的 bbox 判据，不是"逐点都在选区里"）。
+    /// （AM-0027：右键不再逐块移除，本条改调删块引擎 `drop_block` —— 判据一个字没改。）
     ///
     /// 这一条是本轮最容易写错的地方：判据若改成"删掉选区里的所有 op"，
     /// 这条横跨两块的线会被整条删掉 —— 用户看到的是"明明只删了一块，
@@ -22252,8 +22719,8 @@ mod bar_preview {
             c.areas = vec![a, b];
             /* 一笔从 A 拉到 B 的长线：包围盒横跨两块 */
             c.ops.push(Op::Pen(vec![(20, 20), (120, 30), (250, 80)], 0xFF0000, 3));
-            c.right_click_rollback();
-            assert_eq!(c.areas.len(), 1, "只移除当前块");
+            c.drop_block(a);
+            assert_eq!(c.areas.len(), 1, "`drop_block` 只移除那一块");
             assert_eq!(c.ops.len(), 1, "跨块的笔迹必须活下来（0.6.8 的 bbox 判据）");
             DeleteDC(c.mem);
             DeleteObject(bmp);
@@ -22270,15 +22737,17 @@ mod bar_preview {
             c.sel = Some(a);
             c.areas = vec![a, b];
             c.ops.push(Op::Pen(vec![(20, 20), (40, 40), (60, 30)], 0xFF0000, 3));
-            c.right_click_rollback();
-            assert_eq!(c.areas.len(), 1, "只移除当前块");
+            c.drop_block(a);
+            assert_eq!(c.areas.len(), 1, "`drop_block` 只移除那一块");
             assert!(c.ops.is_empty(), "整条都在被删块里的笔迹必须被删掉");
             DeleteDC(c.mem);
             DeleteObject(bmp);
         }
     }
 
-    /// 右键移除块时**所有浮层一起收掉**（下拉 / 取色面板 / 主菜单 / 「更多」/ 二级面板）。
+    /// 右键要把浮层**全都收掉**（下拉 / 取色面板 / 主菜单 / 「更多」/ 二级面板）。
+    /// AM-0027：每一记只收**最上面那一层**（② 档、不越级）；一直按到退出（④ 档里的
+    /// `close_all_overlays` 兜底）时**一个都不许留在屏幕上** —— 所以这里按到退出为止。
     #[test]
     fn right_click_closes_every_overlay() {
         unsafe {
@@ -22298,7 +22767,7 @@ mod bar_preview {
             c.more_hover = true;
             c.sub_open = Some(0);
             c.sub_hover = Some(1);
-            c.right_click_rollback();
+            while c.right_click_rollback() {}
             assert!(c.drop.is_none(), "下拉必须收掉");
             assert!(c.drop_hover.is_none(), "下拉悬停必须清掉");
             assert!(!c.color_open, "取色面板必须收掉");
@@ -22310,12 +22779,13 @@ mod bar_preview {
             assert!(!c.more_hover, "「更多」悬停必须清掉");
             assert!(c.sub_open.is_none(), "二级面板必须收掉");
             assert!(c.sub_hover.is_none(), "二级面板悬停必须清掉");
+            assert!(c.done.is_some(), "按到最后一档 = 退出（浮层全清）");
             DeleteDC(c.mem);
             DeleteObject(bmp);
         }
     }
 
-    /// R11-5.3：右键移除块之后，上一块留下的交互现场必须**全部复位**。
+    /// R11-5.3：右键取消框选之后，上一块留下的交互现场必须**全部复位**。
     #[test]
     fn right_click_resets_the_interaction_scene() {
         unsafe {
@@ -22398,7 +22868,7 @@ mod bar_preview {
                 .any(|(keys, _, extra)| keys.contains(&"F1") && extra.contains("Shift+F1")),
             "F1 那行的次级说明要写明 Shift+F1 同效（AC-1 / AC-13）"
         );
-        assert!(has("右键", "移除当前块"), "面板缺 右键移除当前块");
+        assert!(has("右键", "取消框选"), "面板缺 右键取消框选（AM-0027 两段式）");
         assert!(has("A", "描边"), "面板缺 A 描边/填充");
         assert!(has("R", "旋转"), "面板缺 Ctrl+R 旋转文本框");
         assert!(has("Del", "删除"), "面板缺 Del 删除选中元素");
@@ -22407,19 +22877,26 @@ mod bar_preview {
         assert!(has("C", "退出"), "C 的文案必须写明'会结束截图'");
         /* T2：指针开关必须能在面板上查到，否则按 O 就是"猜出来的功能" */
         assert!(has("O", "鼠标指针"), "面板缺 O 显示/隐藏鼠标指针");
-        /* R11-1：右键语义回到 0.6.8 的"移除当前块"，
-           AM-0007 · R3 那句"一次退到底"是 owner 这一轮明确推翻的口径，
-           面板不许再写着它（面板写着与代码不同的行为 = 坑 #46）。 */
+        /* AM-0027：右键回到 owner 2026-12-17 16:33 的**两段式**语义 —— 面板不许再写
+           被推翻的两种旧说法（坑 #46：面板写着与代码不同的行为 = 误导用户）。 */
         assert!(
-            !KEYS_ROWS.iter().any(|(_, _, extra)| extra.contains("一次退到底")),
-            "右键语义已经回到 0.6.8 的'移除当前块'，面板不许再写'一次退到底'"
+            !KEYS_ROWS
+                .iter()
+                .any(|(_, d, extra)| d.contains("移除当前块") || extra.contains("移除当前块")),
+            "右键已改成「取消整次框选」，面板不许再写旧的「移除当前块」"
         );
-        /* 反过来钉一句：面板必须把"没选区 = 取消"这半句也写出来（那是另一档行为） */
+        assert!(
+            !KEYS_ROWS
+                .iter()
+                .any(|(_, _, extra)| extra.contains("一次退到底")),
+            "右键两段式：面板不许再写旧的「一次退到底」"
+        );
+        /* 反过来钉一句：面板必须把「取消框选」这半句写出来（两段式的第一段） */
         assert!(
             KEYS_ROWS
                 .iter()
                 .any(|(keys, d, _)| keys.contains(&"右键") && d.contains("取消")),
-            "右键的'没有选区就取消'那一档必须在面板上写出来"
+            "右键的那一档（取消框选）必须在面板上写出来"
         );
     }
 
@@ -31207,7 +31684,7 @@ mod am0007_qa_tests {
             ("F", "形状填充"),
             /* AM-0016：F1 从「重新截图」改成「保存到分组 / 快照（多选）」 */
             ("F1", "保存到分组"),
-            ("右键", "移除当前块"),
+            ("右键", "取消框选"),
             ("A", "描边字"),
             ("Ctrl+R", "旋转"),
             ("Del", "删除"),
@@ -34618,8 +35095,9 @@ mod r11_tests {
     /// **R11 · P1-①**：`reedit_op` 必须跟着 `ops` 的下标搬家。
     ///
     /// 场景（QA 实测）：`ops = [Rect(块A), Text1"A"(块B), Text2"B"(块B)]`，
-    /// 双击 Text1（`reedit_op = Some(1)`）→ 右键删掉块A → `ops` 前移成
-    /// `[Text1, Text2]` → **`reedit_op` 必须从 1 搬到 0**。
+    /// 双击 Text1（`reedit_op = Some(1)`）→ 删掉块 A（AM-0027 起右键 = 取消整次框选，删块
+    /// 能力改由 `drop_block` 触发；本条钉的是"删块之后的下标搬家"这条不变量）→
+    /// `ops` 前移成 `[Text1, Text2]` → **`reedit_op` 必须从 1 搬到 0**。
     /// 不搬的话，提交时会写到**另一条文字**上，而 Text1 一个字没变。
     #[test]
     fn r11_reedit_op_follows_the_index_shift_after_a_block_removal() {
@@ -34636,10 +35114,10 @@ mod r11_tests {
             c.edit_op = Some(1);
             c.cur_op = Some(1);
             c.reedit_op = Some(1);
-            /* 右键删掉块 A → ops 前移，Text2 落到下标 1 */
+            /* 删掉块 A（`drop_block`）→ ops 前移，Text2 落到下标 1 */
             c.sel = Some(a);
             c.areas = vec![a, b];
-            c.right_click_rollback();
+            c.drop_block(a);
             assert_eq!(c.ops.len(), 2, "块 A 里的矩形必须被剔掉");
             assert_eq!(
                 c.reedit_op,
@@ -34682,7 +35160,7 @@ mod r11_tests {
             assert_eq!(c.el_undo.len(), 2, "前提：两条记录都在");
             c.sel = Some(a);
             c.areas = vec![a, b];
-            c.right_click_rollback();
+            c.drop_block(a);
             /* ① 指向被剔除元素的记录必须丢掉（撤销 = 让已删的元素复活 = 与"移除这块"矛盾） */
             assert_eq!(
                 c.el_undo.len(),
@@ -36298,217 +36776,873 @@ mod am0016_save_shelf {
 
 #[cfg(test)]
 mod am0024_hist_tests {
-    /*! AM-0024：截图框选历史的**持久化**（最近 10 条、跨重启）。
+    /*! 截图框选历史的**持久化**（最近 10 条、跨重启）。
+
+        AM-0024 建这套存储；**AM-0027 起记录 = 整屏帧**（`<data>/snip_history/index.json`
+        + 每帧 `f*.png`）+ 该次 `areas`/`sel` + 帧几何 `(w,h,ox,oy)`；`, .` 回放时
+        **换整屏底图**（不是只换两个矩形），会话内中间帧不再入史。
 
         每个用例在 `%TEMP%` 下开一个自己的目录（不碰真实 data 目录、不调 `set_data_dir`）：
-        `OnceLock` 只能 set 一次，单测一设就互相污染 —— 所以被测函数都有 `*_at(path, …)` 版。 */
+        `OnceLock` 只能 set 一次，单测一设就互相污染 —— 所以历史 IO 全吃 `&Path`，
+        `Ctx` 侧走 `hist_dir: Option<PathBuf>` 注入。 */
 
     use super::*;
 
     /// 临时目录（用例隔离；调完自己删）。
-    fn tmp_dir(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("am0024-{}-{}", tag, std::process::id()));
+    pub(super) fn tmp_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("am0027-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).expect("建临时目录");
         p
     }
 
-    /// 钉住：帧按**旧 → 新**写进去、原样读回来（`areas` 与 `sel` 逐值）。
-    #[test]
-    fn hist_roundtrip_keeps_order_and_fields() {
-        let dir = tmp_dir("roundtrip");
-        let f = dir.join("snip_mask_history.json");
-        let a = [10, 20, 100, 80];
-        let b = [30, 40, 200, 150];
-        hist_record_at(&f, &[a], Some(a));
-        hist_record_at(&f, &[[300, 0, 100, 100], b], Some(b));
-
-        let got = hist_load_at(&f, 800, 600);
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0], (vec![a], Some(a)));
-        assert_eq!(got[1], (vec![[300, 0, 100, 100], b], Some(b)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 钉住 AC-3：满 10 条挤掉最旧；文件被写成更多条时读回也只留最新 10 条。
-    #[test]
-    fn hist_caps_at_ten_dropping_oldest() {
-        let dir = tmp_dir("cap10");
-        let f = dir.join("h.json");
-        for i in 0..12 {
-            let r = [i * 10, 0, 50, 50];
-            hist_record_at(&f, &[r], Some(r));
+    /// 一帧可辨认的 RGBA（seed 不同 → 画面与 hash 都不同；alpha 恒 255）。
+    pub(super) fn pic(w: i32, h: i32, seed: u8) -> Vec<u8> {
+        let n = (w as usize) * (h as usize);
+        let mut v = vec![0u8; n * 4];
+        for i in 0..n {
+            let o = i * 4;
+            v[o] = (i as u8).wrapping_mul(7).wrapping_add(seed);
+            v[o + 1] = (i as u8).wrapping_mul(13).wrapping_add(seed.wrapping_mul(3));
+            v[o + 2] = (i as u8).wrapping_mul(29).wrapping_add(seed.wrapping_mul(5));
+            v[o + 3] = 255;
         }
-        let got = hist_load_at(&f, 800, 600);
-        assert_eq!(got.len(), 10, "持久上限固定 10 条");
-        assert_eq!(got[0].1, Some([20, 0, 50, 50]), "最旧的两条必须已被挤掉");
-        assert_eq!(got[9].1, Some([110, 0, 50, 50]), "最新一条留在末尾");
-        for (k, fr) in got.iter().enumerate() {
-            assert_eq!(fr.1, Some([(k as i32 + 2) * 10, 0, 50, 50]));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+        v
     }
 
-    /// 钉住 AC-2 / AC-6：与最新一条**全等**（areas 与 sel 都比）不重复记；不同才 +1。
-    #[test]
-    fn hist_dedupes_identical_tail() {
-        let dir = tmp_dir("dedupe");
-        let f = dir.join("h.json");
-        let a = [10, 10, 100, 100];
-        hist_record_at(&f, &[a], Some(a));
-        hist_record_at(&f, &[a], Some(a));
-        assert_eq!(hist_load_at(&f, 800, 600).len(), 1, "同一帧写两次只能留一条");
-        let b = [50, 60, 120, 90];
-        hist_record_at(&f, &[b], Some(b));
-        assert_eq!(hist_load_at(&f, 800, 600).len(), 2, "不同帧就要多一条");
-        let _ = std::fs::remove_dir_all(&dir);
+    /// 目录里的自家帧图文件名（升序）。
+    fn frame_files(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .filter(|n| hist_frame_ok_name(n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
     }
 
-    /// 钉住 AC-8：坏 JSON / 未知版本 / 缺文件 → 空历史、不 panic。
-    #[test]
-    fn hist_bad_json_or_version_degrades_to_empty() {
-        let dir = tmp_dir("badjson");
-        let f = dir.join("h.json");
-        std::fs::write(&f, "{").expect("写坏 json");
-        assert!(hist_load_at(&f, 800, 600).is_empty(), "坏 JSON 必须降级成空历史");
-        std::fs::write(
-            &f,
-            r#"{"v":2,"frames":[{"areas":[[0,0,10,10]],"sel":[0,0,10,10]}]}"#,
-        )
-        .expect("写 v2");
-        assert!(hist_load_at(&f, 800, 600).is_empty(), "未知版本当空历史（不猜、不迁移）");
-        std::fs::write(&f, r#"{"v":1}"#).expect("写空 frames");
-        assert!(hist_load_at(&f, 800, 600).is_empty(), "没有 frames = 空");
-        assert!(hist_load_at(&dir.join("missing.json"), 800, 600).is_empty(), "缺文件 = 空");
-        let _ = std::fs::remove_dir_all(&dir);
+    /// 目录里的 `*.tmp` 残留（正常应为空）。
+    fn tmp_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .filter(|n| n.ends_with(".tmp"))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
-    /// 钉住：不落在当前快照内的帧在载入时被丢掉（不裁剪、不重映射），合法帧保留。
+    /* ==================== A. 新增（存储 / 帧编解码 / 回放换帧） ==================== */
+
+    /// A1（AC-27-1）：一条记录 = **整屏 PNG** + 索引 v2；解码回来像素逐字节一致。
     #[test]
-    fn hist_load_drops_frames_outside_bounds() {
-        let dir = tmp_dir("bounds");
-        let f = dir.join("h.json");
-        let good = [0, 0, 100, 100];
-        let out = [900, 0, 200, 100];
-        hist_record_at(&f, &[good], Some(good));
-        hist_record_at(&f, &[out], Some(out));
-        let got = hist_load_at(&f, 800, 600);
-        assert_eq!(got.len(), 1, "超出当前快照的那一帧必须被丢掉");
-        assert_eq!(got[0].1, Some(good));
+    fn hist_commit_writes_frame_png_and_index_v2() {
+        let dir = tmp_dir("a1");
+        let sel = [1, 1, 4, 3];
+        let rgba = pic(8, 6, 1);
         assert!(
-            hist_load_at(&f, 1200, 600).iter().any(|fr| fr.1 == Some(out)),
-            "屏幕够大时该帧仍然读得回来"
+            hist_commit_dir(
+                &dir,
+                HistJob {
+                    areas: vec![sel],
+                    sel,
+                    w: 8,
+                    h: 6,
+                    ox: 0,
+                    oy: 0,
+                    rgba: rgba.clone(),
+                }
+            ),
+            "一条记录要能写成功"
         );
+        let idx = hist_read_index(&dir);
+        assert_eq!(idx.v, 2, "索引版本必须是 2");
+        assert_eq!(idx.next, 2, "下一张序号要让开已写的那张");
+        assert_eq!(idx.frames.len(), 1);
+        let rec = &idx.frames[0];
+        assert_eq!(rec.file, "f000001.png");
+        assert_eq!((rec.w, rec.h, rec.ox, rec.oy), (8, 6, 0, 0));
+        assert_eq!(rec.areas, vec![sel]);
+        assert_eq!(rec.sel, Some(sel));
+        assert!(dir.join("f000001.png").is_file(), "帧图必须落在历史目录里");
+        let f = hist_load_frame(&dir, rec).expect("帧图必须能解码回来");
+        assert_eq!((f.w, f.h), (8, 6), "解码尺寸 == 记录几何");
+        assert_eq!(f.rgba, rgba, "解码像素必须与写进去的逐字节一致");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 钉住 AM-0024 的游标语义（AC-1 / AC-5）：
-    /// 载入历史后 `,` 第一下必看到上一张交付的选区，`.` 能回到"当前（空选区）"；
-    /// `mask_push` 之后（会话内）到最新帧再按 `.` 必须是"已经没有更新的"（既有行为不变）。
+    /// A2（AC-27-8 ③）：连写 11 条 → 索引只留 10 条、被挤掉那条的 PNG 已删、无 `.tmp` 残留。
     #[test]
-    fn mask_step_walks_loaded_history_to_strict_bounds() {
+    fn hist_commit_truncates_to_ten_and_deletes_old_images() {
+        let dir = tmp_dir("a2");
+        let (w, h) = (40, 30);
+        let mut files: Vec<String> = Vec::new();
+        for i in 0..11 {
+            let sel = [i, 0, 4, 4];
+            let j = HistJob {
+                areas: vec![sel],
+                sel,
+                w,
+                h,
+                ox: 0,
+                oy: 0,
+                rgba: pic(w, h, i as u8 + 1),
+            };
+            assert!(hist_commit_dir(&dir, j), "第 {i} 条要写成功");
+            let idx = hist_read_index(&dir);
+            files.push(idx.frames.last().map(|r| r.file.clone()).unwrap_or_default());
+        }
+        let idx = hist_read_index(&dir);
+        assert_eq!(idx.frames.len(), 10, "历史上限固定 10 条");
+        assert_eq!(idx.frames[0].sel, Some([1, 0, 4, 4]), "最旧的一条必须被挤掉");
+        assert_eq!(idx.frames[9].sel, Some([10, 0, 4, 4]), "最新一条留在末尾");
+        assert!(!dir.join(&files[0]).exists(), "被挤掉那条的帧图必须删掉");
+        assert!(dir.join(&files[10]).exists(), "最新一条的帧图还在");
+        let names = frame_files(&dir);
+        assert_eq!(names.len(), 10, "目录里只该剩 10 张自家帧图：{names:?}");
+        assert!(tmp_files(&dir).is_empty(), "不许留 .tmp 垃圾：{:?}", tmp_files(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A3（AC-27-6）：画面 + areas + sel 全等 → 不重复记、不新建文件；只改 areas 才 +1。
+    #[test]
+    fn hist_commit_dedupes_same_picture_and_areas() {
+        let dir = tmp_dir("a3");
+        let sel = [2, 2, 8, 6];
+        let mk = || HistJob {
+            areas: vec![sel],
+            sel,
+            w: 20,
+            h: 20,
+            ox: 0,
+            oy: 0,
+            rgba: pic(20, 20, 9),
+        };
+        assert!(hist_commit_dir(&dir, mk()));
+        let first = hist_read_index(&dir);
+        assert_eq!(first.frames.len(), 1);
+        assert_eq!(first.next, 2);
+        /* 同一张图 + 同一选区：再交一次 → 还是 1 条，**序号不涨**（没新建文件） */
+        assert!(hist_commit_dir(&dir, mk()));
+        let again = hist_read_index(&dir);
+        assert_eq!(again.frames.len(), 1, "同画面同选区不重复记");
+        assert_eq!(again.next, 2, "第二次不新建帧图（序号不涨）");
+        assert_eq!(frame_files(&dir).len(), 1);
+        /* 只改选区（areas/sel 不同）→ +1 */
+        let sel2 = [2, 2, 10, 6];
+        let mut j2 = mk();
+        j2.areas = vec![sel2];
+        j2.sel = sel2;
+        assert!(hist_commit_dir(&dir, j2));
+        let third = hist_read_index(&dir);
+        assert_eq!(third.frames.len(), 2, "改了选区就要多一条");
+        assert_eq!(third.frames[1].sel, Some(sel2));
+        assert_eq!(third.next, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A4（AC-27-9 ③ / 自愈）：坏 JSON / 旧版本索引 / 混入坏条目 → 提交仍成功并自愈成 v2。
+    #[test]
+    fn hist_commit_bad_or_missing_index_recovers() {
+        let sel = [1, 1, 4, 4];
+
+        /* ① 坏 JSON */
+        let dir = tmp_dir("a4a");
+        std::fs::write(dir.join("index.json"), "{").expect("写坏索引");
+        assert!(hist_commit_dir(
+            &dir,
+            HistJob {
+                areas: vec![sel],
+                sel,
+                w: 30,
+                h: 30,
+                ox: 0,
+                oy: 0,
+                rgba: pic(30, 30, 1),
+            }
+        ));
+        assert_eq!(hist_read_index(&dir).v, 2, "坏索引要被新索引顶掉");
+        assert_eq!(hist_read_index(&dir).frames.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        /* ② 旧版本（v:1）索引 → 当空、仍能写成功 */
+        let dir = tmp_dir("a4b");
+        std::fs::write(dir.join("index.json"), r#"{"v":1,"frames":[]}"#).expect("写 v1 索引");
+        assert!(hist_commit_dir(
+            &dir,
+            HistJob {
+                areas: vec![sel],
+                sel,
+                w: 30,
+                h: 30,
+                ox: 0,
+                oy: 0,
+                rgba: pic(30, 30, 2),
+            }
+        ));
+        assert_eq!(hist_read_index(&dir).frames.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        /* ③ 索引里混一条坏条目（sel 越出记录自身几何）→ 提交后被 `retain(frame_fits)` 清掉 */
+        let dir = tmp_dir("a4c");
+        let bad = r#"{"areas":[[0,0,10,10]],"sel":[900,900,10,10],"w":30,"h":30,"ox":0,"oy":0,"file":"f000001.png","hash":7}"#;
+        std::fs::write(
+            dir.join("index.json"),
+            format!(r#"{{"v":2,"next":2,"frames":[{bad}]}}"#),
+        )
+        .expect("写带坏条目的索引");
+        assert!(hist_commit_dir(
+            &dir,
+            HistJob {
+                areas: vec![sel],
+                sel,
+                w: 30,
+                h: 30,
+                ox: 0,
+                oy: 0,
+                rgba: pic(30, 30, 3),
+            }
+        ));
+        let idx = hist_read_index(&dir);
+        assert_eq!(idx.frames.len(), 1, "坏条目必须被自愈清掉");
+        assert_eq!(idx.frames[0].sel, Some(sel));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A5（AC-27-9 ④）：历史目录建不出来（只读 / 满盘的等价注入）→ 静默 false、不 panic、不留半截索引。
+    #[test]
+    fn hist_commit_failure_is_silent() {
+        let base = tmp_dir("a5");
+        /* 用一个**普通文件**占住父路径 → `create_dir_all` 必然失败 */
+        let blocker = base.join("blocked");
+        std::fs::write(&blocker, b"x").expect("写占位文件");
+        let dir = blocker.join(HIST_DIR);
+        let sel = [0, 0, 4, 4];
+        let ok = hist_commit_dir(
+            &dir,
+            HistJob {
+                areas: vec![sel],
+                sel,
+                w: 16,
+                h: 16,
+                ox: 0,
+                oy: 0,
+                rgba: pic(16, 16, 1),
+            },
+        );
+        assert!(!ok, "写不进去必须静默返回 false");
+        assert!(!dir.join("index.json").exists(), "不许留半截索引");
+        assert!(hist_load_dir(&dir).is_empty(), "读不到 = 0 条，不 panic");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A6（AC-27-9 ① ②）：缺图 / 坏 PNG / 索引与图尺寸不符 / `file` 带路径 → `None`（跳过这条）。
+    #[test]
+    fn hist_load_frame_rejects_missing_bad_and_mismatched() {
+        let dir = tmp_dir("a6");
+        let sel = [1, 1, 4, 3];
+        assert!(hist_commit_dir(
+            &dir,
+            HistJob {
+                areas: vec![sel],
+                sel,
+                w: 8,
+                h: 6,
+                ox: 0,
+                oy: 0,
+                rgba: pic(8, 6, 4),
+            }
+        ));
+        let rec = hist_read_index(&dir).frames[0].clone();
+        assert!(hist_load_frame(&dir, &rec).is_some(), "前提：正常帧能解码");
+
+        /* ① 索引里的 w/h 与图不符（改成更大）→ 不信任何一个、当坏记录 */
+        let mut bigger = rec.clone();
+        bigger.w = 9;
+        assert!(
+            hist_load_frame(&dir, &bigger).is_none(),
+            "尺寸与索引不符必须当坏记录"
+        );
+
+        /* ② `file` 带路径 / 不在自家命名白名单 */
+        let mut evil = rec.clone();
+        evil.file = "../x.png".to_string();
+        assert!(!frame_fits(&evil), "带路径的 file 必须过不了 frame_fits");
+        assert!(hist_load_frame(&dir, &evil).is_none(), "`file` 带路径一律拒收");
+
+        /* ③ 坏字节（坏 PNG）→ None、不 panic */
+        std::fs::write(dir.join(&rec.file), b"not a png").expect("写坏图");
+        assert!(hist_load_frame(&dir, &rec).is_none(), "坏 PNG 必须 None");
+
+        /* ④ 缺图 → None */
+        std::fs::remove_file(dir.join(&rec.file)).expect("删帧图");
+        assert!(hist_load_frame(&dir, &rec).is_none(), "缺图必须 None");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A7（AC-27-12 ③）：v1 旧文件 `snip_mask_history.json` **不读、不删、不改名**。
+    #[test]
+    fn hist_load_ignores_v1_file_and_never_deletes_it() {
+        let data = tmp_dir("a7");
+        let v1 = data.join("snip_mask_history.json");
+        let body = r#"{"v":1,"frames":[{"areas":[[0,0,10,10]],"sel":[0,0,10,10]}]}"#;
+        std::fs::write(&v1, body).expect("写 v1 旧文件");
+        let dir = data.join(HIST_DIR);
+        assert!(
+            hist_load_dir(&dir).is_empty(),
+            "v1 文件不在新目录里 → 必须是 0 条历史（不把纯矩形当整屏帧）"
+        );
+
+        let sel = [1, 1, 4, 4];
+        assert!(hist_commit_dir(
+            &dir,
+            HistJob {
+                areas: vec![sel],
+                sel,
+                w: 16,
+                h: 16,
+                ox: 0,
+                oy: 0,
+                rgba: pic(16, 16, 2),
+            }
+        ));
+        assert_eq!(hist_load_dir(&dir).len(), 1, "新存储（v2）照常建立");
+        assert!(v1.exists(), "v1 旧文件不许删");
+        assert_eq!(
+            std::fs::read_to_string(&v1).expect("读 v1"),
+            body,
+            "v1 旧文件内容不许动"
+        );
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A8（W0 #7）：`frame_fits` 按**记录自身几何**校验 —— 与当前画布 / 屏幕尺寸无关。
+    #[test]
+    fn hist_frame_fits_uses_record_geometry_not_screen() {
+        let rec = HistRec {
+            areas: vec![[10, 10, 100, 50]],
+            sel: Some([10, 10, 100, 50]),
+            w: 300,
+            h: 200,
+            ox: 0,
+            oy: 0,
+            file: "f000001.png".to_string(),
+            hash: 0,
+        };
+        assert!(
+            frame_fits(&rec),
+            "300×200 的记录自成一体（与当前 400×300 画布无关）"
+        );
+        let mut bad = rec.clone();
+        bad.sel = Some([250, 10, 100, 50]);
+        assert!(!frame_fits(&bad), "`sel` 越出记录自身的 w/h 必须丢");
+        let mut zero = rec.clone();
+        zero.w = 0;
+        assert!(!frame_fits(&zero), "w=0 必须丢");
+        let mut huge = rec.clone();
+        huge.w = 99_999;
+        assert!(!frame_fits(&huge), "超上限的 w 必须丢（防按巨型尺寸分配）");
+        let mut badname = rec.clone();
+        badname.file = "F1.PNG".to_string();
+        assert!(!frame_fits(&badname), "不在自家命名白名单里必须丢");
+        let mut nosel = rec.clone();
+        nosel.sel = None;
+        assert!(!frame_fits(&nosel), "没有 sel 的帧对回放无意义");
+        let mut badarea = rec.clone();
+        badarea.areas = vec![[10, 10, 400, 50]];
+        assert!(!frame_fits(&badarea), "`areas` 越出记录自身几何也必须丢");
+    }
+
+    /// A9（AC-27-2 的纯内存侧）：`install_current_frame` 由当前帧重算 `base`/`dim` + 清场，
+    /// **不动** `w/h/ox/oy`（换帧不碰窗口 / DIB —— 见 `install_current_frame` 的注释）。
+    #[test]
+    fn install_current_frame_swaps_base_and_clears_scene() {
         unsafe {
-            let (mut c, bmp) = super::bar_preview::mk_ctx(400, 300, Palette::dark());
-            let a = [10, 10, 100, 80];
-            let b = [20, 20, 150, 120];
-            c.mask_hist = vec![(vec![a], Some(a)), (vec![b], Some(b))];
-            c.mask_at = 2; // == len → "当前/未框选"
-            c.mask_tail_live = true;
+            let (mut c, bmp) = super::bar_preview::mk_ctx(8, 6, Palette::dark());
+            let rgba = pic(8, 6, 7);
+            c.live = Frame {
+                w: 8,
+                h: 6,
+                rgba: rgba.clone(),
+            };
+            /* 塞一份"落在旧画面上"的现场：换帧必须把它清掉 */
+            c.ops.push(Op::Rect([1, 1, 2, 2], 0xFF0000, 3, false));
+            c.redo.push(Op::Rect([2, 2, 2, 2], 0x00FF00, 3, false));
+            c.preview = Some(Op::Rect([0, 0, 1, 1], 0x0000FF, 3, false));
+            c.long_shot = Some(LongShot {
+                px: vec![0u8; 8 * 6 * 4],
+                w: 8,
+                h: 6,
+            });
+            c.menu_open = true;
+            c.marker_mask.fill(1);
+            c.marker_touched.push(0);
+            c.tool = Tool::Rect;
 
-            assert!(c.mask_step(true), "第一次 `,` 必须看到上一张交付的选区");
-            assert_eq!((c.areas.clone(), c.sel), (vec![b], Some(b)));
-            assert!(c.mask_step(true));
-            assert_eq!((c.areas.clone(), c.sel), (vec![a], Some(a)));
-            assert!(!c.mask_step(true), "已经在最早一帧（提示「已经是最早的一次框选」）");
-            assert_eq!(c.sel, Some(a), "越界不得改选区");
-
-            assert!(c.mask_step(false));
-            assert_eq!(c.sel, Some(b));
-            assert!(c.mask_step(false), "`.` 能回到「当前」（空选区 = 新开截图态）");
-            assert_eq!((c.areas.clone(), c.sel), (Vec::new(), None));
-            assert!(!c.mask_step(false), "已经在最新处（提示「已经是最新的一次框选」）");
-
-            /* 会话内改了选区（mask_push）→ tail_live 归 false，到最新帧再按 `.` 必须返回 false */
-            c.mask_step(true); // 回到 B
-            let d = [40, 40, 60, 60];
-            c.areas = vec![d];
-            c.sel = Some(d);
-            c.mask_push();
-            assert!(!c.mask_tail_live, "压了新帧就不再能走到空白「当前」态");
-            while c.mask_step(true) {
-                /* 一路翻到最早 */
+            assert!(c.install_current_frame(), "几何对得上就必须换成功");
+            /* base = RGBA→BGRA（alpha 恒 255）；dim = 45%（与 run / adopt_shot 同一套算法） */
+            let mut want = vec![0u8; 8 * 6 * 4];
+            for i in 0..(8 * 6) {
+                let o = i * 4;
+                want[o] = rgba[o + 2];
+                want[o + 1] = rgba[o + 1];
+                want[o + 2] = rgba[o];
+                want[o + 3] = 255;
             }
-            while c.mask_step(false) {
-                /* 再一路翻到最新 */
+            assert_eq!(c.base, want, "base 必须与 run 开局那段同一套算法（BGRA + 255）");
+            let mut want_dim = want.clone();
+            for p in want_dim.chunks_exact_mut(4) {
+                p[0] = ((p[0] as u32 * 45) / 100) as u8;
+                p[1] = ((p[1] as u32 * 45) / 100) as u8;
+                p[2] = ((p[2] as u32 * 45) / 100) as u8;
             }
-            assert!(!c.mask_step(false), "会话内到最新一帧再按 `.` = 已经没有更新的");
-
+            assert_eq!(c.dim, want_dim, "dim 必须是 45%");
+            /* 清场 */
+            assert!(c.ops.is_empty() && c.redo.is_empty(), "标注与重做栈要清");
+            assert!(c.preview.is_none(), "预览要清");
+            assert!(c.long_shot.is_none() && !c.menu_open, "长截图 / 浮层要清");
+            assert!(c.marker_mask.iter().all(|&b| b == 0), "荧光笔遮罩要清");
+            assert!(c.marker_touched.is_empty());
+            /* 几何 / 窗口一个字节都没动；用户手上的工具也不动 */
+            assert_eq!((c.w, c.h, c.ox, c.oy), (8, 6, 0, 0), "换帧不许改画布几何");
+            assert_eq!(c.tool, Tool::Rect, "换帧不动用户手上的工具");
             DeleteObject(bmp);
             DeleteDC(c.mem);
         }
     }
 
-    /// 钉住 AM081-537（AC-4）：`,` 翻出历史帧之后新拖一个选区 = **整场换掉** ——
-    /// 回放帧的块不是本次手势确认的块，留着就是"上帧遮罩残留 + 交付拼成多块"；
-    /// 换掉之后历史里上一帧仍在（`,` 还能翻回去）、游标停在新的最新帧。
+    /// A10（AC-27-9 ①②）：坏记录（缺帧图）**跳过并继续同方向**；全不可用才给总提示、不动画布。
+    #[test]
+    fn hist_step_skips_unusable_records_and_keeps_going() {
+        unsafe {
+            let dir = tmp_dir("a10");
+            let (w, h) = (120, 90);
+            let sels = [[10, 10, 50, 40], [30, 10, 50, 40], [50, 10, 50, 40]];
+            for (i, sel) in sels.iter().enumerate() {
+                assert!(hist_commit_dir(
+                    &dir,
+                    HistJob {
+                        areas: vec![*sel],
+                        sel: *sel,
+                        w,
+                        h,
+                        ox: 0,
+                        oy: 0,
+                        rgba: pic(w, h, i as u8 + 1),
+                    }
+                ));
+            }
+            /* 删掉中间那条（下标 1）的帧图 → 它是坏记录 */
+            let idx = hist_read_index(&dir);
+            std::fs::remove_file(dir.join(&idx.frames[1].file)).expect("删第 2 条的帧图");
+
+            let (mut c, bmp) = super::bar_preview::mk_ctx(w, h, Palette::dark());
+            c.hist = hist_load_dir(&dir);
+            c.hist_dir = Some(dir.clone());
+            c.hist_at = c.hist.len();
+            assert_eq!(c.hist.len(), 3, "元数据阶段不检查图（索引里仍有 3 条）");
+
+            /* `,` → 最新那条（下标 2）能正常回放 */
+            assert!(c.hist_step(true), "第一次 `,` 落到最新一条");
+            assert_eq!(c.hist_at, 2);
+            assert_eq!(c.sel, Some(sels[2]));
+            /* 再 `,` → 跳过坏的第 2 条、**继续走到第 1 条**（下标 0），并提示已跳过 */
+            assert!(c.hist_step(true), "坏记录要跳过并继续同方向");
+            assert_eq!(c.hist_at, 0, "跳过 1 条后落到下标 0");
+            assert_eq!(c.sel, Some(sels[0]));
+            let skip_msg = c.notice.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
+            assert!(skip_msg.contains("已跳过"), "跳过要给提示：{skip_msg}");
+            /* 再 `,` → 最早了：不变 + 提示「已经是最早的截图记录」 */
+            assert!(!c.hist_step(true), "已经在最早一条");
+            assert_eq!(c.hist_at, 0, "越界不得动游标");
+            assert_eq!(c.sel, Some(sels[0]), "越界不得改选区");
+            let msg = c.notice.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
+            assert!(msg.contains("已经是最早的截图记录"), "提示：{msg}");
+
+            /* 把另两条能用的也弄坏 → 全都不可用：给总提示、画面 / 游标都不动 */
+            let idx = hist_read_index(&dir);
+            std::fs::remove_file(dir.join(&idx.frames[0].file)).expect("删第 1 条的帧图");
+            std::fs::remove_file(dir.join(&idx.frames[2].file)).expect("删第 3 条的帧图");
+            c.hist_at = c.hist.len();
+            assert!(!c.hist_step(true), "全都不可用 → 返回 false");
+            assert_eq!(c.hist_at, 3, "游标保持原样（不许停在坏记录上）");
+            let msg = c.notice.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
+            assert!(msg.contains("无法显示"), "全不可用要给总提示：{msg}");
+            DeleteObject(bmp);
+            DeleteDC(c.mem);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A11（AC-27-3）：`,`/`.` 在 live（`hist_at == len` 哨兵）与记录之间走；双向边界提示。
+    #[test]
+    fn hist_step_goes_back_to_live_and_notices_edges() {
+        unsafe {
+            let dir = tmp_dir("a11");
+            let (w, h) = (80, 60);
+            let a = [4, 4, 20, 16];
+            let b = [10, 8, 24, 18];
+            assert!(hist_commit_dir(
+                &dir,
+                HistJob {
+                    areas: vec![a],
+                    sel: a,
+                    w,
+                    h,
+                    ox: 0,
+                    oy: 0,
+                    rgba: pic(w, h, 1),
+                }
+            ));
+            assert!(hist_commit_dir(
+                &dir,
+                HistJob {
+                    areas: vec![b],
+                    sel: b,
+                    w,
+                    h,
+                    ox: 0,
+                    oy: 0,
+                    rgba: pic(w, h, 2),
+                }
+            ));
+            let (mut c, bmp) = super::bar_preview::mk_ctx(w, h, Palette::dark());
+            c.hist = hist_load_dir(&dir);
+            c.hist_dir = Some(dir.clone());
+            c.hist_at = c.hist.len();
+            assert_eq!(c.hist_at, 2, "开局 = live 哨兵");
+
+            assert!(c.hist_step(true));
+            assert_eq!(c.hist_at, 1);
+            assert_eq!(c.sel, Some(b));
+            assert!(c.hist_step(true));
+            assert_eq!(c.hist_at, 0);
+            assert_eq!(c.sel, Some(a));
+            assert!(!c.hist_step(true), "到最早：返回 false");
+            let msg = c.notice.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
+            assert!(msg.contains("已经是最早的截图记录"), "提示：{msg}");
+
+            assert!(c.hist_step(false));
+            assert_eq!(c.hist_at, 1);
+            assert!(c.hist_step(false), "`.` 能回到 live");
+            assert_eq!(c.hist_at, 2, "== hist.len() 就是 live");
+            assert!(c.areas.is_empty() && c.sel.is_none(), "live = 无选区");
+            assert!(c.replay.is_none(), "live = 当前帧（不是回放帧）");
+            assert!(!c.frame_replayed, "live 不是回放态");
+            assert!(!c.hist_step(false), "到最新：返回 false");
+            let msg = c.notice.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
+            assert!(msg.contains("已经是最新的截图记录"), "提示：{msg}");
+
+            /* 0 条历史：`,`/`.` 不变 + 提示、不崩、不退出 */
+            c.hist.clear();
+            c.hist_at = 0;
+            assert!(!c.hist_step(true));
+            let msg = c.notice.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
+            assert!(msg.contains("还没有截图记录"), "0 条历史要明说：{msg}");
+            assert!(!c.hist_step(false));
+            assert!(c.done.is_none(), "`,`/`.` 全程不交付、不退出");
+            DeleteObject(bmp);
+            DeleteDC(c.mem);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /* ==================== B. 修订（原 AM-0024 六条 + AM081-537 两条，都不许删） ==================== */
+
+    /// B1（AC-27-1）：两条记录的字段与顺序原样往返（`areas`/`sel`/几何/`file`/`hash`）。
+    #[test]
+    fn hist_roundtrip_keeps_order_and_fields() {
+        let dir = tmp_dir("b1");
+        let (w, h) = (80, 60);
+        let a = [10, 20, 20, 12];
+        let b = [30, 40, 12, 10];
+        let j1 = HistJob {
+            areas: vec![a],
+            sel: a,
+            w,
+            h,
+            ox: 0,
+            oy: 0,
+            rgba: pic(w, h, 1),
+        };
+        let j2 = HistJob {
+            areas: vec![[60, 0, 12, 10], b],
+            sel: b,
+            w,
+            h,
+            ox: -1920,
+            oy: 110,
+            rgba: pic(w, h, 2),
+        };
+        assert!(hist_commit_dir(&dir, j1));
+        assert!(hist_commit_dir(&dir, j2));
+
+        let got = hist_load_dir(&dir);
+        assert_eq!(got.len(), 2, "两条都要读回来（旧 → 新）");
+        assert_eq!(got[0].areas, vec![a]);
+        assert_eq!(got[0].sel, Some(a));
+        assert_eq!((got[0].w, got[0].h, got[0].ox, got[0].oy), (w, h, 0, 0));
+        assert_eq!(got[0].file, "f000001.png");
+        assert_eq!(got[1].areas, vec![[60, 0, 12, 10], b]);
+        assert_eq!(got[1].sel, Some(b));
+        assert_eq!((got[1].w, got[1].h, got[1].ox, got[1].oy), (w, h, -1920, 110));
+        assert_eq!(got[1].file, "f000002.png");
+        assert_ne!(got[0].hash, got[1].hash, "两张不同画面的 hash 必须不同");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B2（AC-27-8 ①）：12 条 → 只留 10 条、最旧两条被挤掉（它们的帧图也已删）。
+    #[test]
+    fn hist_caps_at_ten_dropping_oldest() {
+        let dir = tmp_dir("b2");
+        let (w, h) = (200, 150);
+        for i in 0..12 {
+            let r = [i * 10, 0, 5, 5];
+            assert!(hist_commit_dir(
+                &dir,
+                HistJob {
+                    areas: vec![r],
+                    sel: r,
+                    w,
+                    h,
+                    ox: 0,
+                    oy: 0,
+                    rgba: pic(w, h, i as u8 + 1),
+                }
+            ));
+        }
+        let got = hist_load_dir(&dir);
+        assert_eq!(got.len(), 10, "持久上限固定 10 条");
+        assert_eq!(got[0].sel, Some([20, 0, 5, 5]), "最旧的两条必须已被挤掉");
+        assert_eq!(got[9].sel, Some([110, 0, 5, 5]), "最新一条留在末尾");
+        for (k, fr) in got.iter().enumerate() {
+            assert_eq!(fr.sel, Some([(k as i32 + 2) * 10, 0, 5, 5]));
+        }
+        assert!(!dir.join("f000001.png").exists(), "第 1 条的帧图必须删掉");
+        assert!(!dir.join("f000002.png").exists(), "第 2 条的帧图必须删掉");
+        assert!(dir.join("f000012.png").exists(), "最新一条的帧图还在");
+        assert_eq!(frame_files(&dir).len(), 10, "目录里只该剩 10 张帧图");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B3（AC-27-1 / 6）：与最新一条**全等**（画面 + areas + sel）不重复记；不同画面才 +1。
+    #[test]
+    fn hist_dedupes_identical_tail() {
+        let dir = tmp_dir("b3");
+        let (w, h) = (64, 48);
+        let a = [4, 4, 20, 20];
+        let mk = |seed: u8| HistJob {
+            areas: vec![a],
+            sel: a,
+            w,
+            h,
+            ox: 0,
+            oy: 0,
+            rgba: pic(w, h, seed),
+        };
+        assert!(hist_commit_dir(&dir, mk(1)));
+        assert!(hist_commit_dir(&dir, mk(1)));
+        assert_eq!(hist_load_dir(&dir).len(), 1, "同一帧写两次只能留一条");
+        assert!(hist_commit_dir(&dir, mk(2)));
+        assert_eq!(hist_load_dir(&dir).len(), 2, "不同画面就要多一条");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B4（AC-27-9 ③ / AC-27-12）：坏 JSON / `v:1` / `v:3` / 缺文件 → 空历史、不 panic。
+    #[test]
+    fn hist_bad_json_or_version_degrades_to_empty() {
+        let dir = tmp_dir("b4");
+        let p = dir.join("index.json");
+        std::fs::write(&p, "{").expect("写坏 json");
+        assert!(hist_load_dir(&dir).is_empty(), "坏 JSON 必须降级成空历史");
+        std::fs::write(&p, r#"{"v":1,"frames":[]}"#).expect("写 v1");
+        assert!(hist_load_dir(&dir).is_empty(), "v1 索引当空（新存储是 v2）");
+        std::fs::write(&p, r#"{"v":3,"frames":[]}"#).expect("写 v3");
+        assert!(hist_load_dir(&dir).is_empty(), "未知版本当空历史（不猜、不迁移）");
+        std::fs::write(&p, r#"{"v":2}"#).expect("写空 frames");
+        assert!(hist_load_dir(&dir).is_empty(), "没有 frames = 空");
+        std::fs::remove_file(&p).expect("删索引");
+        assert!(hist_load_dir(&dir).is_empty(), "缺文件 = 空");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B5（W0 #7）：载入按**记录自身几何**过滤 —— `sel` 越出自己 `w/h` 的丢；
+    /// 屏幕尺寸**不再**参与（跨分辨率的帧照样载入，能不能在本屏回放由 `goto_record` 判）。
+    #[test]
+    fn hist_load_drops_frames_outside_bounds() {
+        let dir = tmp_dir("b5");
+        /* 记录 80×60：比本机屏幕小得多也照样合法 —— 旧判据是拿"当前画布 w/h"卡的 */
+        let good = r#"{"areas":[[0,0,50,50]],"sel":[0,0,50,50],"w":80,"h":60,"ox":0,"oy":0,"file":"f000001.png","hash":1}"#;
+        let out = r#"{"areas":[[200,0,50,50]],"sel":[200,0,50,50],"w":80,"h":60,"ox":0,"oy":0,"file":"f000002.png","hash":2}"#;
+        std::fs::write(
+            dir.join("index.json"),
+            format!(r#"{{"v":2,"next":3,"frames":[{good},{out}]}}"#),
+        )
+        .expect("写索引");
+        let got = hist_load_dir(&dir);
+        assert_eq!(got.len(), 1, "`sel` 越出记录自身几何的那一条必须被丢掉");
+        assert_eq!(got[0].sel, Some([0, 0, 50, 50]));
+        assert_eq!((got[0].w, got[0].h), (80, 60));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B6（AC-27-3 / 7）：游标 `hist_at == hist.len()` 是 live 哨兵；双向边界都严格；
+    /// **会话内改选区不压帧**（AM-0027 覆盖 AM-0024 AC-5）。
+    /// ⚠ 必须真写两张帧图（回放要解码整屏帧，不是读两个矩形）。
+    #[test]
+    fn hist_step_walks_records_to_strict_bounds() {
+        unsafe {
+            let dir = tmp_dir("b6");
+            let (w, h) = (100, 80);
+            let a = [10, 10, 40, 30];
+            let b = [20, 20, 50, 40];
+            assert!(hist_commit_dir(
+                &dir,
+                HistJob {
+                    areas: vec![a],
+                    sel: a,
+                    w,
+                    h,
+                    ox: 0,
+                    oy: 0,
+                    rgba: pic(w, h, 1),
+                }
+            ));
+            assert!(hist_commit_dir(
+                &dir,
+                HistJob {
+                    areas: vec![b],
+                    sel: b,
+                    w,
+                    h,
+                    ox: 0,
+                    oy: 0,
+                    rgba: pic(w, h, 2),
+                }
+            ));
+            let (mut c, bmp) = super::bar_preview::mk_ctx(w, h, Palette::dark());
+            c.hist = hist_load_dir(&dir);
+            c.hist_dir = Some(dir.clone());
+            c.hist_at = c.hist.len();
+
+            assert!(c.hist_step(true), "第一次 `,` 必须看到上一张交付的记录");
+            assert_eq!((c.areas.clone(), c.sel), (vec![b], Some(b)));
+            assert_eq!(c.hist_at, 1);
+            assert!(c.hist_step(true));
+            assert_eq!((c.areas.clone(), c.sel), (vec![a], Some(a)));
+            assert_eq!(c.hist_at, 0);
+            assert!(!c.hist_step(true), "已经在最早一条（提示「已经是最早的截图记录」）");
+            assert_eq!(c.sel, Some(a), "越界不得改选区");
+            assert_eq!(c.hist_at, 0, "越界不得动游标");
+            assert!(c.replay.is_some(), "画面仍停在回放的那条记录上");
+
+            assert!(c.hist_step(false));
+            assert_eq!(c.sel, Some(b));
+            assert!(c.hist_step(false), "`.` 能回到 live（本会话开局的整屏帧）");
+            assert_eq!(c.hist_at, 2, "== hist.len()");
+            assert_eq!((c.areas.clone(), c.sel), (Vec::new(), None));
+            assert!(c.replay.is_none(), "live = 当前帧");
+            assert!(!c.hist_step(false), "已经在最新（提示「已经是最新的截图记录」）");
+
+            /* 会话内改了选区 → **不再压帧**：`hist` / `hist_at` 一个字都不动 */
+            let d = [40, 40, 30, 20];
+            c.sel0 = [40, 40, 0, 0];
+            c.sel = Some(d);
+            c.sync_areas_on_up(true);
+            assert_eq!(c.areas, vec![d], "选区照常生效");
+            assert_eq!(c.hist.len(), 2, "会话内手势不许再往历史里压帧");
+            assert_eq!(c.hist_at, 2, "游标不许被动");
+            assert!(!c.frame_replayed);
+            DeleteObject(bmp);
+            DeleteDC(c.mem);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// B7（AC-27-4 / 5）：`,` 回放到记录 = **换整屏底图**（`replay.is_some()` + 换帧清场）；
+    /// 回放帧上新拖选区 = **整场替换**（AM081-537 判据不变）。
     #[test]
     fn replay_then_new_sel_replaces_the_replayed_frame() {
         unsafe {
-            let (mut c, bmp) = super::bar_preview::mk_ctx(400, 300, Palette::dark());
+            let dir = tmp_dir("b7");
+            let (w, h) = (160, 120);
             let b = [10, 10, 100, 80];
-            /* `on_down` 给 `sel0` 的是按下点的零面积起点矩形，`sel` 才是拖出来的框 */
-            let press = [200, 150, 0, 0];
-            let cc = [200, 150, 200, 100];
-            c.mask_hist = vec![(vec![b], Some(b))];
-            c.mask_at = 1; // == len → "当前/未框选"
-            c.mask_tail_live = true;
+            assert!(hist_commit_dir(
+                &dir,
+                HistJob {
+                    areas: vec![b],
+                    sel: b,
+                    w,
+                    h,
+                    ox: 0,
+                    oy: 0,
+                    rgba: pic(w, h, 5),
+                }
+            ));
+            let (mut c, bmp) = super::bar_preview::mk_ctx(w, h, Palette::dark());
+            c.hist = hist_load_dir(&dir);
+            c.hist_dir = Some(dir.clone());
+            c.hist_at = c.hist.len();
+            /* 换帧前先塞一份标注 / 重做栈：换帧必须把它们清掉（落在旧画面上没意义） */
+            c.ops.push(Op::Rect([20, 20, 40, 40], 0xFF0000, 3, false));
+            c.redo.push(Op::Rect([30, 30, 40, 40], 0x00FF00, 3, false));
 
-            assert!(c.mask_step(true), "`,` 必须先看到上一张交付的选区");
+            assert!(c.hist_step(true), "`,` 必须先看到上一张交付的记录");
+            assert!(c.replay.is_some(), "回放中：当前帧是那条记录的整屏画面");
+            assert!(c.ops.is_empty() && c.redo.is_empty(), "换帧必须清掉落在旧画面上的标注");
+            assert!(c.frame_replayed, "翻出来的选区 = 回放态（AM081-537 判据）");
             assert_eq!((c.areas.clone(), c.sel), (vec![b], Some(b)));
 
+            /* `on_down` 给 `sel0` 的是按下点的零面积起点矩形，`sel` 才是拖出来的框 */
+            let press = [110, 90, 0, 0];
+            let cc = [110, 90, 40, 30];
             c.sel0 = press;
             c.sel = Some(cc);
             c.sync_areas_on_up(true);
 
-            assert_eq!(
-                c.areas,
-                vec![cc],
-                "回放帧的块必须整场换掉（AC-4：新选区不残留上帧遮罩）"
-            );
+            assert_eq!(c.areas, vec![cc], "回放帧的块必须整场换掉（不残留上帧遮罩）");
             assert_eq!(c.sel, Some(cc), "活动选区 = 本次拖出来的那一块");
-            assert_eq!(c.mask_hist.len(), 2, "上一帧与新的最新帧各一条");
-            assert_eq!(
-                c.mask_hist[0],
-                (vec![b], Some(b)),
-                "回放的那一帧要留在栈里（`,` 还能翻回去）"
-            );
-            assert_eq!(
-                c.mask_hist.last(),
-                Some(&(vec![cc], Some(cc))),
-                "新的最新帧只有本次选区一块"
-            );
-            assert_eq!(c.mask_at, 1, "游标停在新的最新帧");
-            assert!(!c.mask_replayed, "压了新帧就不再是回放态");
+            assert_eq!(c.hist.len(), 1, "会话内新框选不入史");
+            assert_eq!(c.hist_at, 0, "游标仍指着那条记录（唯一的一条 = 下标 0）");
+            assert!(c.replay.is_some(), "画面仍是旧帧（不跳 live）");
+            assert!(!c.frame_replayed, "手势已确认 → 不再是回放态");
             DeleteObject(bmp);
             DeleteDC(c.mem);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
-    /// 钉住 AM081-537 的两条边界：
-    /// ① 回放态下对某一块 `MoveSel` / `Resize`（`new_sel == false`）只原地替换那一块，其余块保留；
-    /// ② 会话内（没翻历史、已经压过帧）连拖两块仍是"框外再拖 = 追加一块"，不许被换场清掉。
+    /// B8-①（AC-27-4 ④）：回放帧上 `MoveSel` / `Resize`（`new_sel == false`）只替换被挪那块，其余块保留。
     #[test]
-    fn replay_move_keeps_other_blocks_and_in_session_new_sel_appends() {
+    fn replay_move_keeps_other_blocks() {
         unsafe {
-            let (mut c, bmp) = super::bar_preview::mk_ctx(400, 300, Palette::dark());
+            let dir = tmp_dir("b8a");
+            let (w, h) = (160, 120);
             let a = [10, 10, 100, 80];
-            let b = [40, 60, 120, 90];
-            let a2 = [30, 30, 100, 80]; // `a` 被挪过之后
-            c.mask_hist = vec![(vec![a, b], Some(b))];
-            c.mask_at = 1;
-            c.mask_tail_live = true;
+            let b = [40, 60, 110, 50];
+            let a2 = [30, 30, 100, 80];
+            assert!(hist_commit_dir(
+                &dir,
+                HistJob {
+                    areas: vec![a, b],
+                    sel: b,
+                    w,
+                    h,
+                    ox: 0,
+                    oy: 0,
+                    rgba: pic(w, h, 3),
+                }
+            ));
+            let (mut c, bmp) = super::bar_preview::mk_ctx(w, h, Palette::dark());
+            c.hist = hist_load_dir(&dir);
+            c.hist_dir = Some(dir.clone());
+            c.hist_at = c.hist.len();
 
-            assert!(c.mask_step(true), "`,` 翻出多块帧");
+            assert!(c.hist_step(true), "`,` 翻出多块记录");
             assert_eq!((c.areas.clone(), c.sel), (vec![a, b], Some(b)));
 
             /* 按下落在 `a` 上 → `on_down` 把被按住的块记进 `sel0`，抬起时 `sel` 是挪过的矩形 */
@@ -36516,16 +37650,25 @@ mod am0024_hist_tests {
             c.sel = Some(a2);
             c.sync_areas_on_up(false);
             assert_eq!(c.areas, vec![a2, b], "只替换被挪的那一块，另一块不许丢");
-            assert_eq!(c.mask_hist.last(), Some(&(vec![a2, b], Some(a2))));
+            assert_eq!(c.hist.len(), 1, "历史不许被会话内手势改动");
+            assert_eq!(c.hist_at, 0, "游标不许被动");
+            DeleteObject(bmp);
+            DeleteDC(c.mem);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
-            /* ② 另一个会话：没翻过历史，连拖两块 */
+    /// B8-②（AC-27-7）：会话内连拖两块 → `areas` 追加两块，但 `hist` / `hist_at` 一个字都不动。
+    #[test]
+    fn in_session_new_sel_does_not_enter_history() {
+        unsafe {
             let (mut d, bmp2) = super::bar_preview::mk_ctx(400, 300, Palette::dark());
             let c1 = [10, 10, 100, 80];
             d.sel0 = [10, 10, 0, 0];
             d.sel = Some(c1);
             d.sync_areas_on_up(true);
             assert_eq!(d.areas, vec![c1]);
-            assert!(!d.mask_replayed, "压过帧就不是回放态");
+            assert!(!d.frame_replayed, "没翻过历史就不是回放态");
 
             let c2 = [200, 100, 120, 90];
             d.sel0 = [200, 100, 0, 0];
@@ -36536,9 +37679,171 @@ mod am0024_hist_tests {
                 vec![c1, c2],
                 "会话内框外再拖 = 追加一块（0.4.24 多框选语义不许回退）"
             );
-
+            assert!(
+                d.hist.is_empty(),
+                "会话内中间帧不再进 `,`/`.`（AM-0027 覆盖 AM-0024 AC-5）"
+            );
+            assert_eq!(d.hist_at, 0, "游标（= live 哨兵）不动");
             DeleteObject(bmp2);
             DeleteDC(d.mem);
+        }
+    }
+}
+
+#[cfg(test)]
+mod am0027_rightclick_tests {
+    /*! AM-0027 · **右键两段式**（覆盖 AM-0007 R3 与 R11-1）。
+
+        离屏 `mk_ctx` 直接调 `right_click_rollback`（= `right_click_cancel` 的唯一落地点）：
+        · 有选区 → 右键 #1 只取消**整次框选**（会话 / 画面 / 游标都不动），#2 才退；
+        · 无选区 → 一次退到底（= Esc 最后一档）；
+        · 标注手势 / 浮层开着 → 先让路（① 收笔、② 只收最上层浮层，不越级）。 */
+
+    use super::*;
+
+    /// D1（AC-27-13）：有选区 → 右键 #1 只取消框选（会话活着、不交付）；#2 才退。
+    #[test]
+    fn right_click_clears_selection_without_exiting() {
+        unsafe {
+            let (mut c, bmp) = super::bar_preview::mk_ctx(400, 300, Palette::dark());
+            let a = [10, 10, 100, 80];
+            c.areas = vec![a];
+            c.sel = Some(a);
+            c.sel0 = a;
+            c.ops.push(Op::Rect([20, 20, 40, 40], 0xFF0000, 3, false));
+            c.ops.push(Op::Rect([30, 30, 40, 40], 0x00FF00, 3, false));
+            c.redo.push(Op::Rect([40, 40, 20, 20], 0x0000FF, 3, false));
+
+            /* #1：只取消框选（会话继续、不交付） */
+            assert!(c.right_click_rollback(), "有选区时右键 #1 只取消框选，会话继续");
+            assert!(c.sel.is_none(), "选区要清掉");
+            assert_eq!(c.sel0, [0; 4], "选区起点也要清");
+            assert!(c.areas.is_empty(), "块集合要清空");
+            assert!(
+                c.ops.is_empty() && c.redo.is_empty(),
+                "落在框选上的标注一起清"
+            );
+            assert!(c.done.is_none(), "取消框选不交付、不结束会话（AC-27-13）");
+
+            /* #2：无选区 → 退出 */
+            assert!(!c.right_click_rollback(), "无选区再右键 = 退出");
+            assert_eq!(
+                c.done.as_ref().map(|d| d.action.as_str()),
+                Some("cancel"),
+                "退出 = 与 Esc 同一档（写 done=cancel，不交付）"
+            );
+            DeleteObject(bmp);
+            DeleteDC(c.mem);
+        }
+    }
+
+    /// D2（AC-27-15）：多块 → 一次右键**全部清空**（不是"少一块"）。
+    #[test]
+    fn right_click_clears_all_blocks_at_once() {
+        unsafe {
+            let (mut c, bmp) = super::bar_preview::mk_ctx(400, 300, Palette::dark());
+            let a = [10, 10, 100, 80];
+            let b = [200, 100, 120, 90];
+            c.areas = vec![a, b];
+            c.sel = Some(b);
+            c.sel0 = b;
+            assert!(c.right_click_rollback(), "多块也只取消整次框选（#1 不退出）");
+            assert!(c.areas.is_empty(), "两块必须一起清掉（不许剩一块）");
+            assert!(c.sel.is_none());
+            assert!(c.done.is_none(), "还没退出");
+            assert!(!c.right_click_rollback(), "#2 才退出");
+            DeleteObject(bmp);
+            DeleteDC(c.mem);
+        }
+    }
+
+    /// D3（AC-27-13 后段）：无选区无块 → 一次右键即退（= Esc 那一档）。
+    #[test]
+    fn right_click_without_selection_exits() {
+        unsafe {
+            let (mut c, bmp) = super::bar_preview::mk_ctx(400, 300, Palette::dark());
+            assert!(c.sel.is_none() && c.areas.is_empty(), "前提：没有选区");
+            assert!(!c.right_click_rollback(), "无选区右键 = 一次退到底");
+            assert_eq!(c.done.as_ref().map(|d| d.action.as_str()), Some("cancel"));
+            DeleteObject(bmp);
+            DeleteDC(c.mem);
+        }
+    }
+
+    /// D4（AC-27-14）：回放帧上右键 #1 只清选区/标注，**画面仍停旧帧**、游标不动、不退出；
+    /// #1 之后 `,`/`.` 仍能正常翻。
+    #[test]
+    fn right_click_on_a_replayed_frame_keeps_the_old_frame() {
+        unsafe {
+            let dir = super::am0024_hist_tests::tmp_dir("d4");
+            let (w, h) = (120, 90);
+            let a = [10, 10, 60, 40];
+            assert!(hist_commit_dir(
+                &dir,
+                HistJob {
+                    areas: vec![a],
+                    sel: a,
+                    w,
+                    h,
+                    ox: 0,
+                    oy: 0,
+                    rgba: super::am0024_hist_tests::pic(w, h, 6),
+                }
+            ));
+            let (mut c, bmp) = super::bar_preview::mk_ctx(w, h, Palette::dark());
+            c.hist = hist_load_dir(&dir);
+            c.hist_dir = Some(dir.clone());
+            c.hist_at = c.hist.len();
+            assert!(c.hist_step(true), "`,` 回放到那条记录");
+            assert_eq!(c.hist_at, 0);
+            assert!(c.replay.is_some(), "前提：正在回放旧帧");
+
+            assert!(c.right_click_rollback(), "回放帧上 #1 只取消框选，不退出");
+            assert!(c.replay.is_some(), "画面仍停在旧画面的整屏帧（不跳 live）");
+            assert_eq!(c.hist_at, 0, "游标不动");
+            assert!(c.areas.is_empty() && c.sel.is_none(), "选区清空");
+            assert!(c.done.is_none(), "不退出");
+
+            /* #1 之后还能正常翻（不是卡死态）：`.` 回 live（一共只有 1 条 → 下标 1 == len） */
+            assert!(c.hist_step(false), "#1 之后 `.` 仍能翻回 live");
+            assert!(c.replay.is_none(), "回到 live 帧");
+            assert_eq!(c.hist_at, c.hist.len(), "游标 = live 哨兵");
+            assert!(!c.right_click_rollback(), "此时无选区 → 下一次右键 = 退出");
+            DeleteObject(bmp);
+            DeleteDC(c.mem);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// D5（AC-27-16 ②③）：① 正在画一笔 → 右键**先收笔**（选区还在）；
+    /// ② 浮层开着 → 右键**只收那一层**（选区还在、不越级）。
+    #[test]
+    fn right_click_ends_a_stroke_and_closes_the_overlay_first() {
+        unsafe {
+            let (mut c, bmp) = super::bar_preview::mk_ctx(400, 300, Palette::dark());
+            let a = [10, 10, 200, 150];
+            c.areas = vec![a];
+            c.sel = Some(a);
+            c.sel0 = a;
+            /* ① 画一笔（`Drag::Draw`）当中右键 */
+            c.tool = Tool::Rect;
+            c.anchor = (20, 20);
+            c.cur = (120, 100);
+            c.pts = vec![(20, 20), (120, 100)];
+            c.drag = Drag::Draw;
+            assert!(c.right_click_rollback(), "画一笔当中右键 = 先收笔，会话继续");
+            assert_eq!(c.ops.len(), 1, "这一笔要落库（不是丢掉）");
+            assert_eq!(c.sel, Some(a), "收笔不许碰选区");
+            assert!(c.areas.contains(&a), "块集合不许被动");
+            assert!(matches!(c.drag, Drag::None), "手势要收");
+
+            /* ② 浮层开着（最上层是菜单）+ 有选区 → 只收那一层 */
+            c.menu_open = true;
+            assert!(c.right_click_rollback(), "浮层开着时右键 = 只收那一层");
+            assert!(!c.menu_open, "菜单要收掉");
+            assert_eq!(c.sel, Some(a), "收浮层不许碰选区（不越级）");
+            assert!(c.areas.contains(&a));
+            assert!(c.done.is_none(), "两步都不退出会话");
             DeleteObject(bmp);
             DeleteDC(c.mem);
         }
