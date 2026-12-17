@@ -52,6 +52,7 @@ pub mod shelf_rule;
 pub mod shellthumb;
 pub mod thumb;
 pub mod trash;
+pub mod undo;
 pub mod watch;
 
 use std::collections::HashMap;
@@ -76,6 +77,19 @@ pub struct FsSync {
     pub new_dirs: usize,
     /// 这一轮里新增/更新的文件行数
     pub files: usize,
+}
+
+/// `App::delete_dir` 的结果（AM-0025）。
+///
+/// **`Gone` 不是错误**：目录本来就不在盘上了 → 只摘索引（AC-25-5），前端给一句
+/// 「目录已不存在，已从索引移除」。其它任何拒绝/失败一律走 `Err(String)`（前端出红 toast）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DirDelete {
+    /// 已送 Windows 回收站 + 已摘索引
+    Deleted { name: String },
+    /// 目录已不在盘上 → 只摘索引（不碰磁盘）
+    Gone { name: String },
 }
 
 /// 程序所在目录（`assetmanager.exe` 旁边）。截图库、`cache\`、还有 0.5.7 起的
@@ -286,6 +300,40 @@ fn copy_tree(src: &Path, dst: &Path, m: &mut Migration) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 把一个 SQLite 值转成"记账用的字符串"：`NULL` → `None`、数字 → 十进制串、文本原样。
+/// 与 [`col_value`] 互为逆操作（那边按列名还原回整数列）。
+fn sql_value_text(v: &rusqlite::types::Value) -> Option<String> {
+    use rusqlite::types::Value;
+    match v {
+        Value::Null => None,
+        Value::Integer(i) => Some(i.to_string()),
+        Value::Real(f) => Some(f.to_string()),
+        Value::Text(s) => Some(s.clone()),
+        Value::Blob(_) => None,
+    }
+}
+
+/// `apply_sub` 里 `ColSet` 用：把"字符串承载的 before/after"转回 SQLite 值。
+///
+/// 为什么值是字符串：`Sub::ColSet` 要把 `assets.rating`（**整数**）、`assets.note`（文本）、
+/// `shelves.grp`（**可空整数**）装进同一个 `Vec<(i64, Option<String>, Option<String>)>`，
+/// 只能统一成"可空的字符串"。写回时按**列名**还原成整数列 —— 否则 SQLite 的列亲和性
+/// 虽然也会把 `"3"` 转成 3，但 `rating` 写进 `"3"` 这种脏值会让后续比较全乱。
+fn col_value(col: &str, v: &Option<String>) -> rusqlite::types::Value {
+    use rusqlite::types::Value;
+    match v {
+        None => Value::Null,
+        Some(s) if col == "rating" || col == "grp" || col == "sort" || col == "rule_cnt"
+            || col == "item_cnt" || col == "cnt_at" => {
+            match s.parse::<i64>() {
+                Ok(n) => Value::Integer(n),
+                Err(_) => Value::Text(s.clone()),
+            }
+        }
+        Some(s) => Value::Text(s.clone()),
+    }
+}
+
 /// 一个已打开的素材库。
 pub struct Lib {
     pub id: i64,
@@ -316,6 +364,12 @@ pub struct App {
     /// 用途只有一个：读标签 / 分组 / 快照时把内置库**合并**进当前库的视图
     /// （owner 2026-11-20：内置库的数据一直在，且与选择的库合并；素材不混）。
     pub builtin_roots: Vec<String>,
+    /// **主窗会话级撤销 / 重做命令簿**（AM-0023）。
+    ///
+    /// 刻意**只活在内存**（`undo::Journal` 里就两个 `Vec`）：进程结束即空 ——
+    /// 「只允许撤回这次打开软件之后的操作」这条产品口径由类型层面保证，
+    /// 不需要任何"退出时清空"的代码，也不会写进库里污染下次会话。
+    pub journal: undo::Journal,
 }
 
 /// 0.8 分类数据的访问适配（**纯加法**：旧方法一个都没动）。
@@ -440,6 +494,7 @@ impl App {
             thumbs,
             current: None,
             builtin_roots: Vec::new(),
+            journal: undo::Journal::new(),
         };
         /* 老库文件还在数据目录里飘着 → 搬到各自库根的 `.AssetManager/lib.db`。
            必须在 reload 之前做：搬完注册行里记的路径才是新位置。 */
@@ -1398,7 +1453,29 @@ impl App {
         }
         list.sort_by_key(|p| p.len());
 
-        for path in list {
+        /* AM-0025 F1：把每个报上来的那一层的**父层**也纳入本次对账。
+           为什么必须这样：`watch.rs` 报上来的是"事件路径所在的目录"——删非空目录时
+           它可能是被删目录里的子项（路径 `…\A\B\f`）→ 映射成 `B`；等这一批 flush 时
+           `B` 的行可能已经没了（`dir_id_by_path` / `find_dir_id_norm` 都查不到）→
+           旧代码在这里 `continue`，于是**父层 `A` 的 `dir_children` 永远没人对账**，
+           侧栏那条"磁盘上已经不在"的子目录行就一直留着（owner 2026-12-17 截图 2）。
+           多对账一层不会误伤：本函数对每一层只做「它自己的子目录行 + 这一层的文件」，
+           幂等；库根例外（`is_root`）对扩展出来的父层同样生效（AC-25-12）。 */
+        let mut expanded: Vec<String> = list.clone();
+        for p in &list {
+            if let Some(parent) = Path::new(p).parent().and_then(|x| x.to_str()) {
+                let q = norm_keep_case(parent);
+                if !q.is_empty() && !expanded.iter().any(|x| x.eq_ignore_ascii_case(&q)) {
+                    expanded.push(q);
+                }
+            }
+        }
+        expanded.sort_by_key(|p| p.len());
+
+        for path in expanded {
+            /* `FsSync.dirs/files` 只统计**报上来的那些层**（调用方/日志的口径）：
+               扩展出来的父层只是安全对账，不该把"对账了几层"翻倍。 */
+            let reported = list.iter().any(|x| x.eq_ignore_ascii_case(&path));
             let Some(lib_id) = self.lib_for_path(&path) else { continue };
             /* 库根没了：跳过（见方法注释第 1 条的例外） */
             let is_root = self
@@ -1510,8 +1587,10 @@ impl App {
             /* ③ 这一层的**文件**对账（外部新建/删除文件） */
             match scan::scan_one_dir(&mut l.conn, &path) {
                 Ok(st) => {
-                    out.dirs += 1;
-                    out.files += st.files as usize;
+                    if reported {
+                        out.dirs += 1;
+                        out.files += st.files as usize;
+                    }
                 }
                 Err(_) => {
                     /* 读不动这一层（权限 / 刚被删）：计数链还是要跟上，别让侧栏数字卡在旧值 */
@@ -1520,6 +1599,88 @@ impl App {
             }
         }
         Ok(out)
+    }
+
+    /// 删除一个**子文件夹**（AM-0025）：整个文件夹（含内容）→ Windows 回收站，**成功后**摘索引。
+    ///
+    /// 为什么不用应用内回收站（`trash::put`）：那条是"删除素材"用的、软件内可还原；
+    /// owner 2026-12-17 的口径是「整夹进系统回收站 + 从索引摘掉」→ 软件内**不可撤销**
+    /// （不写 `ops`、不进主窗撤销栈）。
+    ///
+    /// 顺序（硬约束）：① 校验（失败关闭，不触盘）→ ② `trash::delete` → ③ 成功之后才
+    /// `purge_subtree_by_id` + `recalc_dir_chain(parent)`。② 失败 → 立即 `Err`，索引不动。
+    /// 副作用：真实移动磁盘上的目录到系统回收站 + 删索引行；失败不改库。
+    pub fn delete_dir(&mut self, path: &str) -> Result<DirDelete, String> {
+        /* ① 越界一律拒绝（AC-25-7） */
+        if path.split(['/', '\\']).any(|s| s == "..") {
+            return Err("拒绝删除文件夹：路径非法".to_string());
+        }
+        let p = norm_keep_case(path);
+        if p.is_empty() {
+            return Err("拒绝删除文件夹：路径为空".to_string());
+        }
+        let Some(lib_id) = self.lib_for_path(&p) else {
+            return Err(format!("拒绝删除文件夹：不属于任何素材库：{path}"));
+        };
+        /* 库根（含内置库根）永不删：先算 is_root 再借 lib_mut（借用冲突） */
+        let np = norm_path(&p);
+        let is_root = self
+            .libs
+            .iter()
+            .any(|l| l.id == lib_id && norm_path(&l.root) == np)
+            || self.builtin_roots.iter().any(|r| norm_path(r) == np);
+        if is_root {
+            return Err("拒绝删除文件夹：不能删除素材库根目录（请用「从素材库移除」）".to_string());
+        }
+        let l = self.lib_mut(lib_id)?;
+        let id = match db::dir_id_by_path(&l.conn, &p)? {
+            Some(v) => Some(v),
+            None => db::find_dir_id_norm(&l.conn, &p)?,
+        };
+        let on_disk = Path::new(&p).is_dir();
+        let name = Path::new(&p)
+            .file_name()
+            .map(|x| x.to_string_lossy().to_string())
+            .unwrap_or_else(|| p.clone());
+
+        if !on_disk {
+            /* 已经不在盘上（陈旧行）→ 只摘索引，不算失败（AC-25-5）；
+               索引里也没有 → 那它连目录都不是 → 拒绝 */
+            let Some(id) = id else {
+                return Err(format!("拒绝删除文件夹：不是目录：{path}"));
+            };
+            let parent = dir_parent(&l.conn, id);
+            db::purge_subtree_by_id(&l.conn, id)?;
+            if let Some(pid) = parent {
+                let _ = db::recalc_dir_chain(&l.conn, pid);
+            }
+            return Ok(DirDelete::Gone { name });
+        }
+
+        /* ② 送 Windows 回收站（系统 API、普通权限；失败关闭）。
+           注意写法：本文件自己有一个 `pub mod trash`（应用内回收站），
+           裸写 `trash::delete` 会解析到那个模块 —— 必须 `::trash` 才是系统回收站的 crate。 */
+        ::trash::delete(Path::new(&p)).map_err(|e| {
+            let s = e.to_string();
+            let low = s.to_lowercase();
+            if low.contains("80070005") || low.contains("denied") || low.contains("拒绝") {
+                "删除文件夹失败：权限不足（里面可能有文件被别的程序占用，或没有删除权限）".to_string()
+            } else if low.contains("80070020") || low.contains("80070021") || low.contains("sharing") {
+                "删除文件夹失败：里面正有文件被别的程序占用".to_string()
+            } else {
+                format!("删除文件夹失败：系统回收站拒绝了这次删除：{s}")
+            }
+        })?;
+
+        /* ③ 成功之后才摘索引 + 重算父链（此刻目录已经不在盘上了） */
+        if let Some(id) = id {
+            let parent = dir_parent(&l.conn, id);
+            db::purge_subtree_by_id(&l.conn, id)?;
+            if let Some(pid) = parent {
+                let _ = db::recalc_dir_chain(&l.conn, pid);
+            }
+        }
+        Ok(DirDelete::Deleted { name })
     }
 
     /// 把**刚建出来的空目录**写进索引，返回它的目录 id。
@@ -1588,8 +1749,31 @@ impl App {
 
     /* ------------------------------------------------------------ 人写字段 */
 
-    pub fn set_rating(&mut self, ids: &[i64], rating: i32) -> Result<usize, String> {
-        let mut n = 0;
+    /// 读一批 gid 的某一列（文本形式）—— AM-0023 记账要"写之前的旧值"。
+    ///
+    /// 统一成 `Option<String>`：`Sub::ColSet` 的 before/after 就是这个形状（见 `undo.rs`）。
+    /// 列名来自调用点（`rating` / `note` / `source`），都是仓内常量，不接受外部输入。
+    pub fn asset_col(&self, gids: &[i64], col: &str) -> Vec<Option<String>> {
+        let mut out = Vec::with_capacity(gids.len());
+        for g in gids {
+            let (lib_id, local) = ungid(*g);
+            let v = match self.lib(lib_id) {
+                Ok(l) => l
+                    .conn
+                    .query_row(
+                        &format!("SELECT {col} FROM assets WHERE id = ?1"),
+                        rusqlite::params![local],
+                        |r| r.get::<_, rusqlite::types::Value>(0),
+                    )
+                    .ok(),
+                Err(_) => None,
+            };
+            out.push(v.as_ref().and_then(sql_value_text));
+        }
+        out
+    }
+
+    pub fn set_rating(&mut self, ids: &[i64], rating: i32) -> Result<usize, String> {        let mut n = 0;
         for (lib_id, locals) in ids::group_by_lib(ids) {
             let l = self.lib_mut(lib_id)?;
             n += db::set_rating(&l.conn, &locals, rating)?;
@@ -1682,24 +1866,306 @@ impl App {
         Ok(v)
     }
 
-    /* ------------------------------------------------------------ 撤销 / 缓存 */
+    /* ------------------------------------------------ 撤销 / 重做（AM-0023） */
 
-    /// 撤销上一次文件操作。拆库后要**先比时间戳**才知道该撤哪个库的那一条。
+    /// 撤销上一次文件操作。**保留**只为老调用方（壳层现在走 [`App::undo_step`]）：
+    /// 退化成"命令簿里还有什么就撤什么"，不再单独读 `ops` 表 —— 两套撤销并存会让
+    /// 用户按一次 Ctrl+Z 撤出两件不同的事（AM-0023 的设计口径 1）。
     pub fn undo(&mut self) -> Result<String, String> {
-        let mut best: Option<(i64, i64)> = None; // (ts, lib_id)
-        for l in &self.libs {
-            if let Ok(Some((_, _, payload_ts))) = db::last_undoable_op_with_ts(&l.conn) {
-                if best.map(|(ts, _)| payload_ts > ts).unwrap_or(true) {
-                    best = Some((payload_ts, l.id));
+        let (out, _dirty) = self.undo_step(None)?;
+        if !out.applied {
+            return Err(if out.message.is_empty() {
+                "没有可撤销的操作".into()
+            } else {
+                out.message
+            });
+        }
+        Ok(out.message)
+    }
+
+    /// 撤回一步（AC-13..AC-19）。`limit = Some(n)` 时先对齐深度上限
+    /// （前端 `prefs.undoSteps` 是唯一真源）。返回 `(出参, 需要重扫的脏目录)`。
+    pub fn undo_step(
+        &mut self,
+        limit: Option<u32>,
+    ) -> Result<(undo::UndoOutcome, Vec<PathBuf>), String> {
+        if let Some(n) = limit {
+            self.journal.set_limit(n as usize);
+        }
+        let Some(mut step) = self.journal.pop_undo() else {
+            /* 空栈 = **静默**：不写库、不报红（`applied:false` + 空 message） */
+            return Ok((undo::UndoOutcome::silent(), Vec::new()));
+        };
+        let mut dirty: Vec<PathBuf> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        let mut failed: Option<String> = None;
+        /* `subs` 存的就是 **undo 顺序** → 正序走（`redo` 才倒序） */
+        for sub in step.subs.iter_mut() {
+            match self.apply_sub(sub, false, &mut dirty) {
+                Ok(Some(m)) => notes.push(m),
+                Ok(None) => {}
+                Err(e) => {
+                    failed = Some(e);
+                    break;
                 }
             }
         }
-        let Some((_, lib_id)) = best else {
-            return Err("没有可撤销的操作".into());
+        if let Some(e) = failed {
+            /* 失败保护：这一步**退回**撤销栈（下次还能再撤），原因回给前端出红字 */
+            self.journal.push_undo_back(step);
+            return Ok((undo::UndoOutcome::bad(format!("撤销未完成：{e}")), dirty));
+        }
+        let msg = if notes.is_empty() {
+            "已撤销".to_string()
+        } else {
+            notes.join("；")
         };
-        let l = self.lib_mut(lib_id)?;
-        let ops = fsops::FsOps::new(&l.conn);
-        ops.undo_last()
+        self.journal.push_redo(step);
+        Ok((undo::UndoOutcome::ok(msg), dirty))
+    }
+
+    /// 重做一步（与 [`App::undo_step`] 同一套栈、同一个深度上限）。
+    pub fn redo_step(
+        &mut self,
+        limit: Option<u32>,
+    ) -> Result<(undo::UndoOutcome, Vec<PathBuf>), String> {
+        if let Some(n) = limit {
+            self.journal.set_limit(n as usize);
+        }
+        let Some(mut step) = self.journal.pop_redo() else {
+            return Ok((undo::UndoOutcome::silent(), Vec::new()));
+        };
+        let mut dirty: Vec<PathBuf> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        let mut failed: Option<String> = None;
+        let n = step.subs.len();
+        for i in 0..n {
+            let sub = &mut step.subs[n - 1 - i];
+            match self.apply_sub(sub, true, &mut dirty) {
+                Ok(Some(m)) => notes.push(m),
+                Ok(None) => {}
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = failed {
+            self.journal.push_redo_back(step);
+            return Ok((undo::UndoOutcome::bad(format!("重做未完成：{e}")), dirty));
+        }
+        let msg = if notes.is_empty() {
+            "已重做".to_string()
+        } else {
+            notes.join("；")
+        };
+        self.journal.push_undo_back(step);
+        Ok((undo::UndoOutcome::ok(msg), dirty))
+    }
+
+    /// 把**一个**子操作写回去：`redo = false` 写 before、`true` 写 after。
+    ///
+    /// 返回 `Ok(Some(提醒))` 时那句提醒会拼进最终提示（"有 2 项因原位置同名被跳过"）。
+    /// 条目里的 `ids` 会在重放后被**回写**（回收站条目的 id 会换）——所以收 `&mut Sub`。
+    fn apply_sub(
+        &mut self,
+        sub: &mut undo::Sub,
+        redo: bool,
+        dirty: &mut Vec<PathBuf>,
+    ) -> Result<Option<String>, String> {
+        match sub {
+            undo::Sub::ColSet { table, col, rows } => {
+                let sql = format!("UPDATE {table} SET {col} = ?1 WHERE id = ?2");
+                for (id, before, after) in rows.iter() {
+                    let want = if redo { after } else { before };
+                    let val = col_value(col, want);
+                    if *table == "assets" {
+                        /* `assets` 的行 id 是跨库 gid：先拆回 (库号, 库内 id) 再找那个库 */
+                        let (lib_id, local) = ungid(*id);
+                        let l = self.lib(lib_id)?;
+                        l.conn
+                            .execute(&sql, rusqlite::params![val, local])
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        self.reg
+                            .execute(&sql, rusqlite::params![val, *id])
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok(None)
+            }
+            undo::Sub::TableRow { table, pk, before, after } => {
+                let row = if redo { after } else { before };
+                match row {
+                    None => {
+                        self.reg
+                            .execute(
+                                &format!("DELETE FROM {table} WHERE id = ?1"),
+                                rusqlite::params![*pk],
+                            )
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Some(r) => {
+                        let cols: Vec<&str> = r.keys().map(|k| k.as_str()).collect();
+                        let marks = vec!["?"; cols.len()].join(",");
+                        let sql = format!(
+                            "INSERT OR REPLACE INTO {table} ({}) VALUES ({marks})",
+                            cols.join(",")
+                        );
+                        let vals: Vec<rusqlite::types::Value> = r.values().cloned().collect();
+                        self.reg
+                            .execute(&sql, rusqlite::params_from_iter(vals.iter()))
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok(None)
+            }
+            undo::Sub::Members { shelf, added, removed } => {
+                /* undo：删掉这次加的、加回这次摘的；redo 正相反 */
+                let (del, add): (&Vec<i64>, &Vec<i64>) = if redo {
+                    (removed, added)
+                } else {
+                    (added, removed)
+                };
+                if !del.is_empty() {
+                    shelf::ShelfStore::remove_items(self.shelf_db(), *shelf, del)
+                        .map_err(|e| e.to_string())?;
+                }
+                if !add.is_empty() {
+                    shelf::ShelfStore::add_items(self.shelf_db(), *shelf, add)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(None)
+            }
+            undo::Sub::TrashPut { ids, paths } => {
+                let ps: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+                for p in &ps {
+                    if let Some(d) = p.parent() {
+                        dirty.push(d.to_path_buf());
+                    }
+                }
+                if redo {
+                    /* 再送一次回收站 —— **id 会换**，回写进条目才撤得回来 */
+                    let entries = trash::put(&self.data_dir, &ps).map_err(|e| e.to_string())?;
+                    *ids = entries.iter().map(|e| e.id.clone()).collect();
+                } else if !ids.is_empty() {
+                    trash::restore_to(&self.data_dir, ids, None).map_err(|e| e.to_string())?;
+                }
+                Ok(None)
+            }
+            undo::Sub::TrashRestore { ids, paths } => {
+                let ps: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+                for p in &ps {
+                    if let Some(d) = p.parent() {
+                        dirty.push(d.to_path_buf());
+                    }
+                }
+                if redo {
+                    trash::restore_to(&self.data_dir, ids, None).map_err(|e| e.to_string())?;
+                } else {
+                    let entries = trash::put(&self.data_dir, &ps).map_err(|e| e.to_string())?;
+                    *ids = entries.iter().map(|e| e.id.clone()).collect();
+                }
+                Ok(None)
+            }
+            undo::Sub::FsMove { pairs } => {
+                let list: Vec<(String, String)> = if redo {
+                    pairs.clone()
+                } else {
+                    pairs.iter().map(|(f, t)| (t.clone(), f.clone())).collect()
+                };
+                Ok(Some(self.move_pairs_skip(&list, dirty)))
+            }
+            undo::Sub::FsRename { from, to } => {
+                let (src, dst) = if redo {
+                    (to.clone(), from.clone())
+                } else {
+                    (from.clone(), to.clone())
+                };
+                Ok(Some(self.move_pairs_skip(&[(src, dst)], dirty)))
+            }
+            undo::Sub::FsMkdir { path } => {
+                let p = PathBuf::from(path.as_str());
+                if let Some(d) = p.parent() {
+                    dirty.push(d.to_path_buf());
+                }
+                if redo {
+                    std::fs::create_dir_all(&p).map_err(|e| format!("建文件夹失败：{e}"))?;
+                    Ok(None)
+                } else {
+                    /* 只删**空**目录：里面有东西就不动（宁可留给用户，也绝不递归删他的文件） */
+                    match std::fs::remove_dir(&p) {
+                        Ok(_) => Ok(None),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                        Err(_) => Ok(Some("文件夹里还有东西，没有删（不递归删文件）".to_string())),
+                    }
+                }
+            }
+            undo::Sub::BoardRows { table, board, rows } => {
+                /* DEF-22-2：删分类会连带把该板 key 的摆位/便签/连线/标注清掉
+                   （重做侧 `Members` 的 `remove_items` 清 `board_items`）。undo = 整批
+                   `INSERT OR REPLACE` 回去（行快照按可写列读，主键原样）；redo = 按板 key 再删一次。 */
+                if redo {
+                    self.reg
+                        .execute(
+                            &format!("DELETE FROM {table} WHERE board = ?1"),
+                            rusqlite::params![board.as_str()],
+                        )
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    for r in rows.iter() {
+                        let cols: Vec<&str> = r.keys().map(|k| k.as_str()).collect();
+                        let marks = vec!["?"; cols.len()].join(",");
+                        let sql = format!(
+                            "INSERT OR REPLACE INTO {table} ({}) VALUES ({marks})",
+                            cols.join(",")
+                        );
+                        let vals: Vec<rusqlite::types::Value> = r.values().cloned().collect();
+                        self.reg
+                            .execute(&sql, rusqlite::params_from_iter(vals.iter()))
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// 按 `(from, to)` 搬一批文件，**绝不覆盖同名** —— 目标已存在就跳过并计数。
+    /// 返回给用户看的一句话（跳过 / 失败都如实说，不静默）。
+    fn move_pairs_skip(&self, list: &[(String, String)], dirty: &mut Vec<PathBuf>) -> String {
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+        for (from, to) in list {
+            let (src, dst) = (Path::new(from), Path::new(to));
+            if let Some(d) = src.parent() {
+                dirty.push(d.to_path_buf());
+            }
+            if let Some(d) = dst.parent() {
+                dirty.push(d.to_path_buf());
+            }
+            if !src.exists() {
+                failed += 1;
+                continue;
+            }
+            if dst.exists() {
+                /* 原位置已经有同名文件 → 跳过（Windows 的 rename 是"替换"，会静默冲掉） */
+                skipped += 1;
+                continue;
+            }
+            if let Some(d) = dst.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            if std::fs::rename(src, dst).is_err() {
+                failed += 1;
+            }
+        }
+        match (failed, skipped) {
+            (0, 0) => "已撤销上一次文件操作".to_string(),
+            (f, 0) => format!("完成，但有 {f} 项失败（可能已被占用）"),
+            (0, s) => format!("有 {s} 项因原位置已存在同名文件被跳过（没有覆盖）"),
+            (f, s) => format!("{f} 项失败，{s} 项因原位置同名被跳过（没有覆盖）"),
+        }
     }
 
     /// 缩略图缓存淘汰（跨库按 last_used 统一排序）。返回 (淘汰前总量, 释放字节)。
@@ -2768,6 +3234,15 @@ impl App {
 
 
 /* -------------------------------------------------------------- 工具函数 */
+
+/// 某个目录行的 `parent_id`（没有父行 / 查不到 → `None`）。
+///
+/// `delete_dir` / `sync_fs_dirs` 摘子树之后都要顺着父链重算计数 —— 这是唯一读 `parent_id` 的地方。
+fn dir_parent(c: &rusqlite::Connection, id: i64) -> Option<i64> {
+    c.query_row("SELECT parent_id FROM dirs WHERE id=?1", [id], |r| r.get(0))
+        .ok()
+        .flatten()
+}
 
 fn norm_path(p: &str) -> String {
     /* 0.4.24：除了统一斜杠/小写，还要**逐段折叠 `.` 与 `..`**。
@@ -4340,6 +4815,172 @@ mod tests {
         assert!(beta_row.has_children, "新目录补行后 beta 又有孩子了");
         assert_eq!(app.dir_node(beta_row.id).unwrap().unwrap().child_cnt, 1);
         assert_eq!(app.tree(None).unwrap()[0].asset_cnt, 3, "库根 1→3");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /* ---------------- AM-0025：删除子文件夹（整夹进系统回收站 + 摘索引） ---------------- */
+
+    /// 钉住 AC-25-7：越界一律拒绝（失败关闭）—— 一律 `Err`，且**磁盘与索引一个字节都不动**。
+    /// 覆盖：库外路径 / 含 `..` / 库根 / 内置库根 / 不是目录且无行。
+    #[test]
+    fn delete_dir_refuses_outside_root_and_non_dir() {
+        let d = tmp("deldirneg");
+        let lib = d.join("lib");
+        let sub = lib.join("sub");
+        let outside = d.join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(sub.join("a.png"), b"x").unwrap();
+
+        let mut app = App::open(d.join("data")).unwrap();
+        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
+        /* 内置库根：壳层在启动时注入进来（core 只认结果，见 `builtin_roots`） */
+        app.set_builtin_roots(vec![lib.to_string_lossy().to_string()]);
+
+        /* ① 不在任何库里 */
+        let e = app.delete_dir(&outside.to_string_lossy()).unwrap_err();
+        assert!(e.contains("不属于任何素材库"), "库外路径必须被拒：{e}");
+        assert!(outside.is_dir(), "被拒的路径不许被碰");
+
+        /* ② 含 `..` 段（哪怕折叠后看着在库内） */
+        let tricky = format!("{}\\sub\\..\\..\\outside", lib.to_string_lossy());
+        let e = app.delete_dir(&tricky).unwrap_err();
+        assert!(e.contains("路径非法"), "含 `..` 的路径必须被拒：{e}");
+
+        /* ③ 库根（用户库根 + 内置库根都不许删） */
+        let e = app.delete_dir(&lib.to_string_lossy()).unwrap_err();
+        assert!(e.contains("素材库根目录"), "库根必须被拒：{e}");
+        assert!(lib.is_dir() && sub.is_dir(), "库根与子目录都必须还在盘上");
+        let e = app.delete_dir(&format!("{}\\", lib.to_string_lossy())).unwrap_err();
+        assert!(e.contains("素材库根目录"), "末尾带反斜杠的库根同样被拒：{e}");
+
+        /* ④ 不是目录、索引里也没有这一行 → 拒绝（不是 Gone） */
+        let ghost = lib.join("nope");
+        let e = app.delete_dir(&ghost.to_string_lossy()).unwrap_err();
+        assert!(e.contains("不是目录"), "不存在的路径且无索引行必须被拒：{e}");
+
+        /* 全程索引没动：sub 还在，素材还在 */
+        assert_eq!(app.total().unwrap(), 1);
+        let root = app.tree(None).unwrap().remove(0);
+        assert!(app.tree(Some(root.id)).unwrap().iter().any(|k| k.name == "sub"));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 钉住 AC-25-3 / AC-25-4：成功路径走系统回收站（目录从盘上消失）→ 才摘索引 →
+    /// 父链计数跟上。含**非空 + 嵌套**（一次进回收站的是整棵子树）。
+    #[test]
+    fn delete_dir_trashes_subfolder_then_purges_index() {
+        let d = tmp("deldiroid");
+        let lib = d.join("lib");
+        let target = lib.join("target");
+        let deep = target.join("deep");
+        let keep = lib.join("keep");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(target.join("a.png"), b"x").unwrap();
+        std::fs::write(deep.join("b.png"), b"x").unwrap();
+        std::fs::write(keep.join("c.png"), b"x").unwrap();
+
+        let mut app = App::open(d.join("data")).unwrap();
+        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
+        assert_eq!(app.total().unwrap(), 3);
+        let root = app.tree(None).unwrap().remove(0);
+        assert_eq!(root.asset_cnt, 3);
+
+        let out = app.delete_dir(&target.to_string_lossy()).unwrap();
+        assert_eq!(
+            out,
+            DirDelete::Deleted { name: "target".to_string() },
+            "成功要回 Deleted + 名字（前端 toast 用它）"
+        );
+        /* 磁盘：整棵子树被回收站搬走（非空 + 嵌套）；同级目录不受影响 */
+        assert!(!target.exists(), "被删目录必须已不在原路径");
+        assert!(keep.join("c.png").is_file(), "同级目录的文件一个都不能动");
+        /* 索引：该子树的行一起没了，父链计数重算 */
+        assert_eq!(app.total().unwrap(), 1, "只剩 keep/c.png");
+        let kids = app.tree(Some(root.id)).unwrap();
+        assert_eq!(kids.len(), 1, "被删目录的行必须从树里消失");
+        assert_eq!(kids[0].name, "keep");
+        assert_eq!(app.tree(None).unwrap()[0].asset_cnt, 1, "库根计数要跟着减");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 钉住 AC-25-5：陈旧行（磁盘上已经没了，索引里还有行）→ **不是失败**，只摘索引。
+    #[test]
+    fn delete_dir_vanished_dir_only_purges_index() {
+        let d = tmp("deldirgone");
+        let lib = d.join("lib");
+        let target = lib.join("stale");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("a.png"), b"x").unwrap();
+
+        let mut app = App::open(d.join("data")).unwrap();
+        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
+        let root = app.tree(None).unwrap().remove(0);
+        assert_eq!(root.asset_cnt, 1);
+
+        /* 外部先把它删了（模拟 owner 截图 2 里那几条陈旧行） */
+        std::fs::remove_dir_all(&target).unwrap();
+
+        let out = app.delete_dir(&target.to_string_lossy()).unwrap();
+        assert_eq!(out, DirDelete::Gone { name: "stale".to_string() });
+        assert!(app.tree(Some(root.id)).unwrap().is_empty(), "陈旧行必须被摘掉");
+        assert_eq!(app.total().unwrap(), 0, "对应素材行一起摘掉");
+        assert_eq!(app.tree(None).unwrap()[0].asset_cnt, 0, "父链计数要重算");
+
+        /* 幂等：再点一次 → 索引里已经没有这一行了 → Err（不是目录，AC-25-7） */
+        let e = app.delete_dir(&target.to_string_lossy()).unwrap_err();
+        assert!(e.contains("不是目录"), "第二次点同一个已摘行的路径必须是拒绝：{e}");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 钉住 AM-0025 F1（AC-25-9 / AC-25-15 的根因 R1）：事件只报到"被删的那一层"时，
+    /// **父层也必须被对账** —— 否则同一批被删掉的兄弟子目录行会永远留在侧栏。
+    ///
+    /// 最小复现 = owner 截图 2：外部一次删掉两个子文件夹（`A\B` 与 `A\D`，A 还在），
+    /// 事件只报了 `A\B`。旧代码把 B 自己摘了（`recalc_dir_chain` 只改计数），
+    /// `A` 的 `dir_children` 这一批**根本没被对账** → D 那条 0 项行就一直挂着。
+    #[test]
+    fn sync_fs_dirs_reconciles_parent_when_reported_layer_is_deep_and_unknown() {
+        let d = tmp("fsparent");
+        let lib = d.join("lib");
+        let a = lib.join("A");
+        let b = a.join("B");
+        let d2 = a.join("D");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        std::fs::write(b.join("x.png"), b"x").unwrap();
+        std::fs::write(d2.join("y.png"), b"y").unwrap();
+
+        let mut app = App::open(&d).unwrap();
+        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
+        assert_eq!(app.total().unwrap(), 2);
+        let root = app.tree(None).unwrap().remove(0);
+        let a_id = app
+            .tree(Some(root.id))
+            .unwrap()
+            .into_iter()
+            .find(|k| k.name == "A")
+            .expect("A 该在树里")
+            .id;
+        assert_eq!(app.tree(Some(a_id)).unwrap().len(), 2, "A 下面有 B 与 D");
+
+        /* 外部一次删掉两个兄弟子目录（A 自己还在） */
+        std::fs::remove_dir_all(&b).unwrap();
+        std::fs::remove_dir_all(&d2).unwrap();
+
+        /* 事件只报到被删的那一层 `A\B`（watch 的映射结果） */
+        let st = app.sync_fs_dirs(&[b.to_string_lossy().to_string()]).unwrap();
+        assert_eq!(st.removed_dirs, 2, "B 与 D 两棵子树都要被摘掉（D 靠父层对账）");
+        assert_eq!(st.removed_assets, 2);
+        assert_eq!(st.dirs, 0, "报上来的那一层已经不是目录了");
+        assert!(app.tree(Some(a_id)).unwrap().is_empty(), "A 展开后必须是空的");
+        assert_eq!(app.dir_node(a_id).unwrap().unwrap().asset_cnt, 0);
+        assert_eq!(app.total().unwrap(), 0);
 
         let _ = std::fs::remove_dir_all(&d);
     }

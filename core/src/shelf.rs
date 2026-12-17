@@ -499,7 +499,14 @@ pub struct InsertOutcome {
 ///
 /// 只返回**这个分类自己**能对应的 key，**不要**横扫全部 `tag:` / `snap:` / `coll:` ——
 /// 那会误删别的板的摆位。`rule` 没有成员行，只有 `shelf:<id>` 这一项。
-fn board_keys_of(c: &Connection, shelf_id: i64) -> Res<Vec<String>> {
+/// [`board_keys_of`] 的对外薄壳（AM-0023 / DEF-22-2）：`main.rs::am_shelf_delete`
+/// 删前要把该分类对应板 key 的板表行快照进撤销步，需要拿同一套板 key 口径 ——
+/// 对外只给这一个函数，`board_keys_of` 本体保持 crate 内。
+pub fn board_keys(c: &Connection, shelf_id: i64) -> Res<Vec<String>> {
+    board_keys_of(c, shelf_id)
+}
+
+pub(crate) fn board_keys_of(c: &Connection, shelf_id: i64) -> Res<Vec<String>> {
     let mut keys = vec![format!("shelf:{shelf_id}")];
     let row: Option<(String, String)> = c
         .query_row(
@@ -1611,6 +1618,7 @@ pub(crate) mod fixture {
             thumbs: crate::thumb::ThumbStore::new(dir.join("thumbs")),
             current: None,
             builtin_roots: Vec::new(),
+            journal: crate::undo::Journal::new(),
         }
     }
 }
@@ -2611,6 +2619,139 @@ mod tests {
         assert_eq!(ShelfStore::prune_board_orphans(&c, 123456).unwrap(), 0);
 
         drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DEF-22-2：删快照/分类的撤销步必须把该板 key 的**板表行**一起快照/还原。
+    ///
+    /// 复现链：删 `shelves` 行（级联 `shelf_items`）→ 之后任何一次 `remove_items`
+    /// （重做侧 `Members` 的写回就干这个）都会把成员在 `shelf:<id>` 上的
+    /// `board_items` 摆位清掉 —— 只记 TableRow+Members 的话，撤销回来板是空的。
+    /// 这条测试用与 `main.rs::am_shelf_delete` 相同的 sub 组成（TableRow + Members +
+    /// `BoardRows`×表×板 key），撤/重做各走两轮，逐项数行数 + 抽列比对 + integrity。
+    #[test]
+    fn shelf_delete_undo_restores_board_rows_def22_2() {
+        use crate::undo::{self, Sub, Step};
+
+        let dir = tmp_dir("def22-2");
+        let c = reg_db(&dir);
+        let id = ShelfStore::create(&c, ShelfKind::Snap, "相册", &ShelfOpts::default()).unwrap();
+        let g1 = crate::ids::gid(1, 1);
+        let g2 = crate::ids::gid(1, 2);
+        ShelfStore::add_items(&c, id, &[g1, g2]).unwrap();
+
+        // 板内容（0.8 板 key = `shelf:<id>`）：摆位 2 行 + 便签 1 + 线 1
+        let board = format!("shelf:{id}");
+        c.execute(
+            "INSERT INTO board_items(board,gid,x,y,w,h,rot,updated_at) VALUES(?1,?2,10,20,100,80,0,1)",
+            rusqlite::params![board, g1],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO board_items(board,gid,x,y,w,h,rot,updated_at) VALUES(?1,?2,30,40,200,60,4.5,2)",
+            rusqlite::params![board, g2],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO board_notes(board,nid,x,y,w,h,text,updated_at) VALUES(?1,7,1,2,3,4,'便签',3)",
+            rusqlite::params![board],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO board_links(board,lid,a_key,b_key,updated_at) VALUES(?1,9,?2,?3,4)",
+            rusqlite::params![board, g1, g2],
+        )
+        .unwrap();
+
+        // 与 main.rs::am_shelf_delete 相同的快照组成
+        let mut before = undo::read_row(&c, "shelves", id).unwrap().unwrap();
+        undo::zero_counter(&mut before, "item_cnt");
+        let members = undo::read_members(&c, id);
+        let keys = board_keys_of(&c, id).unwrap();
+        let mut subs = vec![
+            Sub::TableRow { table: "shelves", pk: id, before: Some(before), after: None },
+            Sub::Members { shelf: id, added: Vec::new(), removed: members },
+        ];
+        for key in &keys {
+            for table in ["board_items", "board_notes", "board_links", "board_ann"] {
+                let rows = undo::read_board_rows(&c, table, key);
+                if !rows.is_empty() {
+                    subs.push(Sub::BoardRows { table, board: key.clone(), rows });
+                }
+            }
+        }
+
+        // 删除（级联清 shelf_items；板表行这轮还在，但 redo 侧会被清）
+        ShelfStore::delete(&c, id, None).unwrap();
+
+        let mut app = make_app(&dir, c, Vec::new());
+        app.journal.record(Step { label: "shelf_delete", subs });
+
+        let count = |app: &crate::App, t: &str| -> i64 {
+            app.reg
+                .query_row(&format!("SELECT COUNT(*) FROM {t} WHERE board = '{board}'"), [], |r| r.get(0))
+                .unwrap()
+        };
+        let integrity = |app: &crate::App| -> String {
+            app.reg
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        // 第 1 轮撤销：分类 + 成员 + 板内容全回来
+        let (out, _) = app.undo_step(None).unwrap();
+        assert!(out.applied, "撤销要成功：{}", out.message);
+        assert!(undo::read_row(&app.reg, "shelves", id).unwrap().is_some());
+        assert_eq!(undo::read_members(&app.reg, id), vec![g1, g2]);
+        assert_eq!(count(&app, "board_items"), 2);
+        assert_eq!(count(&app, "board_notes"), 1);
+        assert_eq!(count(&app, "board_links"), 1);
+        let (x, rot): (f64, f64) = app
+            .reg
+            .query_row(
+                &format!("SELECT x, rot FROM board_items WHERE board = '{board}' AND gid = {g2}"),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((x, rot), (30.0, 4.5), "摆位与角度逐值还原");
+        let txt: String = app
+            .reg
+            .query_row(
+                &format!("SELECT text FROM board_notes WHERE board = '{board}'"),
+                [],
+                |r| Ok(r.get(0)?),
+            )
+            .unwrap();
+        assert_eq!(txt, "便签");
+        assert_eq!(integrity(&app), "ok");
+
+        // 重做：板行先按板清掉，成员再摘，父行再删
+        let (out, _) = app.redo_step(None).unwrap();
+        assert!(out.applied, "重做要成功：{}", out.message);
+        assert!(undo::read_row(&app.reg, "shelves", id).unwrap().is_none());
+        assert!(undo::read_members(&app.reg, id).is_empty());
+        assert_eq!(count(&app, "board_items"), 0, "重做侧板行被清");
+        assert_eq!(count(&app, "board_notes"), 0);
+        assert_eq!(integrity(&app), "ok");
+
+        // 再撤销：内容仍逐值一致（DEF-22-2 的原始复现路径就是"删→撤→重做→再撤"）
+        let (out, _) = app.undo_step(None).unwrap();
+        assert!(out.applied, "第二次撤销要成功：{}", out.message);
+        assert_eq!(count(&app, "board_items"), 2);
+        assert_eq!(count(&app, "board_notes"), 1);
+        assert_eq!(count(&app, "board_links"), 1);
+        assert_eq!(undo::read_members(&app.reg, id), vec![g1, g2]);
+        let item_cnt: i64 = app
+            .reg
+            .query_row(&format!("SELECT item_cnt FROM shelves WHERE id = {id}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(item_cnt, 2, "撤销后计数 = 成员数（不会 2N）");
+        assert_eq!(integrity(&app), "ok");
+
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

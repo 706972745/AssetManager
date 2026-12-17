@@ -300,17 +300,55 @@ fn am_dir_node(state: State<AppState>, id: i64) -> Result<Option<DirNode>, Strin
 
 #[tauri::command]
 fn am_set_rating(state: State<AppState>, ids: Vec<i64>, rating: i32) -> Result<usize, String> {
-    lock(&state).set_rating(&ids, rating)
+    let mut app = lock(&state);
+    /* AM-0023：写前先读旧值 —— 撤销要把它写回去 */
+    let before = app.asset_col(&ids, "rating");
+    let n = app.set_rating(&ids, rating)?;
+    let rows: Vec<(i64, Option<String>, Option<String>)> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (*g, before.get(i).cloned().flatten(), Some(rating.to_string())))
+        .collect();
+    note_step(
+        &mut app,
+        "rating",
+        vec![am_core::undo::Sub::ColSet { table: "assets", col: "rating", rows }],
+    );
+    Ok(n)
 }
 
 #[tauri::command]
 fn am_set_note(state: State<AppState>, id: i64, note: String) -> Result<(), String> {
-    lock(&state).set_note(id, &note)
+    let mut app = lock(&state);
+    let before = app.asset_col(&[id], "note").pop().flatten();
+    app.set_note(id, &note)?;
+    note_step(
+        &mut app,
+        "note",
+        vec![am_core::undo::Sub::ColSet {
+            table: "assets",
+            col: "note",
+            rows: vec![(id, before, Some(note))],
+        }],
+    );
+    Ok(())
 }
 
 #[tauri::command]
 fn am_set_source(state: State<AppState>, id: i64, url: String) -> Result<(), String> {
-    lock(&state).set_source_url(id, &url)
+    let mut app = lock(&state);
+    let before = app.asset_col(&[id], "source").pop().flatten();
+    app.set_source_url(id, &url)?;
+    note_step(
+        &mut app,
+        "source",
+        vec![am_core::undo::Sub::ColSet {
+            table: "assets",
+            col: "source",
+            rows: vec![(id, before, Some(url))],
+        }],
+    );
+    Ok(())
 }
 
 /// 用默认浏览器打开「来源 URL」。协议白名单在 fsops::open_url 里。
@@ -822,10 +860,32 @@ fn am_watch(
         old.stop.store(true, Ordering::SeqCst);
     }
 
-    let paths: Vec<PathBuf> = dirs.iter().map(PathBuf::from).filter(|p| p.is_dir()).collect();
+    /* AM-0025 F3①：不在盘上的路径**不再丢弃** —— 向上找最近存在的祖先（≤3 跳）。
+       为什么：清单里某层当时不在盘（比如刚被外部删掉）时，旧代码 `filter(is_dir)`
+       把它整条丢掉 → 那一层**永远不会被监听**，之后它的变化静默丢失。 */
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for d in &dirs {
+        let mut p = PathBuf::from(d);
+        let mut hop = 0;
+        while !p.is_dir() && hop < 3 {
+            match p.parent() {
+                Some(q) if !q.as_os_str().is_empty() => {
+                    p = q.to_path_buf();
+                    hop += 1;
+                }
+                _ => break,
+            }
+        }
+        if p.is_dir() && !paths.iter().any(|x| x == &p) {
+            paths.push(p);
+        }
+    }
     if paths.is_empty() {
+        /* F3③：别静默 —— 旧监听已经在上一步停掉了，一个都没装上是"外部变更全部不刷新" */
+        log_runtime_opt("watch: 清单里没有一个可用目录，未安装监听");
         return Ok(0);
     }
+    log_runtime_opt(&format!("watch: 安装监听 {} 个目录", paths.len()));
     let n = paths.len();
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
@@ -838,33 +898,47 @@ fn am_watch(
             return;
         };
         let mut pending: HashSet<String> = HashSet::new();
+        /* AM-0025 F3④：把一批 pending 落地的动作抽成闭包 —— Timeout 与"退出前"共用。
+           旧代码只在 Timeout 分支 drain，`stop → break` 在 flush 之前，
+           于是前端任何一次 `am_watch` 重调（`watchSig` 变）都会把最后 <350ms 收到的
+           pending **整批丢掉**。另外每批对账写一行统计日志（AC-25-15 的证据载体）。 */
+        let flush = |pending: &mut HashSet<String>| {
+            if pending.is_empty() {
+                return;
+            }
+            let list: Vec<String> = pending.drain().collect();
+            /* 只按**受影响目录**对账（`sync_fs_dirs`：删子树 / 补目录行 / 扫这一层文件），
+               不递归全库、不全量重扫。用独立连接，不占主窗那把锁。 */
+            match open_app(&data_dir) {
+                Ok(mut a) => match a.sync_fs_dirs(&list) {
+                    Ok(st) => log_runtime_opt(&format!(
+                        "watch: 对账 {} 层（removed_dirs={} removed_assets={} new_dirs={}）",
+                        list.len(),
+                        st.removed_dirs,
+                        st.removed_assets,
+                        st.new_dirs
+                    )),
+                    Err(e) => log_runtime_opt(&format!("watch: 外部变更对账失败：{e}")),
+                },
+                Err(e) => log_runtime_opt(&format!("watch: 打开索引失败，跳过对账：{e}")),
+            }
+            let _ = app.emit("fs://changed", list);
+        };
         loop {
             if stop2.load(Ordering::Relaxed) {
+                /* F3②：退出前先 flush，别把最后那一批丢掉 */
+                flush(&mut pending);
                 break;
             }
             match w.receiver().recv_timeout(Duration::from_millis(350)) {
                 Ok(dir) => {
                     pending.insert(dir.to_string_lossy().to_string());
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    if !pending.is_empty() {
-                        let list: Vec<String> = pending.drain().collect();
-                        /* 只按**受影响目录**对账（`sync_fs_dirs`：删子树 / 补目录行 / 扫这一层文件），
-                           不递归全库、不全量重扫。用独立连接，不占主窗那把锁。 */
-                        match open_app(&data_dir) {
-                            Ok(mut a) => {
-                                if let Err(e) = a.sync_fs_dirs(&list) {
-                                    log_runtime_opt(&format!("watch: 外部变更对账失败：{e}"));
-                                }
-                            }
-                            Err(e) => {
-                                log_runtime_opt(&format!("watch: 打开索引失败，跳过对账：{e}"));
-                            }
-                        }
-                        let _ = app.emit("fs://changed", list);
-                    }
+                Err(RecvTimeoutError::Timeout) => flush(&mut pending),
+                Err(RecvTimeoutError::Disconnected) => {
+                    flush(&mut pending);
+                    break;
                 }
-                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
     });
@@ -1332,10 +1406,22 @@ async fn am_exif(path: String) -> Result<Option<am_core::exif::Exif>, String> {
 
 #[tauri::command]
 fn am_rename(path: String, name: String, state: State<AppState>) -> Result<String, String> {
-    let app = lock(&state);
-    let ops = fsops::FsOps::new(app.conn_for_path(&path)?);
-    let out = ops.rename(std::path::Path::new(&path), &name)?;
-    Ok(out.to_string_lossy().to_string())
+    let mut app = lock(&state);
+    let out = {
+        let ops = fsops::FsOps::new(app.conn_for_path(&path)?);
+        ops.rename(std::path::Path::new(&path), &name)?
+    };
+    let to = out.to_string_lossy().to_string();
+    /* AM-0023：改名进命令簿（undo 改回原名、redo 再改一次；同名冲突一律跳过不覆盖） */
+    note_step(
+        &mut app,
+        "rename",
+        vec![am_core::undo::Sub::FsRename {
+            from: path.clone(),
+            to: to.clone(),
+        }],
+    );
+    Ok(to)
 }
 
 #[tauri::command]
@@ -1346,6 +1432,14 @@ fn am_mkdir(parent: String, name: String, state: State<AppState>) -> Result<Stri
         ops.mkdir(std::path::Path::new(&parent), &name)?
     };
     let made = out.to_string_lossy().to_string();
+    /* AM-0023：新建文件夹进命令簿（undo 只在目录为空时才删，不递归删文件） */
+    note_step(
+        &mut app,
+        "mkdir",
+        vec![am_core::undo::Sub::FsMkdir {
+            path: made.clone(),
+        }],
+    );
     /* **空目录自己也要有目录行**（owner 2026-11-19）：`scan_one_dir` 只索引文件，
        不写子目录行 —— 只刷父目录的话，新建的文件夹在树里依然看不见。 */
     if let Err(e) = app.index_new_dir(&made, &parent) {
@@ -1358,6 +1452,16 @@ fn am_mkdir(parent: String, name: String, state: State<AppState>) -> Result<Stri
     dirty.insert(PathBuf::from(&parent));
     refresh_dirs(&mut app, &dirty);
     Ok(made)
+}
+
+/// 删除一个**子文件夹**（AM-0025）：整个文件夹（含内容）→ Windows 回收站，成功后摘索引。
+///
+/// 薄壳：越界校验 / 送回收站 / 摘索引全在 `App::delete_dir`（core，可单测）。
+/// **不走应用内回收站、不写 `ops`**（软件内不可撤销 —— 见 core 里那段注释）。
+#[tauri::command]
+fn am_delete_dir(path: String, state: State<AppState>) -> Result<am_core::DirDelete, String> {
+    let mut app = lock(&state);
+    app.delete_dir(&path)
 }
 
 /// 落盘前的体检（T05）：给前端弹「>100 个 / >2GB」与「同名三选」用。
@@ -1560,6 +1664,9 @@ fn am_move(
     let pairs: Vec<(String, String)> = ext.pairs.clone();
     let carried = rebind_moved_shelves(&app, &carries, &pairs);
 
+    /* AM-0023：移动进命令簿（undo 反向搬回去、redo 再搬一次；同名一律跳过不覆盖） */
+    note_step(&mut app, "move", vec![am_core::undo::Sub::FsMove { pairs }]);
+
     Ok(MoveOutcome {
         moved: ext.report.moved,
         skipped: ext.report.skipped,
@@ -1657,6 +1764,9 @@ fn am_move_start(
                         /* 重扫完再写回：目标库的新行这时才存在 */
                         let pairs: Vec<(String, String)> = ext.pairs.clone();
                         let carried = rebind_moved_shelves(&a, &carries, &pairs);
+                        /* AM-0023：跨盘移动是后台线程跑的，**在这里**（线程收尾、拿到真实
+                           moved 列表之后）记账 —— 记账口径与同步 am_move 完全一致。 */
+                        note_step(&mut a, "move", vec![am_core::undo::Sub::FsMove { pairs: pairs.clone() }]);
                         outcome = Some(MoveOutcome {
                             moved: ext.report.moved,
                             skipped: ext.report.skipped,
@@ -1724,6 +1834,17 @@ fn am_delete(paths: Vec<String>, state: State<AppState>) -> Result<usize, String
     /* 删除 = **搬进应用内回收站**（owner 2026-11-17，照 FontManager）：
        文件挪到 <数据目录>/trash/ + `.amtrash` 账本，回收站页面能还原 / 彻底删除 / 清空。 */
     let entries = am_core::trash::put(&app.data_dir, &list)?;
+    /* AM-0023：删除进命令簿（undo = 还原到原位置，redo = 再送一次回收站）。
+       ids 会在重放后回写（回收站条目 id 会换），所以 paths 也要存一份。 */
+    let del_ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+    note_step(
+        &mut app,
+        "delete",
+        vec![am_core::undo::Sub::TrashPut {
+            ids: del_ids,
+            paths: paths.clone(),
+        }],
+    );
     let dirty: HashSet<PathBuf> = list
         .iter()
         .filter_map(|p| p.parent().map(|x| x.to_path_buf()))
@@ -1775,6 +1896,15 @@ fn am_trash_restore(
     let mut app = lock(&state);
     let dest = to.map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
     let back = am_core::trash::restore_to(&app.data_dir, &ids, dest.as_deref())?;
+    /* AM-0023：还原也进命令簿（undo = 再送进回收站，redo = 再还原） */
+    note_step(
+        &mut app,
+        "trash_restore",
+        vec![am_core::undo::Sub::TrashRestore {
+            ids: ids.clone(),
+            paths: back.clone(),
+        }],
+    );
     // 还原 = 磁盘上又出现了文件 → 把落点所在目录重新索引一遍
     let dirty: HashSet<PathBuf> = back
         .iter()
@@ -1797,18 +1927,104 @@ fn am_trash_empty(state: State<AppState>) -> Result<usize, String> {
     am_core::trash::empty(&app.data_dir)
 }
 
-#[tauri::command]
-fn am_undo(state: State<AppState>) -> Result<String, String> {
-    let mut app = lock(&state);
-    let msg = app.undo()?;
-    // 撤销改了磁盘，索引也得跟上；全库一层目录重扫代价高，这里只刷新库根
-    let roots: Vec<PathBuf> = app.lib_roots().unwrap_or_default().into_iter().map(PathBuf::from).collect();
-    let mut dirty: HashSet<PathBuf> = HashSet::new();
-    for r in roots {
-        dirty.insert(r);
+/* ---------------- AM-0023：主窗统一撤销 / 重做（命令簿） ---------------- */
+
+/// 把命令簿刚写回的那批**脏目录**重扫一层（和 `am_undo` 以前"刷库根"同形，
+/// 只是改成按脏目录刷、更准也更快）。
+fn flush_dirty(app: &mut App, dirty: Vec<PathBuf>) {
+    let mut set: HashSet<PathBuf> = HashSet::new();
+    for d in dirty {
+        set.insert(d);
     }
-    refresh_dirs(&mut app, &dirty);
-    Ok(msg)
+    if !set.is_empty() {
+        refresh_dirs(app, &set);
+    }
+}
+
+/// 读某张表某一列**现在**的文本值（ColSet 的 before / after 都从这儿取）。
+/// 行不存在 / 列是 NULL → None（与 Sub::ColSet 的口径一致）。
+fn shelf_cell(app: &App, table: &str, id: i64, col: &str) -> Option<String> {
+    am_core::undo::read_row(app.shelf_db(), table, id)
+        .ok()
+        .flatten()
+        .and_then(|r| am_core::undo::cell_text(&r, col))
+}
+
+/// 记一条 ColSet（**before 与 after 一样就不记** —— 空步不入栈）。
+fn note_col(
+    app: &mut App,
+    label: &'static str,
+    table: &'static str,
+    col: &'static str,
+    id: i64,
+    before: Option<String>,
+    after: Option<String>,
+) {
+    if before == after {
+        return;
+    }
+    note_step(
+        app,
+        label,
+        vec![am_core::undo::Sub::ColSet {
+            table,
+            col,
+            rows: vec![(id, before, after)],
+        }],
+    );
+}
+
+/// 成员变更收口：拿「动手前那份成员表」（before），现在再读一份，**差集**进 Sub::Members。
+/// 一次加 / 删 N 个成员 = **1 步**（整集合差集，不是 N 步）。
+fn note_members(app: &mut App, shelf: i64, before: &[i64]) {
+    let after = am_core::undo::read_members(app.shelf_db(), shelf);
+    let b: HashSet<i64> = before.iter().copied().collect();
+    let a: HashSet<i64> = after.iter().copied().collect();
+    let added: Vec<i64> = after.iter().copied().filter(|g| !b.contains(g)).collect();
+    let removed: Vec<i64> = before.iter().copied().filter(|g| !a.contains(g)).collect();
+    if added.is_empty() && removed.is_empty() {
+        return;
+    }
+    note_step(
+        app,
+        "shelf_members",
+        vec![am_core::undo::Sub::Members {
+            shelf,
+            added,
+            removed,
+        }],
+    );
+}
+
+/// 记一步（`label` 只进日志；空 `subs` 不入栈）。
+///
+/// **`subs` 的排列口径**：按「undo 时要执行的顺序」给（`undo_step` 正序走、`redo_step` 倒序走）。
+/// 这条口径写在 `core/src/undo.rs` 头部 —— `shelf_items` 有 `ON DELETE CASCADE`，
+/// `TableRow` 与 `Members` 的先后搞反了成员会被级联带走。
+fn note_step(app: &mut App, label: &'static str, subs: Vec<am_core::undo::Sub>) {
+    app.journal.record(am_core::undo::Step { label, subs });
+}
+
+#[tauri::command]
+fn am_undo(
+    limit: Option<u32>,
+    state: State<AppState>,
+) -> Result<am_core::undo::UndoOutcome, String> {
+    let mut app = lock(&state);
+    let (out, dirty) = app.undo_step(limit)?;
+    flush_dirty(&mut app, dirty);
+    Ok(out)
+}
+
+#[tauri::command]
+fn am_redo(
+    limit: Option<u32>,
+    state: State<AppState>,
+) -> Result<am_core::undo::UndoOutcome, String> {
+    let mut app = lock(&state);
+    let (out, dirty) = app.redo_step(limit)?;
+    flush_dirty(&mut app, dirty);
+    Ok(out)
 }
 
 /// 把一批目录的一层内容重新对账进索引（文件操作之后调）。
@@ -6730,14 +6946,31 @@ fn am_shelf_create(
         sort: 0,
         rule,
     };
-    let a = lock(&state);
-    ShelfStore::create(a.shelf_db(), k, &name, &opts)
+    let mut app = lock(&state);
+    let id = ShelfStore::create(app.shelf_db(), k, &name, &opts)?;
+    /* AM-0023：新建分类进命令簿（undo = 删掉这一行 / redo = 整行插回） */
+    let after = am_core::undo::read_row(app.shelf_db(), "shelves", id).ok().flatten();
+    note_step(
+        &mut app,
+        "shelf_create",
+        vec![am_core::undo::Sub::TableRow {
+            table: "shelves",
+            pk: id,
+            before: None,
+            after,
+        }],
+    );
+    Ok(id)
 }
 
 #[tauri::command]
 fn am_shelf_rename(id: i64, name: String, state: State<'_, AppState>) -> Result<(), String> {
-    let a = lock(&state);
-    ShelfStore::rename(a.shelf_db(), id, &name)
+    let mut app = lock(&state);
+    let before = shelf_cell(&app, "shelves", id, "name");
+    ShelfStore::rename(app.shelf_db(), id, &name)?;
+    let after = shelf_cell(&app, "shelves", id, "name");
+    note_col(&mut app, "shelf_rename", "shelves", "name", id, before, after);
+    Ok(())
 }
 
 /// 删一个分类。`backup = true` 时先把这一行（含成员）写成 JSON 存档再删
@@ -6748,16 +6981,65 @@ fn am_shelf_delete(
     backup: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let a = lock(&state);
+    let mut app = lock(&state);
     let path = if backup.unwrap_or(true) {
         Some(
-            am_core::shelf_reset::backup_dir(&a.data_dir)
+            am_core::shelf_reset::backup_dir(&app.data_dir)
                 .join(format!("shelf-del-{}-{}.json", id, db::now_ts())),
         )
     } else {
         None
     };
-    ShelfStore::delete(a.shelf_db(), id, path.as_deref())
+    /* AM-0023：删分类 = **整行 + 成员集合**一起记。
+       subs 按 undo 顺序存 → [TableRow(插回父行), Members(把成员加回来)]；
+       shelf_items 有 ON DELETE CASCADE，顺序反了成员会被 INSERT OR REPLACE 扫掉。 */
+    let mut before = am_core::undo::read_row(app.shelf_db(), "shelves", id).ok().flatten();
+    let members = am_core::undo::read_members(app.shelf_db(), id);
+    /* item_cnt 要清零进快照：`Members` 的 undo 是走 `ShelfStore::add_items`，那是
+       「item_cnt = item_cnt + 新增数」的增量写。父行原样插回去（item_cnt 已经是 N）
+       再被加 N 次就成了 2N —— 所以快照里把它留 0，让那些成员自己把它加回 N。 */
+    if let Some(r) = before.as_mut() {
+        am_core::undo::zero_counter(r, "item_cnt");
+    }
+    /* AM-0023（DEF-22-2）：删分类前把该分类对应板 key 的**板表行**也快照进 undo。
+       为什么：重做侧 `Members` 的 `remove_items` 会把成员在这些板 key 上的
+       `board_items` 摆位清掉（AM081-530②），只记 TableRow+Members 的话撤销回来
+       板是空的。四张板表（items/notes/links/ann）× 该分类的所有板 key（含旧形态
+       `snap:/coll:/tag:`），行快照按可写列读；空表不出 sub。subs 按 undo 顺序
+       → BoardRows 放最后（undo 时成员已回来、行原样插回；redo 时最先按板清掉）。 */
+    let mut board_subs: Vec<am_core::undo::Sub> = Vec::new();
+    let c = app.shelf_db();
+    if let Ok(keys) = am_core::shelf::board_keys(c, id) {
+        for key in &keys {
+            for table in ["board_items", "board_notes", "board_links", "board_ann"] {
+                let rows = am_core::undo::read_board_rows(c, table, key);
+                if !rows.is_empty() {
+                    board_subs.push(am_core::undo::Sub::BoardRows {
+                        table,
+                        board: key.clone(),
+                        rows,
+                    });
+                }
+            }
+        }
+    }
+    ShelfStore::delete(app.shelf_db(), id, path.as_deref())?;
+    let mut subs = vec![
+        am_core::undo::Sub::TableRow {
+            table: "shelves",
+            pk: id,
+            before,
+            after: None,
+        },
+        am_core::undo::Sub::Members {
+            shelf: id,
+            added: Vec::new(),
+            removed: members,
+        },
+    ];
+    subs.extend(board_subs);
+    note_step(&mut app, "shelf_delete", subs);
+    Ok(())
 }
 
 #[tauri::command]
@@ -6767,8 +7049,12 @@ fn am_shelf_set_color(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let c = color.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
-    let a = lock(&state);
-    ShelfStore::set_color(a.shelf_db(), id, c.as_deref())
+    let mut app = lock(&state);
+    let before = shelf_cell(&app, "shelves", id, "color");
+    ShelfStore::set_color(app.shelf_db(), id, c.as_deref())?;
+    let after = shelf_cell(&app, "shelves", id, "color");
+    note_col(&mut app, "shelf_color", "shelves", "color", id, before, after);
+    Ok(())
 }
 
 #[tauri::command]
@@ -6777,8 +7063,12 @@ fn am_shelf_set_group(
     grp: Option<i64>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let a = lock(&state);
-    ShelfStore::set_group(a.shelf_db(), id, grp)
+    let mut app = lock(&state);
+    let before = shelf_cell(&app, "shelves", id, "grp");
+    ShelfStore::set_group(app.shelf_db(), id, grp)?;
+    let after = shelf_cell(&app, "shelves", id, "grp");
+    note_col(&mut app, "shelf_group_set", "shelves", "grp", id, before, after);
+    Ok(())
 }
 
 #[tauri::command]
@@ -6796,8 +7086,32 @@ fn am_shelf_set_rule(
     rule: am_core::reg::AutoRule,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let a = lock(&state);
-    ShelfStore::set_rule(a.shelf_db(), id, &rule)
+    let mut app = lock(&state);
+    let before_json = shelf_cell(&app, "shelves", id, "rule_json");
+    let before_cnt = shelf_cell(&app, "shelves", id, "rule_cnt");
+    ShelfStore::set_rule(app.shelf_db(), id, &rule)?;
+    /* 现场代码里 set_rule 是**两条列一起写**的：rule_json 换掉、rule_cnt 清成 NULL
+       （计数得重算）—— 所以这里记两条 ColSet，撤销时规则与计数缓存一起回去。
+       （cnt_at 归零不影响判定：rule_cnt 为 NULL 时本来就要重算。） */
+    let after_json = shelf_cell(&app, "shelves", id, "rule_json");
+    let after_cnt = shelf_cell(&app, "shelves", id, "rule_cnt");
+    let mut subs: Vec<am_core::undo::Sub> = Vec::new();
+    if before_json != after_json {
+        subs.push(am_core::undo::Sub::ColSet {
+            table: "shelves",
+            col: "rule_json",
+            rows: vec![(id, before_json, after_json)],
+        });
+    }
+    if before_cnt != after_cnt {
+        subs.push(am_core::undo::Sub::ColSet {
+            table: "shelves",
+            col: "rule_cnt",
+            rows: vec![(id, before_cnt, after_cnt)],
+        });
+    }
+    note_step(&mut app, "shelf_rule", subs);
+    Ok(())
 }
 
 #[tauri::command]
@@ -6890,9 +7204,15 @@ fn am_shelf_items_add(
     gids: Vec<i64>,
     state: State<'_, AppState>,
 ) -> Result<am_core::shelf::AddReport, String> {
-    let a = lock(&state);
-    let app: &App = &a;
-    ShelfStore::add_filtered(app.shelf_db(), app, id, &gids)
+    let mut app = lock(&state);
+    let before = am_core::undo::read_members(app.shelf_db(), id);
+    let rep = {
+        let a: &App = &app;
+        ShelfStore::add_filtered(a.shelf_db(), a, id, &gids)?
+    };
+    /* AM-0023：一次加 N 个成员 = **1 步**（整集合差集） */
+    note_members(&mut app, id, &before);
+    Ok(rep)
 }
 
 #[tauri::command]
@@ -6902,9 +7222,15 @@ fn am_shelf_items_add_from_shelf(
     cap: Option<i64>,
     state: State<'_, AppState>,
 ) -> Result<am_core::shelf::AddReport, String> {
-    let a = lock(&state);
-    let app: &App = &a;
-    ShelfStore::add_from_shelf(app.shelf_db(), app, dst, src, cap.map(|c| c.max(1) as usize))
+    let mut app = lock(&state);
+    let before = am_core::undo::read_members(app.shelf_db(), dst);
+    let rep = {
+        let a: &App = &app;
+        ShelfStore::add_from_shelf(a.shelf_db(), a, dst, src, cap.map(|c| c.max(1) as usize))?
+    };
+    /* 从另一个分类搬一批进来 = **1 步**（搬了多少就记多少） */
+    note_members(&mut app, dst, &before);
+    Ok(rep)
 }
 
 #[tauri::command]
@@ -6914,9 +7240,15 @@ fn am_shelf_items_add_from_rule(
     cap: Option<i64>,
     state: State<'_, AppState>,
 ) -> Result<am_core::shelf::AddReport, String> {
-    let a = lock(&state);
-    let app: &App = &a;
-    ShelfStore::add_from_rule(app.shelf_db(), app, dst, rule_shelf, cap.map(|c| c.max(1) as usize))
+    let mut app = lock(&state);
+    let before = am_core::undo::read_members(app.shelf_db(), dst);
+    let rep = {
+        let a: &App = &app;
+        ShelfStore::add_from_rule(a.shelf_db(), a, dst, rule_shelf, cap.map(|c| c.max(1) as usize))?
+    };
+    /* 按规则一次收进来的那批 = **1 步** */
+    note_members(&mut app, dst, &before);
+    Ok(rep)
 }
 
 #[tauri::command]
@@ -6927,8 +7259,12 @@ fn am_shelf_items_remove(
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
     let n = {
-        let a = lock(&state);
-        ShelfStore::remove_items(a.shelf_db(), id, &gids)?
+        let mut a = lock(&state);
+        let before = am_core::undo::read_members(a.shelf_db(), id);
+        let n = ShelfStore::remove_items(a.shelf_db(), id, &gids)?;
+        /* AM-0023：一次移出 N 个成员 = **1 步**（差集进 Sub::Members） */
+        note_members(&mut a, id, &before);
+        n
     };
     /* AM081-529/530①：成员被移除后，**别的窗口**（板窗 Delete / 主窗分类视图）打开的
        侧栏计数与分类视图都可能过期。`emit` 是广播口径（Tauri 2），主窗在
@@ -7000,14 +7336,32 @@ fn am_shelf_group_list(state: State<'_, AppState>) -> Result<Vec<ShelfGroupOut>,
 
 #[tauri::command]
 fn am_shelf_group_new(name: String, state: State<'_, AppState>) -> Result<i64, String> {
-    let a = lock(&state);
-    am_core::shelf_groups::ShelfGroups::create(a.shelf_db(), &name, None)
+    let mut app = lock(&state);
+    let id = am_core::shelf_groups::ShelfGroups::create(app.shelf_db(), &name, None)?;
+    let after = am_core::undo::read_row(app.shelf_db(), "shelf_groups", id)
+        .ok()
+        .flatten();
+    note_step(
+        &mut app,
+        "shelf_group_new",
+        vec![am_core::undo::Sub::TableRow {
+            table: "shelf_groups",
+            pk: id,
+            before: None,
+            after,
+        }],
+    );
+    Ok(id)
 }
 
 #[tauri::command]
 fn am_shelf_group_rename(id: i64, name: String, state: State<'_, AppState>) -> Result<(), String> {
-    let a = lock(&state);
-    am_core::shelf_groups::ShelfGroups::rename(a.shelf_db(), id, &name)
+    let mut app = lock(&state);
+    let before = shelf_cell(&app, "shelf_groups", id, "name");
+    am_core::shelf_groups::ShelfGroups::rename(app.shelf_db(), id, &name)?;
+    let after = shelf_cell(&app, "shelf_groups", id, "name");
+    note_col(&mut app, "shelf_group_rename", "shelf_groups", "name", id, before, after);
+    Ok(())
 }
 
 #[tauri::command]
@@ -7017,14 +7371,43 @@ fn am_shelf_group_set_color(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let c = color.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
-    let a = lock(&state);
-    am_core::shelf_groups::ShelfGroups::set_color(a.shelf_db(), id, c.as_deref())
+    let mut app = lock(&state);
+    let before = shelf_cell(&app, "shelf_groups", id, "color");
+    am_core::shelf_groups::ShelfGroups::set_color(app.shelf_db(), id, c.as_deref())?;
+    let after = shelf_cell(&app, "shelf_groups", id, "color");
+    note_col(&mut app, "shelf_group_color", "shelf_groups", "color", id, before, after);
+    Ok(())
 }
 
 #[tauri::command]
 fn am_shelf_group_delete(id: i64, state: State<'_, AppState>) -> Result<(), String> {
-    let a = lock(&state);
-    am_core::shelf_groups::ShelfGroups::delete(a.shelf_db(), id)
+    let mut app = lock(&state);
+    let before = am_core::undo::read_row(app.shelf_db(), "shelf_groups", id)
+        .ok()
+        .flatten();
+    /* 删分组会把成员标签的 shelves.grp 清成 NULL（ON DELETE SET NULL）——
+       受影响的那些行要在删**之前**读出来，撤销时才知道要把谁写回来 */
+    let affected = am_core::undo::shelves_in_group(app.shelf_db(), id);
+    am_core::shelf_groups::ShelfGroups::delete(app.shelf_db(), id)?;
+    let mut subs: Vec<am_core::undo::Sub> = vec![am_core::undo::Sub::TableRow {
+        table: "shelf_groups",
+        pk: id,
+        before,
+        after: None,
+    }];
+    if !affected.is_empty() {
+        let rows: Vec<(i64, Option<String>, Option<String>)> = affected
+            .into_iter()
+            .map(|shelf| (shelf, Some(id.to_string()), None))
+            .collect();
+        subs.push(am_core::undo::Sub::ColSet {
+            table: "shelves",
+            col: "grp",
+            rows,
+        });
+    }
+    note_step(&mut app, "shelf_group_delete", subs);
+    Ok(())
 }
 
 /* ---- 维护 / 破坏性 ---- */
@@ -7735,11 +8118,27 @@ struct UiPrefs {
         deserialize_with = "de_peek_size"
     )]
     peek_size: String,
+    /// 撤销步数（AM-0023）：1–100，默认 10；灵感板与主窗口共用。
+    ///
+    /// 板窗的 localStorage 不保证与主窗同分区 → 它只能从这里读（`am_ui_prefs_get`）。
+    /// 用 `default` 而不是裸 `u32`：老 json 里没有这个键时 0 会被误读成"一步都不能撤"。
+    #[serde(default = "default_undo_steps", rename = "undoSteps")]
+    undo_steps: u32,
 }
 
 /// 贴图尺寸的**产品默认值**：原尺寸（owner 2026-12-11）。
 fn default_peek_size() -> String {
     "original".to_string()
+}
+
+/// 撤销步数的产品默认值：10（owner 2026-12-17；可改 1–100）。
+fn default_undo_steps() -> u32 {
+    10
+}
+
+/// 把撤销步数夹逼到 1..=100（`0`/越界/脏值都拉回合法区；界面侧同口径在 `clampUndoSteps`）。
+fn clamp_undo_steps(n: u32) -> u32 {
+    n.clamp(1, 100)
 }
 
 /// 只认 `"fixed"`，其余一律 `"original"`。
@@ -7791,6 +8190,7 @@ impl Default for UiPrefs {
             trash_retention_days: default_trash_days(),
             shadow_color: None,
             peek_size: default_peek_size(),
+            undo_steps: default_undo_steps(),
         }
     }
 }
@@ -7824,6 +8224,8 @@ fn am_ui_prefs_set(app: AppHandle, mut prefs: UiPrefs) -> Result<(), String> {
     prefs.shadow_color = normalize_shadow_hex(prefs.shadow_color.as_deref());
     /* 贴图尺寸同样只留白名单值：`"fixed"` 或者 `"original"`，别把脏字符串写进存档 */
     prefs.peek_size = normalize_peek_size(&prefs.peek_size).to_string();
+    /* AM-0023：撤销步数夹逼 1..=100（旧前端没带这个字段时 serde default 给 10） */
+    prefs.undo_steps = clamp_undo_steps(prefs.undo_steps);
     let p = ui_prefs_path(&app);
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -11947,6 +12349,9 @@ fn main() {
             }
 
             let data = am_core::dataroot::resolve(&default_dir);
+            /* AM-0024：框选历史的持久化目录（`<data>/snip_mask_history.json`）。
+               截图原生层拿不到 `AppState`，只能这样把路径交进去；幂等，设一次即可。 */
+            snip_native::set_data_dir(data.clone());
             log_runtime(&default_dir, &format!("start v{} data={}", env!("CARGO_PKG_VERSION"), data.display()));
 
             /* 常驻键盘钩子（0.4.25）：主窗的 `Ctrl+C → 复制原文件` 要靠它分辨
@@ -12369,12 +12774,16 @@ fn main() {
             am_exif,
             am_rename,
             am_mkdir,
+            /* AM-0025：子文件夹右键「删除文件夹」（整夹进系统回收站 + 摘索引） */
+            am_delete_dir,
             am_move,
             am_move_start,
             am_move_plan,
             am_stat_paths,
             am_delete,
             am_undo,
+            /* AM-0023：重做（和 am_undo 同一套会话级命令簿） */
+            am_redo,
             am_cache_stat,
             am_cache_gc,
             am_assets_by_ids,

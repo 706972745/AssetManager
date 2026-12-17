@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { HotkeyField } from "./HotkeyField";
 import { hotkeyBindings, loadHotkeys, saveHotkeys, type HotkeySet } from "../lib/hotkeys";
 import { useEscLayer } from "../lib/escStack";
-import { fmtCount, fmtSize, MAIN_BORDER_DEFAULT, MAIN_BORDER_NONE, type Prefs, type Source, type WarmProgress } from "../types";
+import { clampUndoSteps, fmtCount, fmtSize, MAIN_BORDER_DEFAULT, MAIN_BORDER_NONE, type Prefs, type Source, type WarmProgress } from "../types";
 import { Icon } from "./ui";
 import { DataFolderCard } from "./DataFolderCard";
 import { LibraryCard } from "./LibraryCard";
@@ -644,6 +644,35 @@ export function Settings({
               { v: "original", label: t("settings.peekSizeOriginal") },
               { v: "fixed", label: t("settings.peekSizeFixed") },
             ], (v) => patch({ peekSize: v as Prefs["peekSize"] })),
+          },
+          {
+            /* 撤销步数（AM-0023，owner：默认 10、可改、上限 100）：主窗口与灵感板**共用**
+               这一项。改小即时生效（下次入栈就截断最旧）；同时推一份到后端
+               `ui-prefs.json`，板窗只能从那边读（localStorage 不同分区）。 */
+            id: "undoSteps",
+            label: t("settings.undoSteps"),
+            hint: t("settings.undoStepsHint"),
+            icon: "undo",
+            kw: t("settings.kw.undoSteps"),
+            node: (
+              <div className="set-num">
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  step={1}
+                  value={draft.undoSteps}
+                  onChange={(e) => {
+                    /* 空输入框是"全选准备重打"的中间态：保持原值，别当场夹成 1 */
+                    if (e.target.value === "") return;
+                    const v = Number(e.target.value);
+                    /* 越界/非数字一律夹逼到 1..100（`clampUndoSteps` 是唯一口径） */
+                    if (Number.isFinite(v)) patch({ undoSteps: clampUndoSteps(v) });
+                  }}
+                />
+                <span className="set-unit">{t("settings.undoStepsUnit")}</span>
+              </div>
+            ),
           },
         ],
       },

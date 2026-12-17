@@ -107,6 +107,7 @@ function SnapshotDockImpl({
   renamingId,
   activeId,
   onOpen,
+  onStartRename,
   onPick,
   onMenu,
   onStartCreate,
@@ -123,8 +124,11 @@ function SnapshotDockImpl({
   renamingId: number | null;
   /** 正在筛选的那份快照（点击行 = 只看它，和点分组同一个效果） */
   activeId?: number | null;
-  /** 双击才打开灵感板（owner 2026-11-18：单击不该直接跳走） */
+  /** 打开灵感板 —— **只由右键菜单的「打开灵感板」调**（双击已改为就地改名，AM-0021） */
   onOpen: (row: SnapshotRow) => void;
+  /** 双击一行 = 就地改名（AM-0021：owner 2026-12-17「这里的双击改为重命名」）。
+   *  打开灵感板改走右键菜单的 `app.menu.open_board`（`App.tsx` snapshotMenu）。 */
+  onStartRename: (row: SnapshotRow) => void;
   onPick: (row: SnapshotRow) => void;
   onMenu: (id: number, x: number, y: number) => void;
   onStartCreate: () => void;
@@ -244,7 +248,7 @@ function SnapshotDockImpl({
                     window.clearTimeout(clickTimer.current);
                     clickTimer.current = null;
                   }
-                  onOpen(s);
+                  onStartRename(s);
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault();

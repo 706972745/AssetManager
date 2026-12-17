@@ -638,6 +638,11 @@ impl<'a> FsOps<'a> {
     }
 
     /// 撤销上一次操作，返回给用户看的一句话。
+    ///
+    /// **AM-0023 起壳层不再走这条**：主窗撤销统一由 `App::undo_step`（会话级命令簿）
+    /// 负责，`ops` 表照旧写（审计/迁移用），但撤销不再读它 —— 两套撤销并存会让
+    /// 用户按一次 Ctrl+Z 撤出两件不同的事。留着是给单元测试与内部兜底。
+    #[allow(dead_code)]
     pub fn undo_last(&self) -> Res<String> {
         let (id, kind, payload) = db::last_undoable_op(self.conn)?
             .ok_or_else(|| "没有可撤销的操作".to_string())?;

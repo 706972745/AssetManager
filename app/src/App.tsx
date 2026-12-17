@@ -20,6 +20,7 @@ import { UPDATE_RECHECK_TICK_MS, dueForUpdateCheck } from "./lib/updateGate";
 import {
   applyMainBorder,
   applyShadowColor,
+  clampUndoSteps,
   fmtCount,
   fmtNum,
   fmtSize,
@@ -215,6 +216,16 @@ const DRAG_PUSH_QUIET_MS = 50;
  *  宽限要短：过了这一会儿，用户从资源管理器真的把同一个文件拖进来仍算外部导入。 */
 const OWN_DRAG_LINGER_MS = 1500;
 
+/** 路径比较用的归一（大小写 + 斜杠 + 末尾反斜杠）：与后端 `norm_path` 同口径。
+ *  AM-0025：删完文件夹要判断"当前正在看的目录是不是被删的那个（或它的子目录）"。 */
+const normP = (s: string) => s.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+/** `child` 等于 `parent` 或在它之下 */
+const inPath = (child: string, parent: string) => {
+  const c = normP(child);
+  const q = normP(parent);
+  return c === q || c.startsWith(`${q}\\`);
+};
+
 /**
  * 现在是不是「用户想复制文字」的语境。
  *
@@ -344,21 +355,29 @@ export default function App() {
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
 
+  /* 把偏好推一份给后端（`ui-prefs.json`）。AM-0023 起**抽成函数**：除了启动那一次，
+     用户每次改偏好（`applyPrefs`/`patchPrefs`）也要再推 —— 灵感板窗读不到主窗
+     localStorage，它的「撤销步数」只能从这个文件里拿（`am_ui_prefs_get`）。 */
+  const pushUiPrefs = useCallback((p: Prefs) => {
+    void source
+      .uiPrefsSet({
+        closeToTray: p.closeToTray,
+        startMinimized: p.startMinimized,
+        uiScale: p.uiScale,
+        trashRetentionDays: p.trashRetentionDays,
+        shadowColor: p.shadowColor,
+        peekSize: p.peekSize,
+        undoSteps: clampUndoSteps(p.undoSteps),
+      })
+      .catch(() => {});
+  }, []);
+
   /* 启动时把「界面缩放 / 关闭到托盘 / 启动时最小化」推给后端一次（0.3.30）。
      为什么需要这一推：后端在 setup 里读的是 `ui-prefs.json`，而用户偏好的
      真正来源是 localStorage —— 重装、换机器、或 json 被清掉时两边会不一致，
      以 localStorage 为准再推一次最省事（推完 json 也就补上了）。 */
   useEffect(() => {
-    void source
-      .uiPrefsSet({
-        closeToTray: prefs.closeToTray,
-        startMinimized: prefs.startMinimized,
-        uiScale: prefs.uiScale,
-        trashRetentionDays: prefs.trashRetentionDays,
-        shadowColor: prefs.shadowColor,
-        peekSize: prefs.peekSize,
-      })
-      .catch(() => {});
+    pushUiPrefs(prefs);
     void source.setUiScale(prefs.uiScale).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -636,13 +655,15 @@ export default function App() {
   const applyPrefs = useCallback((p: Prefs) => {
     savePrefs(p);
     setPrefs(p);
+    /* AM-0023：偏好变了要同步推后端（板窗的 `undoSteps` 从 `ui-prefs.json` 读） */
+    pushUiPrefs(p);
     setSizeIndex(p.size);
     setView(p.view);
     /* 「跳过这一版」之后左侧那个小圆点必须跟着灭：否则更新页写着"这一版你选择了跳过"，
        导航却还亮着点，两处自相矛盾。用函数式 setState 是为了不给 applyPrefs 加依赖
        —— 它被设置面板、若干按钮调用，依赖一变动会引起一大片重渲染。 */
     setUpdateAvailable((prev) => (prev && p.updateSkipped === prev ? null : prev));
-  }, []);
+  }, [pushUiPrefs]);
 
   /**
    * 只做浅合并的偏好写回（0.1.35 修）：启动检查更新成功后要记 `updateLastCheck`，
@@ -657,9 +678,11 @@ export default function App() {
     setPrefs((prev) => {
       const next = { ...prev, ...patch };
       savePrefs(next);
+      /* AM-0023：同上（`patchPrefs` 也会改 `undoSteps`） */
+      pushUiPrefs(next);
       return next;
     });
-  }, []);
+  }, [pushUiPrefs]);
 
   /* 主题与动效落到 <html> 上（与 FontManager 同一套开关位置）：
      · data-theme="light" → 浅色；不设 / "dark" → 深色（tokens.css 的 :root 就是深色）
@@ -2875,6 +2898,56 @@ export default function App() {
     [toast]
   );
 
+  /**
+   * AM-0025：删除一个**子文件夹**（整夹 + 内容 → Windows 回收站，并从索引摘掉）。
+   *
+   * 为什么先弹确认框：这是**软件内不可撤销**的破坏性动作（还原只能去 Windows 回收站），
+   * 所以正文要把完整路径摆出来 + 明说"进回收站、从索引移除、软件内不能撤销"。
+   * 取消 = 什么都不做（磁盘/索引/侧栏零变化）。
+   */
+  const doDeleteDir = useCallback(
+    async (p: string, name: string) => {
+      const v = await askRef.current({
+        title: t("app.dialog.delete_folder_title"),
+        body: (
+          <p className="dlg-hint">
+            {t("app.dialog.delete_folder_body")}
+            <br />
+            <span className="dlg-path">{p}</span>
+            <br />
+            {t("app.dialog.delete_folder_note")}
+          </p>
+        ),
+        buttons: [
+          { label: t("app.common.cancel"), value: "no" },
+          { label: t("app.menu.delete_folder"), value: "go", tone: "danger" },
+        ],
+      });
+      if (v !== "go") return;
+      try {
+        const r = await source.deleteDir(p);
+        toast(
+          r.kind === "gone"
+            ? t("app.toast.dir_gone", { name: r.name || name })
+            : t("app.toast.dir_deleted", { name: r.name || name })
+        );
+        /* 正在看被删目录（或它的子目录）→ 回退到上级；否则只刷新列表与侧栏 */
+        const cur = dir;
+        if (cur && inPath(cur.path, p)) {
+          const up =
+            cur.parentId != null
+              ? await source.dirNode(cur.parentId).catch(() => null)
+              : null;
+          setDir(up ?? null);
+        }
+        setRefreshKey((k) => k + 1);
+      } catch (e) {
+        toast(`${t("app.toast.dir_delete_failed")}：${String(e)}`, true);
+      }
+    },
+    [dir, t, toast]
+  );
+
   /* ---------------- 拖出窗口 / 拖到目录树（T01 / T02 / T11 批量） ---------------- */
   const dragMoveRef = useRef(doMove);
   dragMoveRef.current = doMove;
@@ -4236,15 +4309,33 @@ export default function App() {
     setLightbox(i >= 0 ? i : 0);
   };
 
-  const onUndo = async () => {
-    try {
-      const msg = await source.undo();
-      toast(msg);
-      setRefreshKey((k) => k + 1);
-    } catch (e) {
-      toast(String(e), true);
-    }
-  };
+  /**
+   * 主窗撤销 / 重做（AM-0023）：栈在 Rust core（`App.journal`，**会话级**、只内存），
+   * 这里只发命令 + 刷新界面。
+   *  · 空栈 → `{applied:false, message:""}` → **静默**（无写入、不报红，AC-11/AC-18）；
+   *  · 失败（例如原位置已有同名文件）→ `{applied:false, message:"…"}` → 红字（AC-19）；
+   *  · 成功 → 刷新 `refreshKey`（侧栏计数 / 列表 / 回收站一起刷，与既有删除/还原同一条路）。
+   * 步数上限每次现读 `prefsRef`（用户在设置里改完立刻生效，不用重启）。
+   */
+  const runUndo = useCallback(
+    async (redo: boolean) => {
+      try {
+        const limit = clampUndoSteps(prefsRef.current.undoSteps);
+        const r = redo ? await source.redo(limit) : await source.undo(limit);
+        if (r.applied) {
+          if (r.message) toast(r.message);
+          setRefreshKey((k) => k + 1);
+        } else if (r.message) {
+          toast(r.message, true);
+        }
+      } catch (e) {
+        toast(String(e), true);
+      }
+    },
+    [toast]
+  );
+  const onUndo = useCallback(() => void runUndo(false), [runUndo]);
+  const onRedo = useCallback(() => void runUndo(true), [runUndo]);
 
   const onOpenLibrary = async () => {
     const rs = await source.roots();
@@ -4706,6 +4797,19 @@ export default function App() {
             icon: "plus",
             action: () => void onNewSubfolder(p),
           },
+          /* AM-0025：只有子文件夹才有「删除文件夹」（整夹进系统回收站 + 摘索引）。
+             库根不在这里 —— 用户库根是下面的「从素材库移除」，内置库根是禁用说明项。 */
+          ...(dirRow.dataset.dirRoot === "1"
+            ? []
+            : [
+                { kind: "separator" as const },
+                {
+                  label: t("app.menu.delete_folder"),
+                  icon: "trash",
+                  danger: true,
+                  action: () => void doDeleteDir(p, name),
+                },
+              ]),
           /* 只有库根才有「移除」：子目录用「移到回收站」处理，不该有库级动作。
              内置库（软件自己的截图目录）不给移除 —— 截图/贴图/灵感板粘贴都往那儿存，
              删了索引用户就"截了图找不着"。给一条禁用项写明原因，比菜单里干脆没有更好懂。 */
@@ -4744,6 +4848,9 @@ export default function App() {
         { kind: "separator" },
         { label: t("app.menu.select_all"), icon: "image", shortcut: "Ctrl+A", action: () => pickMany(items.map((v) => v.id), false) },
         { label: t("app.menu.undo"), icon: "undo", shortcut: "Ctrl+Z", action: () => void onUndo() },
+        /* AM-0023（AC-20）：重做与撤销并排，等价 Ctrl+Shift+Z；空栈时后端回 applied:false
+           且 message 为空 → `runUndo` 静默（不弹红字） */
+        { label: t("app.menu.redo"), icon: "redo", shortcut: "Ctrl+Shift+Z", action: () => onRedo() },
         { kind: "separator" },
         /* 截图 / 剪贴板看图是系统级功能（默认 F1 / F3），这里再给一份鼠标入口：
            快捷键被别的软件占住时（本机 Snipaste 就占着 F1/F3），用户总得有地方点。 */
@@ -4996,7 +5103,12 @@ export default function App() {
         })();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        void onUndo();
+        /* AM-0023：Ctrl+Z = 撤销，Ctrl+Shift+Z = 重做（以前不看 shiftKey，两条都走撤销）；
+           长按只走 1 步（`e.repeat` 直接吞掉，AC-18）。输入框内让路在上面的
+           `closest("textarea, input")` 早退里（原生文本撤销保留）。 */
+        if (e.repeat) return;
+        if (e.shiftKey) onRedo();
+        else onUndo();
       }
     };
     window.addEventListener("keydown", h);
@@ -5250,6 +5362,15 @@ export default function App() {
         keywords: t("app.cmd.kw_undo"),
         run: () => void onUndo(),
       },
+      /* AM-0023（AC-20）：命令面板的重做（等价 Ctrl+Shift+Z） */
+      {
+        id: "redo",
+        label: t("app.cmd.redo"),
+        hint: "Ctrl+Shift+Z",
+        icon: "redo",
+        keywords: t("app.cmd.kw_redo"),
+        run: () => onRedo(),
+      },
       {
         id: "reindex",
         label: t("app.cmd.reindex"),
@@ -5460,6 +5581,10 @@ export default function App() {
   const snapCancelCreate = useEvent(() => setSnapCreating(false));
   const snapRename = useEvent((id: number, name: string) => void renameSnapshotInline(id, name));
   const snapCancelRename = useEvent(() => setSnapRenaming(null));
+  /** AM-0021：双击快照行 = 就地改名；与右键「改名」写同一份状态（`snapshotMenu` 里那句） */
+  const snapStartRename = useEvent((row: SnapshotRow) =>
+    setSnapRenaming({ id: row.id, name: row.name })
+  );
   const snapImport = useEvent(() => void importSnapshot());
 
   const collPick = useEvent((id: number | null) => {
@@ -5545,6 +5670,7 @@ export default function App() {
         renamingId={snapRenaming?.id ?? null}
         activeId={snapFilter}
         onOpen={openSnapshot}
+        onStartRename={snapStartRename}
         onPick={snapPick}
         onMenu={snapshotMenu}
         onStartCreate={startSnapCreate}
@@ -5561,6 +5687,7 @@ export default function App() {
       snapRenaming,
       snapFilter,
       openSnapshot,
+      snapStartRename,
       snapPick,
       snapshotMenu,
       startSnapCreate,

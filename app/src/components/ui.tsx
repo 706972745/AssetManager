@@ -46,6 +46,7 @@ import {
   Music,
   Plus,
   Power,
+  Redo2,
   RefreshCw,
   Search,
   Sparkles,
@@ -183,6 +184,8 @@ const ICONS: Record<string, Glyph> = {
   audio: ({ size, stroke, className }) => <Music size={size} strokeWidth={stroke} className={className} />,
   model: ({ size, stroke, className }) => <Box size={size} strokeWidth={stroke} className={className} />,
   undo: ({ size, stroke, className }) => <Undo2 size={size} strokeWidth={stroke} className={className} />,
+  /* AM-0023：重做（主窗右键菜单 + 命令面板两处用，所以放这张公共图标表） */
+  redo: ({ size, stroke, className }) => <Redo2 size={size} strokeWidth={stroke} className={className} />,
   search: ({ size, stroke, className }) => (
     <Search size={size} strokeWidth={stroke} className={className} />
   ),

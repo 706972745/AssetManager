@@ -12,6 +12,7 @@ import type {
   BoardPastedItem,
   DataRootInfo,
   DeliverTargets,
+  DirDeleteOutcome,
   DirNode,
   DirProbe,
   DupGroup,
@@ -53,6 +54,7 @@ import type {
   Source,
   TagCount,
   TrashEntry,
+  UndoOutcome,
   UpdateInfo,
   WarmProgress,
 } from "../types";
@@ -116,6 +118,8 @@ export const tauriSource: Source = {
   statPaths: (paths) => invoke!<ItemStat>("am_stat_paths", { paths }),
   dragOut: (paths, previewId) => invoke!<void>("am_drag_out", { paths, previewId }),
   watch: (dirs) => invoke!<number>("am_watch", { dirs }),
+  /** AM-0025：删除子文件夹（整夹进 Windows 回收站 + 摘索引；软件内不可撤销） */
+  deleteDir: (path) => invoke!<DirDeleteOutcome>("am_delete_dir", { path }),
   reveal: (path: string) => invoke!<void>("am_reveal", { path }),
   openDefault: (path: string) => invoke!<void>("am_open_path", { path }),
   copyFile: (paths: string[]) => invoke!<void>("am_copy_files", { paths }),
@@ -222,7 +226,9 @@ export const tauriSource: Source = {
   shelfCombine: (ids, name, mode) =>
     invoke!<number>("am_shelf_combine", { ids, name, mode }),
   remove: (paths: string[]) => invoke!<number>("am_delete", { paths }),
-  undo: () => invoke!<string>("am_undo"),
+  /* 主窗会话级撤销/重做（AM-0023）：空栈返回 {applied:false,message:""} → 前端静默 */
+  undo: (limit) => invoke!<UndoOutcome>("am_undo", { limit: limit ?? null }),
+  redo: (limit) => invoke!<UndoOutcome>("am_redo", { limit: limit ?? null }),
   cacheStat: () => invoke!<[number, number]>("am_cache_stat"),
   cacheGc: (limit: number, target: number) =>
     invoke!<[number, number]>("am_cache_gc", { limit, target }),
@@ -248,6 +254,8 @@ export const tauriSource: Source = {
   trashList: () => invoke!<TrashEntry[]>("am_trash_list"),
   trashMedia: (ids) => invoke!<(string | null)[]>("am_trash_media", { ids }),
   uiPrefsSet: (prefs) => invoke!<void>("am_ui_prefs_set", { prefs }),
+  /* AM-0023：板窗读后端那份界面偏好（`undoSteps`；板窗 localStorage 不保证同分区） */
+  uiPrefsGet: () => invoke!<{ undoSteps?: number; shadowColor?: string | null }>("am_ui_prefs_get"),
   /* 独立 webview（贴图 / 板）用：后端读一次 + 订阅主窗改色事件 */
   initShadowColor: () => {
     void invoke!<{ shadowColor?: string | null }>("am_ui_prefs_get")

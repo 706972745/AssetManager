@@ -54,6 +54,10 @@ const MAIN_ONLY: &[&str] = &[
     "am_rename",
     "am_rename_apply",
     "am_mkdir",
+    /* AM-0025：删除子文件夹（整夹进系统回收站，不可撤销）—— 只准主窗调 */
+    "am_delete_dir",
+    /* AM-0023：重做（主窗专属，和 am_undo 一样） */
+    "am_redo",
     "am_trash_purge",
     "am_trash_empty",
     "am_trash_restore",

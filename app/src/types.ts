@@ -58,6 +58,14 @@ export interface DirNode {
   hasChildren: boolean;
 }
 
+/**
+ * 删除子文件夹的结果（AM-0025，与后端 `core::DirDelete` 一一对应）。
+ *
+ * `"deleted"` = 已进 Windows 回收站且已摘索引；`"gone"` = 目录本来就不在盘上，只摘了索引。
+ * 其它失败一律是抛错（不走这个类型）。
+ */
+export type DirDeleteOutcome = { kind: "deleted" | "gone"; name: string };
+
 export type SortKey = "mtime_desc" | "name_asc" | "size_desc" | "rating_desc";
 
 export interface Query {
@@ -919,6 +927,13 @@ export interface Source {
   dragOut(paths: string[], previewId?: number | null): Promise<void>;
   /** 监听一批目录（非递归）。返回真正盯上的数量 */
   watch(dirs: string[]): Promise<number>;
+  /**
+   * 删除一个**子文件夹**（AM-0025）：整夹（含内容）→ Windows 回收站 + 摘索引。
+   *
+   * 后端失败关闭（库外 / 不是目录 / 等于库根一律拒绝并抛错）。
+   * `kind: "gone"` 不是错：目录本来就不在盘上了 → 只摘了索引。
+   */
+  deleteDir(path: string): Promise<DirDeleteOutcome>;
   reveal(path: string): Promise<void>;
   /** 用系统默认程序打开**原文件**（不是缩略图） */
   openDefault(path: string): Promise<void>;
@@ -1032,7 +1047,12 @@ export interface Source {
    *  进度走 `move://progress`，结束走 `move://done` */
   moveStart(paths: string[], target: string, policy?: MovePolicy): Promise<void>;
   remove(paths: string[]): Promise<number>;
-  undo(): Promise<string>;
+  /**
+   * 主窗会话级撤销 / 重做（AM-0023）：栈在 Rust core（`App.journal`，只内存，重启即空）。
+   * `limit` = 撤销步数上限（来自 prefs）；空栈 → `{applied:false, message:""}`（静默）。
+   */
+  undo(limit?: number): Promise<UndoOutcome>;
+  redo(limit?: number): Promise<UndoOutcome>;
   /** 缩略图缓存占用：[字节, 文件数] */
   cacheStat(): Promise<[number, number]>;
   /** 按 LRU 淘汰缓存；清理全部传 (0, 0)。返回 [淘汰前总量, 释放字节] */
@@ -1328,7 +1348,13 @@ export interface Source {
     shadowColor?: string;
     /** 贴图默认尺寸：`original` = 按图像素 1:1（默认）；`fixed` = 旧默认长边 */
     peekSize: "original" | "fixed";
+    /** 撤销步数（AM-0023）：1–100，默认 10；灵感板与主窗口共用（板窗读不到主窗
+     *  localStorage，只能从 `ui-prefs.json` 拿）。 */
+    undoSteps?: number;
   }): Promise<void>;
+  /** 独立 webview 读后端那份界面偏好（AM-0023：板窗用它读 `undoSteps`；
+   *  `initShadowColor` 也走同一条命令） */
+  uiPrefsGet(): Promise<{ undoSteps?: number; shadowColor?: string | null }>;
   /** 独立 webview 读阴影色 + 订阅主窗改色；返回取消监听 */
   initShadowColor(): () => void;
   /** 设缩放；传 null = 自动。返回**实际生效**的倍率（前端拿它显示"当前 100%"） */
@@ -1352,6 +1378,16 @@ export interface Source {
   updateDownload(url: string, name: string, sha256: string, assetId: number): Promise<string>;
   /** 校验 + 静默安装并重启；`version` 只用于回显"正在装的是哪一版" */
   updateInstall(path: string, sha256: string, version?: string): Promise<void>;
+}
+
+/** 主窗撤销/重做的出参（AM-0023，与 `core::undo::UndoOutcome` 一一对应）。
+ *
+ * `applied=true` = 这一步执行成功（`message` 是给人看的一句话，空 = 不提示）；
+ * `applied=false` 且 `message=""` = **空栈**（前端静默，不报红）；
+ * `applied=false` 且有 `message` = 失败/冲突（红字显示，条目已退回原栈）。 */
+export interface UndoOutcome {
+  applied: boolean;
+  message: string;
 }
 
 /** 用户偏好：所有改动即时生效（与 FontManager 同一纪律，没有「保存」按钮），落在 localStorage */
@@ -1430,6 +1466,12 @@ export interface Prefs {
    * 只决定**新贴的**默认尺寸 —— 用户在某张图上滚轮缩过的大小以那张图自己的记录为准。
    */
   peekSize: "original" | "fixed";
+  /**
+   * 撤销步数（AM-0023）：灵感板与主窗口**共用**这一项，默认 10，范围 1–100。
+   * 同时推一份到后端 `ui-prefs.json`（板窗的 localStorage 不保证与主窗同分区 →
+   * 它只能从后端读，见 `Source.uiPrefsGet`）。改小后下次入栈即截断（即时生效）。
+   */
+  undoSteps: number;
 }
 
 export const DEFAULT_PREFS: Prefs = {
@@ -1456,7 +1498,16 @@ export const DEFAULT_PREFS: Prefs = {
   /* 贴图默认**原尺寸**（owner 2026-12-11）：一贴上去就是图自己的像素，
      比屏幕大就超出屏幕，缩不缩由用户自己滚轮决定 */
   peekSize: "original",
+  /* 撤销步数（AM-0023）：owner 定稿默认 10、上限 100、可改（1–100） */
+  undoSteps: 10,
 };
+
+/** 撤销步数夹逼到 1..100（非数字 / NaN / Infinity / 非有限值 → 10）。
+ *  界面输入、`loadPrefs`、板窗入栈截断、`uiPrefsSet` 推后端都用它 —— 五处口径只此一份。 */
+export function clampUndoSteps(v: unknown): number {
+  const n = typeof v === "number" && Number.isFinite(v) ? Math.round(v) : 10;
+  return Math.min(100, Math.max(1, n));
+}
 
 /** 合法的阴影颜色：空串（跟随主题）或 `#RRGGBB`。别的值一律退回跟随主题。 */
 export function normalizeShadowColor(v: unknown): string {
@@ -1581,6 +1632,8 @@ export function loadPrefs(): Prefs {
       /* 白名单只有 `fixed`：判错成 fixed 的代价是"贴图永远小图"（用户以为坏了），
          判错成 original 最多只是"图比预期大"。与后端 `normalize_peek_size` 同一口径。 */
       peekSize: p.peekSize === "fixed" ? "fixed" : "original",
+      /* 撤销步数（AM-0023）：脏值/越界一律夹逼到 1..100（0 / 101 / NaN → 10 / 100 / 10） */
+      undoSteps: clampUndoSteps(p.undoSteps),
     };
   } catch {
     return { ...DEFAULT_PREFS };

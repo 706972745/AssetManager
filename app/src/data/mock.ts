@@ -478,6 +478,10 @@ export const mockSource: Source = {
   async watch() {
     return 0;
   },
+  /* 浏览器预览没有真实磁盘：假装删掉了（空名 = 让前端用菜单里的那一行名字兜底） */
+  async deleteDir() {
+    return { kind: "deleted" as const, name: "" };
+  },
   async rebuildIndex() {
     throw new Error(t("mock.rebuild_index"));
   },
@@ -544,6 +548,10 @@ export const mockSource: Source = {
   },
   async uiPrefsSet() {
     /* 浏览器预览没有后端：托盘/自启/缩放都只在前端记住，不报错 */
+  },
+  async uiPrefsGet() {
+    /* 没有后端：给默认撤销步数（10），板窗预览照常能开 */
+    return { undoSteps: 10, shadowColor: null };
   },
   initShadowColor() {
     return () => {};
@@ -886,7 +894,11 @@ export const mockSource: Source = {
     throw new Error(t("mock.delete"));
   },
   async undo() {
-    throw new Error(t("mock.undo_empty"));
+    /* 浏览器预览没有主窗会话栈：空栈 → 静默（AM-0023） */
+    return { applied: false, message: "" };
+  },
+  async redo() {
+    return { applied: false, message: "" };
   },
   /* 浏览器预览没有真实缓存：给一组假数字，让设置面板的排版能看全 */
   async cacheStat() {

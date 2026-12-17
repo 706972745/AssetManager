@@ -140,9 +140,11 @@
   background: var(--e2);
   color: var(--text-1);
 }
+/* owner 2026-12-17：关闭按钮 hover 与最小化/最大化一致（中性灰底 + 中性深字），
+   不用 danger 红 —— 三个窗口按钮同排同观感，红色留给真正的破坏性动作。 */
 .tc-close:hover {
-  background: rgba(224, 90, 74, 0.18);
-  color: var(--danger);
+  background: var(--e2);
+  color: var(--text-1);
 }
 
 /* ---------------------------------------------------------------- 顶栏 */
@@ -6401,6 +6403,10 @@ body.board-body #root {
   border: 1.5px dashed rgba(167, 139, 250, 0.8);
   border-radius: var(--r-4);
   z-index: 7;
+  /* AM-0022：框要跟选区旋转角倾斜（`transform: rotate(B)` 由 Board.tsx 写内联），
+     绕**自身中心**转 —— 与 `.board-cell` / `.board-note` 同一个 origin 口径。
+     不要加 `transition: transform`：整组旋转拖动中要逐帧跟手，加了就"果冻"。 */
+  transform-origin: center;
 }
 .board-selbox-handle {
   position: absolute;

@@ -40,11 +40,21 @@ pub fn watch_dirs(dirs: &[PathBuf]) -> Option<DirWatcher> {
                 continue;
             }
             // 事件给的是「被改的那个路径」，我们要的是它所在的目录
+            /* AM-0025 F2：**同时上报它自己和它的父层** —— 删除目录时 notify 报的往往是
+               被删目录里的子项（路径 `A\B\f`），而 `p.is_dir()` 是"回调这一刻"的事实：
+               `B` 可能还在盘上（映射到 `B` → 只对账 B 的子目录，空转），也可能已不在
+               （映射到 `A` → 正确）。两处都报 → 无论哪种时序，**父层一定进 pending、一定被对账**。
+               多报一层不会误伤：`sync_fs_dirs` 对每一层只对账"它自己的子目录行 + 文件"，幂等。 */
             let dir = if p.is_dir() {
-                p
+                p.clone()
             } else {
-                p.parent().map(|x| x.to_path_buf()).unwrap_or(p)
+                p.parent().map(|x| x.to_path_buf()).unwrap_or_else(|| p.clone())
             };
+            if let Some(par) = dir.parent() {
+                if !crate::libhome::is_inside_home(par) {
+                    let _ = tx.send(par.to_path_buf());
+                }
+            }
             let _ = tx.send(dir);
         }
     })

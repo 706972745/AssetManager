@@ -192,6 +192,11 @@ function TreeImpl({
   /* 一次只开一个库：activePath 指的那个展开目录树，其余只留一行「切换」 */
   const [activePath, setActivePath] = useState<string | null>(loadActiveLib);
   const [open, setOpen] = useState<Set<number>>(new Set());
+  /* AM-0025 F4：`restore()` 在 `refreshKey` effect 里被调用，而那个 effect 只依赖
+     `[source, refreshKey]` —— 直接读 `open` 会读到第一次渲染那份旧集合。
+     另存一份 ref：`open`（实际展开集）才是"哪些层要重拉"的依据。 */
+  const openIdsRef = useRef<Set<number>>(new Set());
+  openIdsRef.current = open;
   /* 展开的目录路径集合（持久化用）；id ↔ path 的映射靠 nodesRef 维护 */
   const openPaths = useRef<Set<string> | null>(loadOpenPaths());
   const openSet = () => {
@@ -390,7 +395,14 @@ function TreeImpl({
     for (const n of list) nodesRef.current.set(n.id, n);
   };
 
-  /** 按持久化的路径把树恢复出来：逐层 load，最多 6 层（再深就让用户自己点）。 */
+  /** 按持久化的路径把树恢复出来：逐层 load，最多 6 层（再深就让用户自己点）。
+   *
+   *  AM-0025 F4：**`refreshKey` 触发的刷新必须按 `open`（实际展开集）重拉 kids**。
+   *  以前只沿 `openPaths` 命中的路径链拉，且 `openPaths === null` / `want.size === 0`
+   *  两处早退不拉任何 kids —— 多库环境下 `openPaths` 起始就是空集，于是
+   *  **DB 里已摘掉的行在界面上不动**（owner 2026-12-17 截图 2 那三条 0 项行）。
+   *  `openPaths` 从此只负责"哪些层保持展开"，不再决定"拉不拉"。
+   *  `setKids` 无条件覆盖：被外部删掉的行随之消失，新出现的行也随之出现（AC-25-11）。 */
   const restore = async (roots: DirNode[]) => {
     if (openPaths.current === null) {
       // 首次启动：只有一个库就顺手展开，别让用户对着一个折叠箭头猜
@@ -401,29 +413,20 @@ function TreeImpl({
       } else {
         openPaths.current = new Set();
       }
-      return;
     }
-    const want = openPaths.current;
-    if (!want.size) {
-      setOpen(new Set());
-      return;
-    }
+    const want = openPaths.current ?? new Set<string>();
+    const openIds = openIdsRef.current;
     const next = new Set<number>();
-    /* AM-0017：走到的路径才算数 —— 走不到的（被外部删了 / 移走了）从持久化里清掉。
-       不清的话：`openPaths` 越攒越多死路径，每次刷新都要为它们白跑一次 `children` 查询；
-       而且"被删的目录还留在展开集里"，新出现的同名目录会莫名处于展开态。 */
-    const found = new Set<string>();
-    let level = roots.filter((r) => want.has(r.path));
-    for (const n of level) {
-      next.add(n.id);
-      found.add(n.path);
-    }
+    /* 走到的路径才算数 —— 走不到的（被外部删了 / 移走了）从持久化里清掉 */
+    let level: DirNode[] = roots.filter((r) => openIds.has(r.id) || want.has(r.path));
+    for (const n of level) next.add(n.id);
     for (let depth = 0; depth < 6 && level.length; depth++) {
       const kidsList = await Promise.all(level.map((n) => source.children(n.id).catch(() => [])));
       const merged = new Map<number, DirNode[]>();
       level.forEach((n, i) => merged.set(n.id, kidsList[i]));
       setKids((m) => {
         const nm = new Map(m);
+        /* ★ 无条件覆盖（不是 merge）：被删的目录行必须从 kids 里消失 */
         for (const [k, v] of merged) nm.set(k, v);
         return nm;
       });
@@ -431,13 +434,13 @@ function TreeImpl({
       remember(flat);
       /* 恢复树时已经拉过这些层的子列表 → 记下来，免得用户点开时再拉一遍 */
       for (const n of level) loaded.current.add(n.id);
-      level = flat.filter((c) => want.has(c.path));
-      for (const n of level) {
-        next.add(n.id);
-        found.add(n.path);
-      }
+      /* 下一层 = 当前展开集里的子节点（`open` 里有 id 的就继续往下拉） */
+      level = flat.filter((c) => openIds.has(c.id) || want.has(c.path));
+      for (const n of level) next.add(n.id);
     }
-    /* `found` 恒是 `want` 的子集（只从 want 里挑），所以"数量变了"就等于"内容少了" */
+    /* 可达的展开层写回持久化（走不到的路径自然被清掉，与原逻辑一致） */
+    const found = new Set<string>();
+    for (const n of nodesRef.current.values()) if (next.has(n.id)) found.add(n.path);
     if (found.size !== want.size) {
       openPaths.current = found;
       saveOpenPaths(found);

@@ -74,6 +74,8 @@ const GROUPS: Group[] = [  {
       { keys: [{ tk: "shortcuts.kbdDragTree" }], label: "shortcuts.r.dragTree" },
       { keys: ["Ctrl", "C"], label: "app.menu.copy_file", hint: "shortcuts.h.copyFile" },
       { keys: ["Ctrl", "Z"], label: "app.cmd.undo" },
+      /* AM-0023：重做（和撤销同一套栈，板窗里也吃这两个键） */
+      { keys: ["Ctrl", "Shift", "Z"], label: "app.cmd.redo" },
       { keys: ["T"], label: "shortcuts.r.tag", hint: "shortcuts.h.tag" },
       { keys: [{ tk: "shortcuts.kbdRightClick" }], label: "shortcuts.r.contextInfo", hint: "shortcuts.h.contextInfo" },
       { keys: ["Shift", { tk: "shortcuts.kbdRightClick" }], label: "shortcuts.r.contextMenu", hint: "shortcuts.h.contextMenu" },
@@ -140,6 +142,7 @@ const GROUPS: Group[] = [  {
       { keys: ["0"], label: "shortcuts.r.boardZoom100" },
       { keys: ["Delete"], label: "shortcuts.r.boardDelete" },
       { keys: ["Ctrl", "Z"], label: "shortcuts.r.boardUndo" },
+      { keys: ["Ctrl", "Shift", "Z"], label: "shortcuts.r.boardRedo" },
       { keys: ["Ctrl", "C"], label: "app.menu.copy_file" },
       { keys: ["Esc"], label: "shortcuts.r.boardEsc" },
       /* 板窗是无边框窗：这两条 Shift 手势是它**唯一**能挪动窗口的方式，

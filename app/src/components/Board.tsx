@@ -242,18 +242,175 @@ const SIDES: LinkSide[] = ["l", "r", "t", "b"];
  *  用户还能靠位置分辨；做成"无限色板"反而会让颜色失去辨识度）。 */
 const HOT_COLORS = 6;
 
-/** 板内撤销栈的深度。只覆盖**删除**（图片移出板 / 文字框 / 关联线）——
- *  移动、缩放、新建这些高频动作不进栈：它们每一步都立刻落库，
- *  用户真按坏了用 Ctrl+Z 反而会撤到一个他完全没注意过的中间态。
- *  50 条足够覆盖"手滑删了一堆"的场景，再多就是纯占内存。 */
-const UNDO_MAX = 50;
+/* ================================================================================
+   AM-0023：板统一撤销 / 重做栈（单栈单游标 + 重做栈）
 
-/** 一次可撤销的删除。恢复函数在 `undoLast` 里按 kind 分派。 */
-type UndoEntry =
-  /** 图片被移出板：`tiles` 留的是**整个 BoardItem**（恢复时不能只知道 id） */
-  | { kind: "img"; tiles: BoardItem[]; boxes: { id: number; box: Box }[]; links: BoardLink[] }
-  | { kind: "note"; note: BoardNote; links: BoardLink[] }
-  | { kind: "link"; link: BoardLink };
+   口径（owner 2026-12-17）：`只允许撤回这次打开灵感板时的操作…默认只记录 10 步，
+   可以允许用户在设置中修改撤回数量`。所以：
+
+   · **一步 = 一次用户动作**：`BStep = { changes: BChange[] }`；undo **倒序**把每条写回
+     `before`，redo **顺序**写回 `after`。写回**一律走既有写库接口**（不搞"内存里假装"）。
+   · **栈住在组件里**（`useRef`）→ 关板 / 换板 / 重启自动清空（AC-6），不需要清理代码。
+   · **深度 = `prefs.undoSteps`**（默认 10，范围 1–100）：板窗读不到主窗 localStorage，
+     只能经 `am_ui_prefs_get` 读 `ui-prefs.json`（`undoLimit`），入栈时按它截断。
+   · **新操作清空重做栈**（`pushStep`）；**空栈静默**（无写入、不报红）；**长按只走 1 步**。
+   · **落库成功才入栈**（`recordAfter`）—— 不允许"栈说能撤、库里没有"。
+   · **条目是可变的**：`applyChange` 执行完会把新的 `nid` / `lid` 回写进条目
+     （撤销"删便签"是**重建**，nid 会变；AC-10 的线端点重指就靠这个）。
+   ================================================================================ */
+
+/** 撤销步数夹逼（1..100，缺省 10）。口径与 `types.ts` 的 `clampUndoSteps` 一致 ——
+ *  这里**故意抄一份**而不是从 `types.ts` import：`Board.tsx` 是独立窗口的入口，
+ *  值导入会把 `types.ts` 的运行时依赖整条拉进它的可达模块图，进而让板窗的 IPC 白名单
+ *  凭空多出三条命令（`tools/ipc_allowlist.mjs --check` 会红）。 */
+function clampSteps(v: unknown): number {
+  const n = typeof v === "number" && Number.isFinite(v) ? Math.round(v) : 10;
+  return Math.max(1, Math.min(100, n));
+}
+
+/** 便签快照（`note` / `noteDel` / `noteAdd` 三处共用）：撤销/重做时整份写回 */
+interface NoteSnap {
+  nid: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text: string;
+  font: string;
+  fs: number;
+  color: string;
+  bold: boolean;
+  vert: boolean;
+  grp: number;
+  rot: number;
+}
+
+/** 一步里的**一个可逆变更**：`before → after`。undo 写 before，redo 写 after。 */
+type BChange =
+  /** 位置/尺寸（图片正 key、便签负 key），移动 / 缩放 / 整组 / tidy 都用它 */
+  | { k: "place"; items: { key: number; before: Box; after: Box }[] }
+  /** 旋转角（度）：单张旋转 / 整组旋转 */
+  | { k: "rot"; items: { key: number; before: number; after: number }[] }
+  /** 便签文字 / 外观（字体、字号、颜色、加粗、竖排） */
+  | { k: "note"; nid: number; before: NoteSnap; after: NoteSnap }
+  /** 新建便签（undo = 删 / redo = 重建；nid 会变 → 回写）。
+   *  `seeded` = 这次新建的**首次**文字提交已经并进来了（DEF-22-1）—— 并过一次就不再并，
+   *  之后的每次改字各记一步（AC-4）。 */
+  | { k: "noteAdd"; nid: number; note: NoteSnap; links: BoardLink[]; seeded?: boolean }
+  /** 删除便签（undo = 重建 + 线重指 / redo = 再删） */
+  | { k: "noteDel"; nid: number; note: NoteSnap; links: BoardLink[] }
+  /** 图片移出板（undo = 加回 + 摆位 + 线重挂 / redo = 再移出） */
+  | {
+      k: "imgOut";
+      shelf: number;
+      tiles: BoardItem[];
+      boxes: { id: number; box: Box }[];
+      links: BoardLink[];
+    }
+  /** 图片加入板（粘贴 / 拖入 / 加素材）：`tiles` 留着整条 BoardItem ——
+   *  重做要把它们放回 `items`（只给 id 的话界面上是空白格） */
+  | {
+      k: "imgIn";
+      shelf: number;
+      ids: number[];
+      tiles: BoardItem[];
+      boxes: { id: number; box: Box }[];
+    }
+  /** 关联线：新建 / 删除 / 改挂 / 改色（`before`/`after` 为 null = 那一边不存在）。
+   *  `lid` = **当前**这条线在库里的 lid（新建/删后重建会变 → `applyChange` 回写它） */
+  | { k: "link"; lid: number; before: BoardLink | null; after: BoardLink | null }
+  /** 打组 / 解组：`[key, grpId]`（`0` = 未分组） */
+  | { k: "grp"; before: [number, number][]; after: [number, number][] }
+  /** 一键整理（图片 + 便签一起回位）：`key > 0` 图片、`key < 0` 便签（同 `place`） */
+  | { k: "tidy"; items: { key: number; before: Box; after: Box }[] }
+  /** 标注：整份图层数组快照（沿用既有 `annApplySnapshot` 的回放口径） */
+  | { k: "ann"; before: AnnLayer[]; after: AnnLayer[] };
+
+interface BStep {
+  changes: BChange[];
+}
+
+/** 便签 → 快照（`grp` 取 state 里的 `notesRef`；`rot` 必须取 `rotRef` 的**当前值** ——
+ *  那是画布上真正看到的角，`notesRef.rot` 只是开板那一刻的值） */
+function noteSnapOf(n: BoardNote, rotNow: number): NoteSnap {
+  return {
+    nid: n.nid,
+    x: n.x,
+    y: n.y,
+    w: n.w,
+    h: n.h,
+    text: n.text,
+    font: n.font,
+    fs: n.fs,
+    color: n.color,
+    bold: n.bold,
+    vert: n.vert,
+    grp: n.grp,
+    rot: rotNow,
+  };
+}
+
+/** 三个"这一步到底变没变"的比较器：没变的变更**不入栈**（否则撤销按一下什么都不动） */
+function roundBox(b: Box): Box {
+  return { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.w), h: Math.round(b.h) };
+}
+
+function sameBox(a: Box, b: Box): boolean {
+  return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+}
+
+function sameSnap(a: NoteSnap, b: NoteSnap): boolean {
+  return (
+    a.x === b.x &&
+    a.y === b.y &&
+    a.w === b.w &&
+    a.h === b.h &&
+    a.text === b.text &&
+    a.font === b.font &&
+    a.fs === b.fs &&
+    a.color === b.color &&
+    a.bold === b.bold &&
+    a.vert === b.vert &&
+    a.grp === b.grp &&
+    a.rot === b.rot
+  );
+}
+
+function sameLink(a: BoardLink, b: BoardLink): boolean {
+  return (
+    a.aKey === b.aKey &&
+    a.aSide === b.aSide &&
+    a.aT === b.aT &&
+    a.bKey === b.bKey &&
+    a.bSide === b.bSide &&
+    a.bT === b.bT &&
+    a.color === b.color
+  );
+}
+
+/** 画布里的节点元素（图片正 key / 便签负 key）。**模块级** —— 撤销执行器不走组件里的
+ *  `elOf`，免得为了它把 `canvasRef` 塞进依赖数组。 */
+function elByKey(canvas: HTMLElement | null, key: number): HTMLElement | null {
+  return (
+    canvas?.querySelector<HTMLElement>(
+      key > 0 ? `[data-img="${key}"]` : `[data-note="${-key}"]`
+    ) ?? null
+  );
+}
+
+/** 把一个盒子直接写到节点元素的 style 上（撤销/重做只改 DOM，不逐帧 setState）。
+ *  便签只挪位置 —— 它的宽高是文字撑出来的，写死 width/height 就变成"大框套小字"了。 */
+function paintBox(canvas: HTMLElement | null, key: number, b: Box): HTMLElement | null {
+  const el = elByKey(canvas, key);
+  if (!el) return null;
+  el.style.left = `${b.x}px`;
+  el.style.top = `${b.y}px`;
+  if (key > 0) {
+    el.style.width = `${b.w}px`;
+    el.style.height = `${b.h}px`;
+  }
+  return el;
+}
 
 /** 对侧：拉线时远端是一个"退化盒（w=h=0）+ 对侧"。
  *  这样 `linkGeom` 那段的控制柄会从远端朝**源法线的反方向**再外推一次，
@@ -453,6 +610,105 @@ function rotateMembers(
       rot: m.rot0 + dDeg,
     };
   });
+}
+
+/* ================================================================================
+   AM-0022：选区框随选区旋转角倾斜（组基准角 B + 倾斜框几何）
+
+   口径（owner 2026-12-17 09:57：`这个是要跟着之前旋转的角度走的，不然用户不知道
+   之前旋转了多少度`）：多选/组选区的 `.board-selbox` 不再是轴对齐的，而是**跟成员
+   的角度走** —— 成员同角就按那个角；混合角按「组基准角 B」。
+
+   B 是**纯函数**（`groupBaseAngle` 只吃成员的 `rot`）：不写 state / 不写 ref / 不落库。
+   为什么必须纯函数：① 重渲染/重开板要算出同一个 B；② 整组旋转 Δ 后 B 必须跟着 +Δ；
+   ③ 不动 `rot` 的操作（移动/组缩放）B 天然不变；④ 全员同角时 B == 该角。
+   ================================================================================ */
+
+/** 角度归一到 `(-180,180]`（与后端 `norm_rot` 同口径）；`-0` 抹成 `0` */
+function normDeg180(d: number): number {
+  let x = ((d % 360) + 360) % 360; // [0, 360)
+  if (x > 180) x -= 360; // (-180, 180]
+  return x === 0 ? 0 : x;
+}
+
+/** 帧几何的成员条目：`box` 是**未旋转**轴对齐盒，`rot` 是自身角度（度；正 = 顺时针） */
+type FrameMember = { key: number; box: Box; rot: number };
+
+/** 选区帧：`box` 是未旋转轴对齐盒（渲染 = left/top/w/h），`rot` = 基准角 B（渲染 = rotate(B)） */
+type Frame = { box: Box; rot: number };
+
+/**
+ * **组基准角 B**（AM-0022 W0 定稿）：选区/组选区的"当前姿态角"。
+ *
+ * 取值 = 成员角度的**面积加权圆周均值**：
+ *   `aᵢ = max(1, wᵢ·hᵢ)`，`B = atan2(Σ aᵢ·sinθᵢ, Σ aᵢ·cosθᵢ)`（度）→ `normDeg180`。
+ * 退化（`|Σ|/Σa < 1e-6`，如恰好 0° 与 180° 对顶）→ 取**面积最大成员**的角度（同面积取 key 最小）。
+ *
+ * 性质（= ready.md AC-3 的五条）：
+ *  ① 确定性纯函数（只吃成员 `rot`）→ 重渲染 / 重新选中都是同一个 B；
+ *  ② 等变：全员 `rot += Δ` ⇒ Σ 向量整体转 Δ ⇒ `B' = normDeg180(B + Δ)`；
+ *  ③ 不动 `rot` 的操作（`gmove` / `gsize`）⇒ B 不变；
+ *  ④ 落库 `rot` 由后端归一到 `(-180,180]`，而 B 是 360° 周期函数且对归一化不变
+ *     ⇒ 关板重开、重选同批成员 → B 相同；
+ *  ⑤ 全员同角 θ ⇒ 所有向量同向 ⇒ `B = normDeg180(θ)`（与视觉等价）。
+ *
+ * 为什么不用"组级持久角度"：选区不是持久实体（按成员集合存记录会随选区变化失效），
+ * 而且要动 `core` 列 + 四层 + 迁移；纯函数零成本、零迁移。
+ */
+function groupBaseAngle(ms: FrameMember[]): number {
+  if (!ms.length) return 0;
+  let sx = 0;
+  let sy = 0;
+  let sum = 0;
+  let best = ms[0];
+  let bestA = -1;
+  for (const m of ms) {
+    const a = Math.max(1, m.box.w * m.box.h);
+    const r = (m.rot * Math.PI) / 180;
+    sx += Math.cos(r) * a;
+    sy += Math.sin(r) * a;
+    sum += a;
+    if (a > bestA || (a === bestA && m.key < best.key)) {
+      bestA = a;
+      best = m;
+    }
+  }
+  if (Math.hypot(sx, sy) / Math.max(1, sum) < 1e-6) return normDeg180(best.rot);
+  return normDeg180((Math.atan2(sy, sx) * 180) / Math.PI);
+}
+
+/**
+ * 选区框的倾斜几何：在基准角 B 的**局部坐标系**里，取"成员旋转后四角"的外接矩形。
+ *
+ * 为什么在局部系里取 AABB 而不是"世界 AABB 再转 B"：后者在混合角下会松垮（世界包围盒
+ * 把斜着的成员包得很大），前者才是紧贴的（成员旋转后的四个角全部投进来取 min/max）。
+ * 同角且 `base == θ` 时局部系里每个成员就是自身未旋转盒 ⇒ 结果 == `bboxOf` 绕其中心转 θ
+ * （紧贴，AC-1），且**中心不变**（与 `grot` 枢轴保持自洽）。
+ * `base = 0` 且成员 `rot = 0` 时逐值等于 `bboxOf`。
+ */
+function selFrameOf(ms: FrameMember[], base: number): Frame | null {
+  if (!ms.length) return null;
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const m of ms) {
+    const c = centerOf(m.box);
+    for (const cn of CORNERS) {
+      const dx = ((cn === "tl" || cn === "bl" ? -1 : 1) * m.box.w) / 2;
+      const dy = ((cn === "tl" || cn === "tr" ? -1 : 1) * m.box.h) / 2;
+      const w = toWorld(dx, dy, m.rot); // 成员旋转后的角点（相对自身中心）
+      const l = toLocal(c.x + w.x, c.y + w.y, base); // 投到 B 局部系（R(-B)·p）
+      x0 = Math.min(x0, l.x);
+      x1 = Math.max(x1, l.x);
+      y0 = Math.min(y0, l.y);
+      y1 = Math.max(y1, l.y);
+    }
+  }
+  const lw = Math.max(1, x1 - x0);
+  const lh = Math.max(1, y1 - y0);
+  const cw = toWorld(x0 + lw / 2, y0 + lh / 2, base); // 局部 AABB 中心 → 世界
+  return { box: { x: cw.x - lw / 2, y: cw.y - lh / 2, w: lw, h: lh }, rot: base };
 }
 
 /* ---------------- 四角缩放手柄的光标随角度转（AM-0020，方案 A：内联 SVG data-URI） ----------------
@@ -760,11 +1016,11 @@ export function Board() {
   /** 输入框提交一次就锁住：Enter 提交后节点被卸载，个别情况下还会补一个 blur，
    *  不加这道闸会同一段文字落两次层。 */
   const annTextLock = useRef(false);
-  /** 撤销 / 重做：整份图层数组的快照栈（和截图那边的做法一致 —— 删除 / 换层级都能回退） */
-  const annUndo = useRef<AnnLayer[][]>([]);
-  const annRedo = useRef<AnnLayer[][]>([]);
-  /** 快照栈是 ref，改了不会重渲染；这个版本号只用来刷新撤销/重做按钮的可用态 */
-  const [annVer, setAnnVer] = useState(0);
+  /** 撤销 / 重做（AM-0023）：标注的每一步也进**板统一栈**（原来这里是独立的
+   *  `annUndo` / `annRedo` 两个快照栈，撤销键在"工具条开着/没开着"之间有两套语义 ——
+   *  用户按一下 Ctrl+Z 到底撤了哪一样说不清，所以并成一套）。
+   *  `annPreRef` = 这一步**动手之前**的整份图层数组（`annStepBegin()` 存、`annStepEnd()` 用）。 */
+  const annPreRef = useRef<AnnLayer[] | null>(null);
   /** 拖拽过程中的预览画布（直接改 DOM，不走 React） */
   const annLiveRef = useRef<HTMLCanvasElement>(null);
 
@@ -793,9 +1049,43 @@ export function Board() {
      之后立刻把线端拽回新边框（`syncLinksOf`），声明晚了会在渲染期撞上 TDZ。 */
   const [links, setLinks] = useState<BoardLink[]>([]);
   const linksRef = useRef<BoardLink[]>([]);
-  /** 板内撤销栈（只记**删除**，见 `UndoEntry`）。**刻意不进 React state**：
-   *  它变了不需要重渲染，进 state 只会让"删一张图"白刷一遍整块板上的上千个节点。 */
-  const undoRef = useRef<UndoEntry[]>([]);
+  /** AM-0023：板统一撤销 / 重做栈。**刻意不进 React state** —— 它变了不需要重渲染
+   *  （什么时候重渲染由一个版本号 `undoVer` 决定，见下）。 */
+  const undoStack = useRef<BStep[]>([]);
+  const redoStack = useRef<BStep[]>([]);
+  /** 入栈深度上限（= `prefs.undoSteps`，板窗经 `uiPrefsGet` 惰性重读；先按默认 10 起） */
+  const undoLimit = useRef(10);
+  /** 栈变过（入栈 / 撤销 / 重做）的版本号：只用来刷新按钮禁用态 */
+  const [undoVer, setUndoVer] = useState(0);
+  /** 撤销/重做正在执行（挡住连按重入；`e.repeat` 也挡了一层） */
+  const undoBusy = useRef(false);
+  /** 把一步压进撤销栈：**新操作清空重做栈**，并按 `undoLimit`（= `prefs.undoSteps`）截断。
+   *  空步（一条变更都没有）不入栈 —— 免得按一下 Ctrl+Z 什么都不动还白占一格。 */
+  const pushStep = useCallback((st: BStep) => {
+    if (!st.changes.length) return;
+    const s = undoStack.current;
+    s.push(st);
+    const lim = Math.max(1, undoLimit.current);
+    if (s.length > lim) s.splice(0, s.length - lim);
+    redoStack.current = [];
+    setUndoVer((v) => v + 1);
+  }, []);
+
+  /** **落库成功才入栈**：`p` 是这次写入的 Promise（`remember` / `delNote` … 的返回值），
+   *  失败就如实报红字且**不入栈** —— 不允许"栈说能撤、库里却没有"。 */
+  const recordAfter = useCallback(
+    async (p: Promise<unknown> | void, changes: BChange[]): Promise<void> => {
+      if (!changes.length) return;
+      try {
+        await p;
+      } catch (e) {
+        setHint({ text: String(e), bad: true });
+        return;
+      }
+      pushStep({ changes });
+    },
+    [pushStep]
+  );
   /** 选中的那条线（lid）；null = 没选。和便签/图片的 `sel`、标注的 `annSel` 三选一 */
   const [linkSel, setLinkSel] = useState<number | null>(null);
   const linkSelRef = useRef<number | null>(null);
@@ -988,20 +1278,36 @@ export function Board() {
       const bKey = movingEnd === "a" ? fixedKey : movingKey;
       const bSide = movingEnd === "a" ? fixedSide : movingSide;
       const bT = movingEnd === "a" ? fixedT : movingT;
+      /** AM-0023：改挂前的样子（新建时为 `null` = "这一步之前没有这条线"） */
+      const old = lid == null ? null : (linksRef.current.find((L) => L.lid === lid) ?? null);
       try {
         const realLid = await source.boardLinkPut(board, lid, aKey, aSide, aT, bKey, bSide, bT);
+        const after: BoardLink = {
+          lid: realLid,
+          aKey,
+          aSide,
+          aT,
+          bKey,
+          bSide,
+          bT,
+          /* AM-0014：新线默认 `color: ""`（= 默认强调色），与库里那列的 `DEFAULT ''` 同口径 */
+          color: old?.color ?? "",
+        };
         const next =
           lid == null
-            ? [
-                ...linksRef.current,
-                /* AM-0014：新线默认 `color: ""`（= 默认强调色），与库里那列的 `DEFAULT ''` 同口径 */
-                { lid: realLid, aKey, aSide, aT, bKey, bSide, bT, color: "" },
-              ]
+            ? [...linksRef.current, after]
             : linksRef.current.map((L) =>
                 L.lid === lid ? { ...L, aKey, aSide, aT, bKey, bSide, bT } : L
               );
         linksRef.current = next;
         setLinks(next);
+        /* AM-0023：新建 / 改挂都进统一栈（`before = null` = 之前没有这条线）。
+           改挂成同一个样子（点回原来的边）不算一步，别白清重做栈。 */
+        if (!old || !sameLink(old, { ...old, aKey, aSide, aT, bKey, bSide, bT })) {
+          pushStep({
+            changes: [{ k: "link", lid: realLid, before: old ? { ...old } : null, after }],
+          });
+        }
         return true;
       } catch (e) {
         /* 自连 / 节点刚被删（后端同样会 Err）：如实报到横幅上，前端不留半条线 */
@@ -1009,7 +1315,7 @@ export function Board() {
         return false;
       }
     },
-    [boot?.board]
+    [boot?.board, pushStep]
   );
 
   /** 「恢复自动最短连接」：把两端的手动位置都清成 `null`，让几何重新按最短点对挑。
@@ -1029,13 +1335,6 @@ export function Board() {
     [commitLink]
   );
 
-  /** 压一条可撤销的删除。超深就丢最老的 —— 撤销栈要的是"刚才那几步"，不是完整历史。 */
-  const pushUndo = useCallback((e: UndoEntry) => {
-    const s = undoRef.current;
-    s.push(e);
-    if (s.length > UNDO_MAX) s.shift();
-  }, []);
-
   /** 删一条线（三种删法里"点线选中 + Delete"和"右键删除"都走这里）。
    *
    *  `record = false` 是给**批量删除**用的：一次删 5 条线时如果每条都入栈，
@@ -1051,13 +1350,14 @@ export function Board() {
         linkSelRef.current = null;
         setLinkSel(null);
       }
-      if (target) pushUndo({ kind: "link", link: { ...target } });
       const board = boot?.board;
       if (board) {
-        void source.boardLinkDel(board, lid).catch((e) => setHint({ text: String(e), bad: true }));
+        const pLink = source.boardLinkDel(board, lid);
+        if (target) void recordAfter(pLink, [{ k: "link", lid, before: { ...target }, after: null }]);
+        else void pLink.catch((e) => setHint({ text: String(e), bad: true }));
       }
     },
-    [boot?.board, pushUndo]
+    [boot?.board, recordAfter]
   );
 
   /** 给一条关联线改颜色（AM-0014）：`color = ""` 恢复默认（`var(--accent)`）。
@@ -1076,16 +1376,20 @@ export function Board() {
       setLinks(next);
       const board = boot?.board;
       if (!board) return;
-      void source.boardLinkColor(board, lid, color).catch((e) => {
+      const pColor = source.boardLinkColor(board, lid, color);
+      void pColor.catch(() => {
         const back = linksRef.current.map((L) =>
           L.lid === lid ? { ...L, color: prev.color } : L
         );
         linksRef.current = back;
         setLinks(back);
-        setHint({ text: String(e), bad: true });
       });
+      /* 改色也进统一栈（撤销把颜色写回 `before`）—— 报错由 `recordAfter` 统一出红字 */
+      void recordAfter(pColor, [
+        { k: "link", lid, before: { ...prev }, after: { ...prev, color } },
+      ]);
     },
-    [boot?.board]
+    [boot?.board, recordAfter]
   );
 
   /** 选中/取消选中一条线。
@@ -1411,15 +1715,31 @@ export function Board() {
    *  但给总像素数封顶 —— 整块板涂满荧光笔的层不压一下会吃掉几十 MB 显存。 */
   const annScale = (w: number, h: number) => annBmpScale(w, h, vp.current.k);
 
-  const annSnap = () => annLayersRef.current.map((l) => ({ ...l }));
-
-  /** 动状态之前先存一份快照：撤销/重做就是"整份图层数组"的回放（和截图那边一致） */
-  const annCheckpoint = useCallback(() => {
-    annUndo.current.push(annSnap());
-    if (annUndo.current.length > 40) annUndo.current.shift();
-    annRedo.current = [];
-    setAnnVer((v) => v + 1);
+  /** AM-0023：标注的一步 = **动手前存一份图层快照**（`annStepEnd` 落库成功后把它连同
+   *  "做完之后的快照"一起压进板统一栈）。换成原来那套 `annCheckpoint` 的两个栈了。 */
+  const annStepBegin = useCallback(() => {
+    annPreRef.current = annLayersRef.current.map((l) => ({ ...l }));
   }, []);
+
+  /** 收一步：等这次写库落定，然后把 before/after 两份快照压进**同一个**板撤销栈。
+   *  没变（比如橡皮擦点空了）就不入栈。 */
+  const annStepEnd = useCallback(
+    async (p?: Promise<unknown> | void): Promise<void> => {
+      const before = annPreRef.current;
+      annPreRef.current = null;
+      try {
+        await p;
+      } catch (e) {
+        setHint({ text: String(e), bad: true });
+        return;
+      }
+      if (!before) return;
+      const after = annLayersRef.current.map((l) => ({ ...l }));
+      if (JSON.stringify(before) === JSON.stringify(after)) return;
+      pushStep({ changes: [{ k: "ann", before, after }] });
+    },
+    [pushStep]
+  );
 
   /** 把图层数组整体换成快照里的样子：多的删、少的补、位置/层级变了的更新。
    *  补回来的层会拿到**新的 aid**（老 aid 已经被删了），前端自己认新的那个。 */
@@ -1509,16 +1829,16 @@ export function Board() {
   const annRemove = useCallback(
     (aid: number) => {
       const board = boot?.board;
-      annCheckpoint();
+      annStepBegin();
       annLayersRef.current = annLayersRef.current.filter((l) => l.aid !== aid);
       setAnnLayers(annLayersRef.current);
       if (annSelRef.current === aid) {
         annSelRef.current = null;
         setAnnSel(null);
       }
-      if (board) void boardAnnApi.del(board, aid).catch(() => {});
+      void annStepEnd(board ? boardAnnApi.del(board, aid) : undefined);
     },
-    [annCheckpoint, boot?.board]
+    [annStepBegin, annStepEnd, boot?.board]
   );
 
   /** 层级：`dir = +1` 上移一层（画得更晚）/ `-1` 下移一层。
@@ -1529,38 +1849,24 @@ export function Board() {
       const i = sorted.findIndex((l) => l.aid === aid);
       const j = i + dir;
       if (i < 0 || j < 0 || j >= sorted.length) return;
-      annCheckpoint();
+      annStepBegin();
       const swap = sorted[i];
       sorted[i] = sorted[j];
       sorted[j] = swap;
       const board = boot?.board;
+      const ps: Promise<unknown>[] = [];
       const next = sorted.map((l, idx) => {
         const z = idx + 1;
         if (z === l.z) return l;
-        if (board) void boardAnnApi.update(board, l.aid, l.x, l.y, z).catch(() => {});
+        if (board) ps.push(boardAnnApi.update(board, l.aid, l.x, l.y, z));
         return { ...l, z };
       });
       annLayersRef.current = next;
       setAnnLayers(next);
+      void annStepEnd(Promise.all(ps));
     },
-    [annCheckpoint, boot?.board]
+    [annStepBegin, annStepEnd, boot?.board]
   );
-
-  const annUndoStep = useCallback(() => {
-    const prev = annUndo.current.pop();
-    if (!prev) return;
-    annRedo.current.push(annSnap());
-    setAnnVer((v) => v + 1);
-    void annApplySnapshot(prev);
-  }, [annApplySnapshot]);
-
-  const annRedoStep = useCallback(() => {
-    const next = annRedo.current.pop();
-    if (!next) return;
-    annUndo.current.push(annSnap());
-    setAnnVer((v) => v + 1);
-    void annApplySnapshot(next);
-  }, [annApplySnapshot]);
 
   /** 拖拽中的预览：直接画到一块临时 canvas 上（每帧只改 DOM，不走 React）。
    *  马赛克本身是 DOM 层，预览只能画个虚线框说明范围。 */
@@ -1634,9 +1940,9 @@ export function Board() {
       if (!op) return;
       /* 单击类（序号）：按下就落，没有拖拽阶段 */
       if (op.t === "badge") {
-        annCheckpoint();
-        void annCommit(op);
+        annStepBegin();
         annNextRef.current += 1;
+        void annStepEnd(annCommit(op));
         return;
       }
       let cur: AnnOp = op;
@@ -1673,8 +1979,8 @@ export function Board() {
         annPaintLive(null);
         /* 手抖点一下（没拖出框）不落层：否则画布上凭空多一层看不见的空标注 */
         if (annTooSmall(cur)) return;
-        annCheckpoint();
-        void annCommit(cur);
+        annStepBegin();
+        void annStepEnd(annCommit(cur));
       };
       /* 窗口失焦（Alt+Tab / 被系统抢走鼠标）：这一笔**丢掉**而不是硬提交 ——
          用户没松手就离开，多半是不想要了；预览也不能留在画布上 */
@@ -1688,7 +1994,7 @@ export function Board() {
       window.addEventListener("mouseup", onUp);
       window.addEventListener("blur", onBlur);
     },
-    [annTool, annColor, annWeight, annFont, annFill, annPoint, annPaintLive, annCheckpoint, annCommit]
+    [annTool, annColor, annWeight, annFont, annFill, annPoint, annPaintLive, annStepBegin, annStepEnd, annCommit]
   );
 
   /** 文字工具：回车/失焦落一层。空文本直接丢掉 */
@@ -1701,10 +2007,10 @@ export function Board() {
       if (!s.trim()) return;
       const op = annNewOp("text", p, { color: annColor, w: annFont, fill: false });
       if (!op || op.t !== "text") return;
-      annCheckpoint();
-      void annCommit({ ...op, s });
+      annStepBegin();
+      void annStepEnd(annCommit({ ...op, s }));
     },
-    [annColor, annFont, annCheckpoint, annCommit]
+    [annColor, annFont, annStepBegin, annStepEnd, annCommit]
   );
 
   /** 选择工具：按住一层拖位置。拖动期只改那一层的 style，松手才写 state + 落库 */
@@ -1732,7 +2038,7 @@ export function Board() {
         window.removeEventListener("mouseup", onUp);
         window.removeEventListener("blur", onUp);
         if (!moved) return;
-        annCheckpoint();
+        annStepBegin();
         const nx = Math.round(layer.x + dx);
         const ny = Math.round(layer.y + dy);
         const next = annLayersRef.current.map((l) =>
@@ -1741,14 +2047,14 @@ export function Board() {
         annLayersRef.current = next;
         setAnnLayers(next);
         const board = boot?.board;
-        if (board) void boardAnnApi.update(board, layer.aid, nx, ny, layer.z).catch(() => {});
+        void annStepEnd(board ? boardAnnApi.update(board, layer.aid, nx, ny, layer.z) : undefined);
       };
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
       /* 失焦也当作松手：位置已经改到 DOM 上了，不落库就会"看着在 A、库里还是 B" */
       window.addEventListener("blur", onUp);
     },
-    [annPoint, annCheckpoint, boot?.board]
+    [annPoint, annStepBegin, annStepEnd, boot?.board]
   );
 
   /** 图层行点一下：选中 + 视口居中（和图片/便签走同一种"点一行就跳过去"的手感） */
@@ -1870,29 +2176,26 @@ export function Board() {
     };
   }, [boot?.board]);
 
-  /** 把一张图的位置/尺寸记回库（松手、缩放单张时调） */
+  /** 把一张图的位置/尺寸记回库（松手、缩放单张时调）。
+   *  **返回 Promise**（AM-0023）：撤销栈要"落库成功才入栈"，所以调用方得能 await。 */
   const remember = useCallback(
-    (id: number) => {
+    (id: number): Promise<void> => {
       const board = boot?.board;
       const b = pos.current.get(id);
-      if (!board || !b) return;
+      if (!board || !b) return Promise.resolve();
       const rot = rotRef.current.get(id) ?? 0;
       const savedRot = rotSaved.current.get(id) ?? 0;
-      void source
+      return source
         .boardPlace(board, [[id, Math.round(b.x), Math.round(b.y), Math.round(b.w), Math.round(b.h)]])
-        .catch(() => {})
         /* AM-0014：旋转角**接在摆位之后**写（`board_rot_put` 只 UPDATE 已有行 —— 顺序反了，
            第一次上板的那张图会因为"行还没建"被更新掉 0 行，角度就丢了）。
            只在角度真变了的时候发这一次 IPC：拖图/缩放不白写；转回 0° 也能落库。
            `board_place` 的 UPSERT 本来就不碰 `rot`，所以两条命令互不干扰。 */
         .then(() => {
           if (rot === savedRot) return;
-          return source
-            .boardRotPut(board, [[id, rot]])
-            .then(() => {
-              rotSaved.current.set(id, rot);
-            })
-            .catch(() => {});
+          return source.boardRotPut(board, [[id, rot]]).then(() => {
+            rotSaved.current.set(id, rot);
+          });
         });
     },
     [boot?.board]
@@ -1900,11 +2203,11 @@ export function Board() {
 
   /** 便签的位置/文字/外观记回库。文字与外观都从 `notesRef` 取 —— settle 里那个闭包不跟着 notes 重挂 */
   const noteRemember = useCallback(
-    (nid: number) => {
+    (nid: number): Promise<void> => {
       const board = boot?.board;
       const b = pos.current.get(-nid);
       const n = notesRef.current.find((x) => x.nid === nid);
-      if (!board || !b || !n) return;
+      if (!board || !b || !n) return Promise.resolve();
       /* AM-0020：`rot` **只在真的变了**的时候才带（`null` = 保留库里原值）。
          判据必须是"两个数比大小"，不能写 `if (rot)` —— 那样"从 45° 转回 0°"永远写不进去
          （AM-0014 在 `board_items.rot` 上踩过一模一样的坑）。
@@ -1913,7 +2216,7 @@ export function Board() {
       const rot = rotRef.current.get(-nid) ?? 0;
       const savedRot = rotSaved.current.get(-nid) ?? 0;
       const rotDirty = rot !== savedRot;
-      void source
+      return source
         .boardNotePut(
           board,
           nid,
@@ -1927,15 +2230,15 @@ export function Board() {
         )
         .then(() => {
           if (rotDirty) rotSaved.current.set(-nid, rot);
-        })
-        .catch(() => {});
+        });
     },
     [boot?.board]
   );
 
-  /** 一批 key（图片正 / 便签负）一次性落库：组拖动、组缩放收尾走这里 */
+  /** 一批 key（图片正 / 便签负）一次性落库：组拖动、组缩放收尾走这里。
+   *  返回一个 Promise：整批（含便签与 `rot`）都写完了才 resolve（AM-0023 入栈要用）。 */
   const rememberMany = useCallback(
-    (keys: number[]) => {
+    async (keys: number[]): Promise<void> => {
       const board = boot?.board;
       if (!board) return;
       const rows: [number, number, number, number, number][] = [];
@@ -1954,21 +2257,14 @@ export function Board() {
         }
       }
       if (rows.length) {
-        void source
-          .boardPlace(board, rows)
-          .catch(() => {})
-          /* 同 `remember`：rot 必须排在摆位之后（`board_rot_put` 只 UPDATE 已有行） */
-          .then(() => {
-            if (!rots.length) return;
-            return source
-              .boardRotPut(board, rots)
-              .then(() => {
-                for (const [k, r] of rots) rotSaved.current.set(k, r);
-              })
-              .catch(() => {});
-          });
+        await source.boardPlace(board, rows);
+        /* 同 `remember`：rot 必须排在摆位之后（`board_rot_put` 只 UPDATE 已有行） */
+        if (rots.length) {
+          await source.boardRotPut(board, rots);
+          for (const [k, r] of rots) rotSaved.current.set(k, r);
+        }
       }
-      for (const nid of nids) noteRemember(nid);
+      await Promise.all(nids.map((nid) => noteRemember(nid)));
     },
     [boot?.board, noteRemember]
   );
@@ -1998,13 +2294,17 @@ export function Board() {
            选中节点 → 同样退掉线的选中（否则 T 新建之后线与新框会同时显示选中态）。 */
         selectLink(null);
         setSel(new Set([-nid]));
+        /* AM-0023：新建便签入栈（`noteAdd`；新建这一下还没有线）。
+           undo = 把这张删掉；redo = 重建（新 nid 会回写进条目，见 `applyChange`）。 */
+        const fresh = notesRef.current.find((n) => n.nid === nid);
+        if (fresh) pushStep({ changes: [{ k: "noteAdd", nid, note: noteSnapOf(fresh, 0), links: [] }] });
         return nid;
       } catch (e) {
         setHint({ text: String(e), bad: true });
         return null;
       }
     },
-    [boot?.board, selectLink]
+    [boot?.board, selectLink, pushStep]
   );
 
   /** 在**视口正中**放一张空便签（`T` / 顶栏「文字」/ 右键菜单）。
@@ -2042,45 +2342,84 @@ export function Board() {
         if (board) void source.boardNoteDel(board, nid).catch(() => {});
         /* 后端在同一事务里级联删了行，前端把线也摘掉（否则 state 里留一堆悬空线） */
         dropLinksOf(-nid);
+        /* AM-0023：这张便签根本没落成（新建时那一步 `noteAdd` 还没人按过撤销），
+           把栈顶那条 `noteAdd` 一起摘掉 —— 否则撤销会"重建一张空便签"。 */
+        const top = undoStack.current[undoStack.current.length - 1];
+        if (top && top.changes.length === 1) {
+          const c0 = top.changes[0];
+          if (c0.k === "noteAdd" && c0.nid === nid) {
+            undoStack.current.pop();
+            setUndoVer((v) => v + 1);
+          }
+        }
         return;
       }
       const cur = notesRef.current.find((n) => n.nid === nid);
+      /* AM-0023：改字也是一步（before/after 各一份整条便签快照） */
+      const rotNow = rotRef.current.get(-nid) ?? 0;
+      const before = cur ? noteSnapOf(cur, rotNow) : null;
+      const after = before ? { ...before, text } : null;
       notesRef.current = notesRef.current.map((n) => (n.nid === nid ? { ...n, text } : n));
       setNotes(notesRef.current);
-      if (board)
-        void source
-          .boardNotePut(
-            board,
-            nid,
-            Math.round(b.x),
-            Math.round(b.y),
-            Math.round(b.w),
-            Math.round(b.h),
-            text,
-            cur
-              ? { font: cur.font, fs: cur.fs, color: cur.color, bold: cur.bold, vert: cur.vert }
-              : { font: "", fs: NOTE_FS_DEF, color: "", bold: false, vert: false }
-          )
-          .catch(() => {});
+      if (board) {
+        const pPut = source.boardNotePut(
+          board,
+          nid,
+          Math.round(b.x),
+          Math.round(b.y),
+          Math.round(b.w),
+          Math.round(b.h),
+          text,
+          cur
+            ? { font: cur.font, fs: cur.fs, color: cur.color, bold: cur.bold, vert: cur.vert }
+            : { font: "", fs: NOTE_FS_DEF, color: "", bold: false, vert: false }
+        );
+        if (before && after && !sameSnap(before, after)) {
+          /* AM-0023（DEF-22-1）：**这张便签的第一次文字提交**并进栈顶那条 `noteAdd` ——
+             否则「T 新建 → 打字」要按两次 Ctrl+Z（第一次只把字清掉、第二次才删行），
+             和 AC-3「T 新建便签 → Ctrl+Z 消失」不符。
+             只在"栈顶就是它、且还没并过（`!seeded`）"时并：之后的每次改字仍各记 1 步（AC-4）。
+             改快照要等**落库成功**（`pPut` 的 then），并且那一刻这一步得还在栈顶
+             （期间用户可能已经撤销过，那就不能再改它）。 */
+          const top = undoStack.current[undoStack.current.length - 1];
+          const c0 = top && top.changes.length === 1 ? top.changes[0] : null;
+          if (c0 && c0.k === "noteAdd" && c0.nid === nid && !c0.seeded) {
+            const seeded: NoteSnap = { ...after };
+            void pPut
+              .then(() => {
+                if (undoStack.current[undoStack.current.length - 1] === top) {
+                  c0.note = seeded;
+                  c0.seeded = true;
+                }
+              })
+              .catch((e: unknown) => setHint({ text: String(e), bad: true }));
+          } else {
+            void recordAfter(pPut, [{ k: "note", nid, before, after }]);
+          }
+        } else {
+          void pPut.catch(() => {});
+        }
+      }
     },
-    [boot?.board, dropLinksOf]
+    [boot?.board, dropLinksOf, recordAfter]
   );
 
   const delNote = useCallback(
-    (nid: number, record = true) => {
+    (nid: number, record = true, sink?: BChange[]): Promise<unknown> => {
       /* **先取快照再动 state**：撤销要恢复的是"删之前那一份"，
          晚一行读到的就是已经删掉之后的数组了。 */
       const victim = notesRef.current.find((n) => n.nid === nid);
       const attached = linksRef.current.filter((L) => L.aKey === -nid || L.bKey === -nid);
-      if (record && victim) {
-        /* AM-0020：快照里的角度取**画布上现在这个**（`notesRef` 里的 `rot` 是开板那一刻的值，
-           旋转拖动只改 `rotRef`）—— 否则"转 30° → 删 → 撤销"会还原成没转的。 */
-        pushUndo({
-          kind: "note",
-          note: { ...victim, rot: rotRef.current.get(-nid) ?? victim.rot },
-          links: attached.map((L) => ({ ...L })),
-        });
-      }
+      /* AM-0020：快照里的角度取**画布上现在这个**（`notesRef` 里的 `rot` 是开板那一刻的值，
+         旋转拖动只改 `rotRef`）—— 否则"转 30° → 删 → 撤销"会还原成没转的。 */
+      const change: BChange | null = victim
+        ? {
+            k: "noteDel",
+            nid,
+            note: noteSnapOf(victim, rotRef.current.get(-nid) ?? victim.rot),
+            links: attached.map((L) => ({ ...L })),
+          }
+        : null;
       notesRef.current = notesRef.current.filter((n) => n.nid !== nid);
       setNotes(notesRef.current);
       pos.current.delete(-nid);
@@ -2089,10 +2428,16 @@ export function Board() {
       rotSaved.current.delete(-nid);
       setEditId((cur) => (cur === nid ? null : cur));
       const board = boot?.board;
-      if (board) void source.boardNoteDel(board, nid).catch(() => {});
+      const p: Promise<unknown> = board ? source.boardNoteDel(board, nid) : Promise.resolve();
       dropLinksOf(-nid);
+      if (change) {
+        if (sink) sink.push(change);
+        else if (record) void recordAfter(p, [change]);
+      }
+      if (!sink && !(record && change)) void p.catch(() => {});
+      return p;
     },
-    [boot?.board, dropLinksOf, pushUndo]
+    [boot?.board, dropLinksOf, recordAfter]
   );
 
   /** 把图片**从这块板移除**（**绝不删文件**）。
@@ -2110,7 +2455,7 @@ export function Board() {
    *  线必须**连库一起删**：图片并没有被删（只摘了成员关系），后端不会级联，
    *  留着就是"重开这块板时两端都不在板上"的悬空行。 */
   const removeImages = useCallback(
-    (ids: number[]) => {
+    (ids: number[], sink?: BChange[]): Promise<unknown> => {
       const board = boot?.board;
       const tag = boot?.tag;
       const coll = boot?.coll;
@@ -2123,12 +2468,12 @@ export function Board() {
       const tiles = items.filter((it) => want.has(it.id));
       /* 一张都对不上就直接走：这是"连按两下 Delete"的第二下，不该再提示。
          （`tiles` 为空却有选区 = 选区里全是已经不在板上的 id） */
-      if (!tiles.length) return;
+      if (!tiles.length) return Promise.resolve();
       /* 板型不明（既没有标签也没有快照 / 分组）——正常构造不出来，但真发生了要说话，
          静默 return 是最难查的失效：用户只知道"按了没反应"。 */
       if (!board || (!tag && !coll && !snap && !shelf)) {
         setHint({ text: t("board.del_need_tag"), bad: true });
-        return;
+        return Promise.resolve();
       }
       const boxes = tiles.map((it) => ({
         id: it.id,
@@ -2137,12 +2482,13 @@ export function Board() {
       const dead = linksRef.current.filter((L) => want.has(L.aKey) || want.has(L.bKey));
       /* 一整批只压**一条**撤销记录：删 8 张图应该一次 Ctrl+Z 全回来，
          而不是按 8 次、每次都看到一个"回来了一半"的中间态。 */
-      pushUndo({
-        kind: "img",
+      const change: BChange = {
+        k: "imgOut",
+        shelf: shelfId ?? 0,
         tiles: tiles.map((it) => ({ ...it })),
         boxes,
         links: dead.map((L) => ({ ...L })),
-      });
+      };
       setItems((cur) => cur.filter((it) => !want.has(it.id)));
       for (const id of ids) pos.current.delete(id);
       /* 选区里也得摘掉：否则删完按 Delete 会去删一批已经不在 items 里的 id（空转），
@@ -2154,13 +2500,15 @@ export function Board() {
         setSel(next);
       }
       for (const L of dead) delLink(L.lid, false);
-      if (shelfId != null) {
-        void source
-          .shelfItemsRemove(shelfId, ids)
-          .catch((e: unknown) => setHint({ text: String(e), bad: true }));
-      }
+      /* 撤销/重做要靠 `shelf` 的 id 把成员加回来（纯 `tag:` 的老板拿不到 id，
+         入栈了也撤不动 —— 那种板就不记，别让用户按了 Ctrl+Z 毫无反应）。 */
+      const p: Promise<unknown> = shelfId != null ? source.shelfItemsRemove(shelfId, ids) : Promise.resolve();
+      if (sink) sink.push(change);
+      else if (shelfId != null) void recordAfter(p, [change]);
+      else void p.catch(() => {});
+      return p;
     },
-    [items, boxById, boot?.board, boot?.tag, boot?.coll, boot?.snapshot, pushUndo, delLink]
+    [items, boxById, boot?.board, boot?.tag, boot?.coll, boot?.snapshot, recordAfter, delLink]
   );
 
   /** `Delete` 的总入口：选中里有什么删什么。
@@ -2171,118 +2519,20 @@ export function Board() {
     if (!keys.length) return;
     const imgIds = keys.filter((k) => k > 0);
     const nids = keys.filter((k) => k < 0).map((k) => -k);
-    if (imgIds.length) removeImages(imgIds);
-    for (const nid of nids) delNote(nid);
+    /* AM-0023：一次 Delete 删掉的图 + 文字框记成**一步**（undo 一次全回来，不会只回来一半） */
+    const sink: BChange[] = [];
+    const waits: Promise<unknown>[] = [];
+    if (imgIds.length) waits.push(removeImages(imgIds, sink));
+    for (const nid of nids) waits.push(delNote(nid, false, sink));
     selRef.current = new Set();
     setSel(selRef.current);
     setActive(null);
-  }, [removeImages, delNote]);
+    void recordAfter(Promise.all(waits), sink);
+  }, [removeImages, delNote, recordAfter]);
 
-  /** `Ctrl+Z`：只撤**删除**（见 `UndoEntry` 的注释）。
-   *  恢复走向后端的原文接口，不搞"内存里假装回来"—— 否则下次重开板就没了，
-   *  用户会以为撤销是假的。 */
-  const undoLast = useCallback(() => {
-    const board = boot?.board;
-    const e = undoRef.current.pop();
-    if (!e || !board) return;
-    if (e.kind === "link") {
-      void commitLink(
-        null,
-        "a",
-        e.link.aKey,
-        e.link.aSide,
-        e.link.aT,
-        e.link.bKey,
-        e.link.bSide,
-        e.link.bT
-      ).then((ok) => {
-        if (ok) setHint({ text: t("board.undo_ok"), bad: false });
-      });
-      return;
-    }
-    if (e.kind === "img") {
-      const coll = boot?.coll;
-      const snap = boot?.snapshot;
-      const shelf = boot?.shelf;
-      /* 0.8：撤销 = 把成员重新加回同一个分类（`shelfItemsAdd`）。
-         新写入的板带 `shelf`；旧 `coll:/snap:` 板按 id 兜底；纯 `tag:` 板拿不到 id，
-         只能在重启后靠重开板恢复（W6 重指后补回，见批次说明）。 */
-      const shelfId = shelf?.id ?? coll?.id ?? snap?.id;
-      if (shelfId == null) return;
-      void (async () => {
-        try {
-          const ids = e.tiles.map((it) => it.id);
-          await source.shelfItemsAdd(shelfId, ids);
-          await source.boardPlace(
-            board,
-            e.boxes.map(({ id, box }) => [
-              id,
-              Math.round(box.x),
-              Math.round(box.y),
-              Math.round(box.w),
-              Math.round(box.h),
-            ])
-          );
-          for (const { id, box } of e.boxes) pos.current.set(id, { ...box });
-          setItems((cur) => {
-            const have = new Set(cur.map((it) => it.id));
-            return [...cur, ...e.tiles.filter((it) => !have.has(it.id))];
-          });
-          for (const L of e.links) {
-            await commitLink(null, "a", L.aKey, L.aSide, L.aT, L.bKey, L.bSide, L.bT);
-          }
-          setHint({ text: t("board.undo_ok"), bad: false });
-        } catch (err) {
-          setHint({ text: String(err), bad: true });
-        }
-      })();
-      return;
-    }
-    /* note：文字框只能**重建**（后端没有"软删"，行已经没了）。
-       新 nid 未必等于旧 nid，所以挂在它身上的线要按新 nid 重新落一遍 —— 否则
-       线会指回一个不存在的 `-旧nid`，开板时被 `liveLinks` 全部过滤掉。 */
-    void (async () => {
-      try {
-        const n = e.note;
-        /* AM-0020：撤销重建的新 nid 要**带着原角度**回来（后端 `rot = None` 是"保留"，
-           新行走 DEFAULT 0 —— 所以这里必须显式把角度发下去）。 */
-        const rot = n.rot ?? 0;
-        const nid = await source.boardNotePut(
-          board,
-          null,
-          n.x,
-          n.y,
-          n.w,
-          n.h,
-          n.text,
-          {
-            font: n.font,
-            fs: n.fs,
-            color: n.color,
-            bold: n.bold,
-            vert: n.vert,
-          },
-          rot
-        );
-        notesRef.current = [...notesRef.current, { ...n, nid }];
-        setNotes(notesRef.current);
-        pos.current.set(-nid, { x: n.x, y: n.y, w: n.w, h: n.h });
-        /* 角度账回填：不回填的话下一次"改字 / 拖移"会拿 0 当已落库值，
-           以为差量存在而把 0 写回库（或反过来永不落库）。 */
-        if (rot) rotRef.current.set(-nid, rot);
-        rotSaved.current.set(-nid, rot);
-        for (const L of e.links) {
-          const aKey = L.aKey === -n.nid ? -nid : L.aKey;
-          const bKey = L.bKey === -n.nid ? -nid : L.bKey;
-          if (aKey === bKey) continue;
-          await commitLink(null, "a", aKey, L.aSide, L.aT, bKey, L.bSide, L.bT);
-        }
-        setHint({ text: t("board.undo_ok"), bad: false });
-      } catch (err) {
-        setHint({ text: String(err), bad: true });
-      }
-    })();
-  }, [boot?.board, boot?.tag, boot?.coll, boot?.snapshot, commitLink]);
+  /* AM-0023：原来这里的 `undoLast`（只撤删除：线 / 图片 / 便签）已并进统一栈，
+     三个分支分别落到 `applyChange` 的 `link` / `imgOut` / `noteDel` 分支里。
+     撤销 / 重做入口是 `undoStep` / `redoStep`（见下文「板统一撤销 / 重做」一节）。 */
 
   /* ---------------- 选中 / 打组（0.4.17） ---------------- */
 
@@ -2313,16 +2563,21 @@ export function Board() {
     }
     try {
       const g = await source.boardGroup(board, keys, -1);
+      /* AM-0023：打组也是一步（`grp`：`[key, 组号]`，`0` = 未分组）。
+         撤销时按组号把成员**重新打回**去 —— `boardGroup(keys, g)` 就是后端认的"塞进这组"。 */
+      const before: [number, number][] = keys.map((k) => [k, grpMap.get(k) ?? 0]);
+      const after: [number, number][] = keys.map((k) => [k, g]);
       setGrpMap((old) => {
         const n = new Map(old);
         for (const k of keys) n.set(k, g);
         return n;
       });
+      if (before.some(([k, gg]) => gg !== g)) pushStep({ changes: [{ k: "grp", before, after }] });
       setHint({ text: t("board.group_done", { n: keys.length }), bad: false });
     } catch (e) {
       setHint({ text: String(e), bad: true });
     }
-  }, [boot?.board]);
+  }, [boot?.board, grpMap, pushStep]);
 
   /** 解组：选区碰到的每个组，**整组**都拆开（不是只把点中的那一个吐出来） */
   const doUngroup = useCallback(async () => {
@@ -2339,26 +2594,38 @@ export function Board() {
     }
     try {
       let n = 0;
+      /* AM-0023：一次解组（可能碰到好几个组）= 一步 */
+      const before: [number, number][] = [];
+      const after: [number, number][] = [];
       for (const g of gs) {
         const members: number[] = [];
         for (const [k, gg] of grpMap) if (gg === g) members.push(k);
         await source.boardGroup(board, members, 0);
         n += members.length;
+        for (const k of members) {
+          before.push([k, g]);
+          after.push([k, 0]);
+        }
         setGrpMap((old) => {
           const m = new Map(old);
           for (const k of members) m.delete(k);
           return m;
         });
       }
+      if (before.length) pushStep({ changes: [{ k: "grp", before, after }] });
       setHint({ text: t("board.ungroup_done", { groups: gs.size, n }), bad: false });
     } catch (e) {
       setHint({ text: String(e), bad: true });
     }
-  }, [boot?.board, grpMap]);
+  }, [boot?.board, grpMap, pushStep]);
 
   /** 改便签外观：立刻作用到 DOM + state + 落库（工具条每次点击走一遍） */
   const setNoteLook = useCallback(
     (nid: number, patch: Partial<Pick<BoardNote, "font" | "fs" | "color" | "bold" | "vert">>) => {
+      const old = notesRef.current.find((x) => x.nid === nid);
+      if (!old) return;
+      const rotNow = rotRef.current.get(-nid) ?? 0;
+      const before = noteSnapOf(old, rotNow);
       notesRef.current = notesRef.current.map((n) => (n.nid === nid ? { ...n, ...patch } : n));
       setNotes(notesRef.current);
       const n = notesRef.current.find((x) => x.nid === nid);
@@ -2369,9 +2636,13 @@ export function Board() {
         el.style.color = n.color;
         el.style.fontWeight = n.bold ? "700" : "400";
       }
-      noteRemember(nid);
+      const after = n ? noteSnapOf(n, rotNow) : null;
+      const p = noteRemember(nid);
+      /* AM-0023：改字体/字号/颜色/加粗/竖排各记一步（撤销把整份外观写回 `before`） */
+      if (after && !sameSnap(before, after)) void recordAfter(p, [{ k: "note", nid, before, after }]);
+      else void p.catch(() => {});
     },
-    [noteRemember]
+    [noteRemember, recordAfter]
   );
 
   /* ---------------- 一键整理 ---------------- */
@@ -2380,6 +2651,10 @@ export function Board() {
   const tidy = useCallback(() => {
     if (!items.length && !notes.length) return;
     const box = (id: number): Box => pos.current.get(id) ?? boxById.get(id) ?? { x: 0, y: 0, w: CW, h: CW };
+    /* AM-0023：整理前的每一格位置（撤销要把它们一格一格放回去） */
+    const beforeBoxes = new Map<number, Box>();
+    for (const it of items) beforeBoxes.set(it.id, { ...box(it.id) });
+    for (const n of notes) beforeBoxes.set(-n.nid, { x: n.x, y: n.y, w: n.w, h: n.h });
 
     /* **图片和文字框一起排**（owner 2026-12-05："整理的时候要注意连线"）。
        以前只排图片，文字框留在原地 —— 整理完图全跑到左边几列、文字框还在板子另一头，
@@ -2455,26 +2730,37 @@ export function Board() {
       setNotes(noteNext);
     }
     const board = boot?.board;
+    const ps: Promise<unknown>[] = [];
     if (board) {
-      if (rows.length) void source.boardPlace(board, rows).catch(() => {});
+      if (rows.length) ps.push(source.boardPlace(board, rows));
       /* 文字框逐个改位置（`boardNotePut` 是单条接口）。位置没变的跳过，少写几次库。 */
       for (const n of noteNext) {
         const before = notes.find((x) => x.nid === n.nid);
         if (before && before.x === n.x && before.y === n.y) continue;
-        void source
-          .boardNotePut(board, n.nid, n.x, n.y, n.w, n.h, n.text, {
+        ps.push(
+          source.boardNotePut(board, n.nid, n.x, n.y, n.w, n.h, n.text, {
             font: n.font,
             fs: n.fs,
             color: n.color,
             bold: n.bold,
             vert: n.vert,
           })
-          .catch(() => {});
+        );
       }
     }
     fitTo(width, height);
     setHint({ text: t("board.tidy_done", { n: ordered.length }), bad: false });
-  }, [items, notes, boxById, boot?.board, fitTo]);
+    /* AM-0023：整理也是一步（undo 把图片 + 文字框一起放回原位；redo 再排一次） */
+    const tItems: { key: number; before: Box; after: Box }[] = [];
+    for (const [k, b0] of beforeBoxes) {
+      const b1 = pos.current.get(k);
+      if (!b1) continue;
+      const rb0 = roundBox(b0);
+      const rb1 = roundBox(b1);
+      if (!sameBox(rb0, rb1)) tItems.push({ key: k, before: rb0, after: rb1 });
+    }
+    void recordAfter(Promise.all(ps), tItems.length ? [{ k: "tidy", items: tItems }] : []);
+  }, [items, notes, boxById, boot?.board, fitTo, recordAfter]);
 
   useEffect(() => {
     items.forEach((it, i) => {
@@ -2571,6 +2857,9 @@ export function Board() {
     members: DragMember[];
     /** gsize：组包围盒（左上角固定，等比缩放） */
     gbox?: Box;
+    /** AM-0022：起手时选区帧的基准角 B（度）。`gsize` 按它把位移投到局部轴；
+     *  `grot` 拖动中用它 + Δ 实时改 `.board-selbox` 的 `transform`（框冻结、只旋形）。 */
+    frameRot?: number;
     /** 拖的是便签（`id` 是 `-nid`）：收尾要写 board_notes，不写 board_items */
     note?: boolean;
     /** 拖图只认左键（下面的 `e.button === 0` 已限定），所以恒为 1 —— 见 onDown 里的说明 */
@@ -2593,6 +2882,16 @@ export function Board() {
     canvasRef.current?.querySelector<HTMLElement>(
       key > 0 ? `[data-img="${key}"]` : `[data-note="${-key}"]`
     ) ?? null;
+
+  /** AM-0023：一张便签在**指定盒子 / 字号 / 角度**下的快照（文字与外观取 `notesRef` 现值 ——
+   *  拖动/缩放/旋转都不改文字和外观，所以两侧共用现值是对的）。
+   *  拖动起手那一份（`DragMember.box` / `.fs` / `.rot0`）就是它自己，不用另存快照。 */
+  const noteSnapAt = (nid: number, nb: Box, fs: number, rot: number): NoteSnap | null => {
+    const n = notesRef.current.find((x) => x.nid === nid);
+    if (!n) return null;
+    const rb = roundBox(nb);
+    return { ...noteSnapOf(n, rot), x: rb.x, y: rb.y, w: rb.w, h: rb.h, fs };
+  };
 
   /** 一张图的 `transform` 值（AM-0014）：0° 返回 `undefined`（不写 = 老图逐像素不变）。
    *  渲染里读 `rotRef` 与读 `pos.current` 是同一套惯例（两个都是 ref，布局回灌后由
@@ -2641,20 +2940,51 @@ export function Board() {
     return any ? { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) } : null;
   };
 
-  /** 把「选中框」直接摆到当前选区包围盒上：拖动中位置在变，不能等 React 重渲染 */
+  /** AM-0022：选区帧的成员表（图片 `pos` + 便签 DOM 实测；与 `buildMembers`/`bboxOf` 同一测量口径）。
+   *  便签的 `pos.w/h` 是上一次量的、可能刚改过字号还没回写 —— 一律以 DOM 当前量为准。 */
+  const memberBoxes = (keys: Iterable<number>): FrameMember[] => {
+    const out: FrameMember[] = [];
+    for (const k of keys) {
+      const raw = pos.current.get(k);
+      if (!raw) continue;
+      let box = raw;
+      if (k < 0) {
+        const el = elOf(k);
+        if (el?.offsetWidth) box = { ...raw, w: el.offsetWidth, h: el.offsetHeight };
+      }
+      out.push({ key: k, box, rot: rotRef.current.get(k) ?? 0 });
+    }
+    return out;
+  };
+
+  /** 当前选区的倾斜框（null = 选区空了 / 成员都没有盒子） */
+  const selFrame = (): Frame | null => {
+    const ms = memberBoxes(selRef.current);
+    if (!ms.length) return null;
+    return selFrameOf(ms, groupBaseAngle(ms));
+  };
+
+  /** 把一帧写到 `.board-selbox` 的 DOM 上（只写 DOM：拖动中零 setState） */
+  const placeSelBoxDom = (el: HTMLElement, f: Frame) => {
+    el.style.display = "";
+    el.style.left = `${f.box.x}px`;
+    el.style.top = `${f.box.y}px`;
+    el.style.width = `${f.box.w}px`;
+    el.style.height = `${f.box.h}px`;
+    /* 0 角清内联（与 `rotCss` 同惯例）：0° 时与改造前逐像素相同 */
+    el.style.transform = f.rot ? `rotate(${f.rot}deg)` : "";
+  };
+
+  /** 把「选中框」直接摆到当前选区的倾斜帧上：拖动中位置在变，不能等 React 重渲染 */
   const syncSelBox = () => {
     const el = canvasRef.current?.querySelector<HTMLElement>(".board-selbox");
     if (!el) return;
-    const bb = bboxOf(selRef.current);
-    if (!bb) {
+    const f = selFrame();
+    if (!f) {
       el.style.display = "none";
       return;
     }
-    el.style.display = "";
-    el.style.left = `${bb.x}px`;
-    el.style.top = `${bb.y}px`;
-    el.style.width = `${bb.w}px`;
-    el.style.height = `${bb.h}px`;
+    placeSelBoxDom(el, f);
   };
 
   useEffect(() => {
@@ -2703,7 +3033,10 @@ export function Board() {
           recompute();
           /* 滚轮会连发：停 400ms 再落库，别每帧一次 IPC */
           window.clearTimeout(sizeSave.current);
-          sizeSave.current = window.setTimeout(() => remember(id), 400);
+          /* 滚轮会连发：停 400ms 再落库，别每帧一次 IPC。
+             `remember` 现在返回 Promise（AM-0023），这里没人 await，失败就地吞掉——
+             Alt+滚轮改大小没有一步一记的撤销（连续滚是几十次增减，记了反而没法用）。 */
+          sizeSave.current = window.setTimeout(() => void remember(id).catch(() => {}), 400);
           return;
         }
       }
@@ -2773,15 +3106,32 @@ export function Board() {
         drag.current = null;
         rootRef.current?.classList.remove("dragging-img");
         rootRef.current?.classList.remove("rot-hot");
+        /* AM-0023：这一步的 before = 按下那一刻的角度（`d.rot0`），after = `rotRef` 现值 */
+        const r0 = d.rot0 ?? 0;
+        const r1 = rotRef.current.get(d.id) ?? 0;
         if (d.id > 0) {
-          remember(d.id);
+          const p = remember(d.id);
+          if (r1 !== r0) {
+            void recordAfter(p, [{ k: "rot", items: [{ key: d.id, before: r0, after: r1 }] }]);
+          } else {
+            void p.catch(() => {});
+          }
         } else {
           /* AM-0020：便签旋转收尾 —— 落库前量一次 DOM（框是文字撑出来的，与主 settle 同口径），
              再交给 `noteRemember`（它按 rot 差量决定带不带角度）。 */
           const el = elOf(d.id);
           const b = pos.current.get(d.id);
           if (el && b) pos.current.set(d.id, { ...b, w: el.offsetWidth, h: el.offsetHeight });
-          noteRemember(-d.id);
+          const p = noteRemember(-d.id);
+          const nb = pos.current.get(d.id);
+          const fsNow = notesRef.current.find((x) => x.nid === -d.id)?.fs ?? 0;
+          const before = nb ? noteSnapAt(-d.id, nb, fsNow, r0) : null;
+          const after = nb ? noteSnapAt(-d.id, nb, fsNow, r1) : null;
+          if (before && after && !sameSnap(before, after)) {
+            void recordAfter(p, [{ k: "note", nid: -d.id, before, after }]);
+          } else {
+            void p.catch(() => {});
+          }
         }
         syncSelBox();
         recompute();
@@ -2799,7 +3149,7 @@ export function Board() {
             }
           }
         }
-        rememberMany(d.members.map((m) => m.key));
+        const pGrot = rememberMany(d.members.map((m) => m.key));
         if (d.members.some((m) => m.key < 0)) setNotes(notesRef.current);
         setHiTick((n) => n + 1);
         drag.current = null;
@@ -2807,9 +3157,36 @@ export function Board() {
         rootRef.current?.classList.remove("rot-hot");
         /* 组旋转拖动期间 `.board-selbox` **冻结在起手位置**（不逐帧 syncSelBox）：
            旋转中"未旋转盒的并集"会随轨道漂移、忽大忽小，逐帧更新只会让框抖。
-           松手这一下才按新的 `bboxOf` 收紧一次（验收口径，见 design §0-1）。 */
+           AM-0022：拖动中只由 `onMove` 改它的 `transform`（随 Δ 旋形），
+           松手这一下才按新的角度/姿态收紧一次（`syncSelBox` = `selFrameOf` 重算 → AC-2）。 */
         syncSelBox();
         recompute();
+        /* AM-0023：整组旋转 = 一步。刚体旋转同时改**位置**和**角度** ——
+           图片记 `rot` + `place` 两条变更，便签记整份 `note` 快照（一份就够）。 */
+        const gPlace: { key: number; before: Box; after: Box }[] = [];
+        const gRot: { key: number; before: number; after: number }[] = [];
+        const gChanges: BChange[] = [];
+        for (const m of d.members) {
+          const nb = pos.current.get(m.key) ?? m.box;
+          const r1 = rotRef.current.get(m.key) ?? 0;
+          if (m.key > 0) {
+            const b0 = roundBox(m.box);
+            const b1 = roundBox(nb);
+            if (!sameBox(b0, b1)) gPlace.push({ key: m.key, before: b0, after: b1 });
+            if (r1 !== m.rot0) gRot.push({ key: m.key, before: m.rot0, after: r1 });
+          } else {
+            const fsNow = notesRef.current.find((x) => x.nid === -m.key)?.fs ?? m.fs;
+            const b0 = noteSnapAt(-m.key, m.box, m.fs, m.rot0);
+            const b1 = noteSnapAt(-m.key, nb, fsNow, r1);
+            if (b0 && b1 && !sameSnap(b0, b1)) {
+              gChanges.push({ k: "note", nid: -m.key, before: b0, after: b1 });
+            }
+          }
+        }
+        /* `unshift` 的顺序：撤销是**倒序**走，所以 place / rot 排前面，倒着走时先撤便签再撤图 */
+        if (gPlace.length) gChanges.unshift({ k: "place", items: gPlace });
+        if (gRot.length) gChanges.unshift({ k: "rot", items: gRot });
+        void recordAfter(pGrot, gChanges);
         return;
       }
       /* 位置在 `onMove` 里已经逐个写进 `pos` 了，这里只做两件事：落库 + 让 React 追一次 */
@@ -2826,7 +3203,7 @@ export function Board() {
           }
         }
       }
-      rememberMany(d.members.map((m) => m.key));
+      const pDrag = rememberMany(d.members.map((m) => m.key));
       if (d.members.some((m) => m.key < 0)) setNotes(notesRef.current);
       /* 拖角改过尺寸：`pos` 是 ref，重渲染不会自己发生，高清层要重算一次该要多大档 */
       setHiTick((n) => n + 1);
@@ -2834,6 +3211,27 @@ export function Board() {
       rootRef.current?.classList.remove("dragging-img");
       syncSelBox();
       recompute();
+      /* AM-0023：一次拖动 / 缩放 = 一步。图片记 `place`（b0 是起手盒、b1 是落手盒），
+         便签记整份 `note` 快照 —— 拖角缩放会连**字号**一起改，`place` 里没有字号。 */
+      const sPlace: { key: number; before: Box; after: Box }[] = [];
+      const sChanges: BChange[] = [];
+      for (const m of d.members) {
+        const nb = pos.current.get(m.key) ?? m.box;
+        if (m.key > 0) {
+          const b0 = roundBox(m.box);
+          const b1 = roundBox(nb);
+          if (!sameBox(b0, b1)) sPlace.push({ key: m.key, before: b0, after: b1 });
+        } else {
+          const fsNow = notesRef.current.find((x) => x.nid === -m.key)?.fs ?? m.fs;
+          const b0 = noteSnapAt(-m.key, m.box, m.fs, m.rot0);
+          const b1 = noteSnapAt(-m.key, nb, fsNow, rotRef.current.get(m.key) ?? 0);
+          if (b0 && b1 && !sameSnap(b0, b1)) {
+            sChanges.push({ k: "note", nid: -m.key, before: b0, after: b1 });
+          }
+        }
+      }
+      if (sPlace.length) sChanges.unshift({ k: "place", items: sPlace });
+      void recordAfter(pDrag, sChanges);
     };
 
     const onMove = (e: MouseEvent) => {
@@ -2965,7 +3363,11 @@ export function Board() {
           /* 线端按新位置现算（只改 SVG DOM，不走 React） */
           syncLinksOf(mv.key);
         }
-        /* 注意：**不动 `.board-selbox`**（冻结在起手位置，松手才 `syncSelBox()`） */
+        /* AM-0022：框随 Δ **实时旋转** —— 只改 `transform`（**box 冻结不动**，松手才收紧）。
+           为什么不是逐帧 `syncSelBox()`：旋转中"未旋转盒的并集"会沿轨道漂移、忽大忽小，
+           逐帧重算只会让框抖（AM-0020 的老结论，不回退）。 */
+        const sb = canvasRef.current?.querySelector<HTMLElement>(".board-selbox");
+        if (sb && d.frameRot != null) sb.style.transform = `rotate(${d.frameRot + dDeg}deg)`;
         return;
       }
 
@@ -2978,28 +3380,38 @@ export function Board() {
         return;
       }
       if (d.kind === "gsize") {
-        /* 整组等比缩放：锚点是组包围盒的左上角，取位移大的轴当主导。
-           图片的 w/h、便签的 w/h/字号一起乘 `s` —— 组内的相对位置和文字大小都不会走形。 */
+        /* 整组等比缩放（AM-0022）：位移先投到**基准角 B 的局部轴**，锚点 = 框的局部左上角。
+           `B = 0` 时逐值退化成 AM-0020 的既有公式（`toLocal`/`toWorld` 都是恒等）→ AC-8 不回退。
+           `rot` 一个字节都不改 ⇒ 框角保持（AC-5）。 */
         const g = d.gbox;
         if (!g) return;
-        const byW = (g.w + dx) / g.w;
-        const byH = (g.h + dy) / g.h;
-        const s = Math.min(20, Math.max(0.05, Math.abs(dx) > Math.abs(dy) ? byW : byH));
+        const B = d.frameRot ?? 0;
+        const dl = toLocal(dx, dy, B); // R(-B)·(dx,dy)
+        const byW = (g.w + dl.x) / g.w;
+        const byH = (g.h + dl.y) / g.h;
+        const s = Math.min(20, Math.max(0.05, Math.abs(dl.x) > Math.abs(dl.y) ? byW : byH));
+        /* 锚点 A = 框的局部左上角的世界坐标：C + R(B)·(-w/2, -h/2) */
+        const cg = centerOf(g);
+        const va = toWorld(-g.w / 2, -g.h / 2, B);
+        const ax = cg.x + va.x;
+        const ay = cg.y + va.y;
         for (const m of d.members) {
-          applyMember(
-            m,
-            m.key < 0
-              ? { ...m.box, x: g.x + (m.box.x - g.x) * s, y: g.y + (m.box.y - g.y) * s }
-              : {
-                  x: g.x + (m.box.x - g.x) * s,
-                  y: g.y + (m.box.y - g.y) * s,
-                  w: m.box.w * s,
-                  h: m.box.h * s,
-                },
-            m.key < 0 ? m.fs * s : undefined
-          );
+          if (m.key < 0) {
+            /* 便签：沿用既有口径（左上角从锚点等比、w/h 不动、字号 × s）→ B=0 时逐值相同 */
+            const q = toLocal(m.box.x - ax, m.box.y - ay, B);
+            const nq = toWorld(q.x * s, q.y * s, B);
+            applyMember(m, { ...m.box, x: ax + nq.x, y: ay + nq.y }, m.fs * s);
+          } else {
+            /* 图片：中心相对锚点等比 + 宽高等比（B=0 时与既有公式逐值相同） */
+            const mc = centerOf(m.box);
+            const u = toLocal(mc.x - ax, mc.y - ay, B);
+            const nu = toWorld(u.x * s, u.y * s, B);
+            const w = m.box.w * s;
+            const h = m.box.h * s;
+            applyMember(m, { x: ax + nu.x - w / 2, y: ay + nu.y - h / 2, w, h });
+          }
         }
-        syncSelBox();
+        syncSelBox(); // 帧（box+rot）按新姿态重算；rot 不在此处变 → 框角保持
         return;
       }
 
@@ -3048,7 +3460,7 @@ export function Board() {
       window.removeEventListener("mouseup", settle);
       window.removeEventListener("blur", settle);
     };
-  }, [applyVp, recompute, remember, rememberMany, noteRemember, syncLinksOf]);
+  }, [applyVp, recompute, remember, rememberMany, noteRemember, syncLinksOf, recordAfter]);
 
   /* ---------------- 关联线：拉线 / 改挂的手势（AM-0008） ----------------
      结构和 `annBegin` 一致：状态住在 ref、监听挂在 window、**拖动期间零 setState**。
@@ -3376,13 +3788,16 @@ export function Board() {
               ) != null;
           }
         } else if (selRef.current.size > 1) {
-          /* AM-0020：多选/组选区的旋转区 = **选区包围盒**（`bboxOf`，轴对齐、未旋转盒并集）
-             四角外侧的同一环带（`rot=0`）。指针压在节点/组框手柄上时不算 ——
-             旋转过的成员视觉上可能凸出到包围盒之外，压着它必须还是"拖这个节点"。 */
+          /* AM-0022：多选/组选区的旋转区 = **倾斜后的选区帧**（`selFrame()`：box + 基准角 B）
+             四角外侧的同一环带。只换调用参数（`bboxOf`→`frame.box`、`0`→`frame.rot`），
+             `rotZoneCorner` 函数体一字不改（pitfalls #156：改共用判据会误伤短元素/图片）。
+             指针压在节点/组框手柄上时不算 —— 旋转过的成员视觉上可能凸出到框外，
+             压着它必须还是"拖这个节点"。 */
           const onNode = !!tgt?.closest("[data-img],[data-note],[data-group-handle]");
-          const bb = onNode ? null : bboxOf(selRef.current);
-          if (bb) {
-            hot = rotZoneCorner(bb, 0, rr, vp.current, ev.clientX, ev.clientY) != null;
+          const f = onNode ? null : selFrame();
+          if (f) {
+            hot =
+              rotZoneCorner(f.box, f.rot, rr, vp.current, ev.clientX, ev.clientY) != null;
           }
         }
       }
@@ -3425,10 +3840,17 @@ export function Board() {
     root.classList.add("dragging-img", "rot-hot");
   };
 
-  /** 进入**整组旋转**手势（AM-0020）：枢轴 = 选区包围盒（`bboxOf`）的中心；
+  /** 进入**整组旋转**手势（AM-0020）：枢轴 = 选区帧（`selFrame().box`）的中心；
    *  记下"起手方位角"，之后由窗口 onMove 接管（每帧只改 `pos`/`rotRef` + 成员 DOM）。
+   *  `frameRot` = 起手时选区帧的基准角 B（AM-0022）：拖动中框**冻结**、只按 `frameRot + Δ`
+   *  改它的 `transform`（只旋形不逐帧收紧 ⇒ 松手才收紧，见 `settle` 的 `grot` 分支）。
    *  和 `beginRotate` 一样：只写 ref + 根元素 class，**不 setState**。 */
-  const beginGroupRotate = (e: React.MouseEvent, gbox: Box, members: DragMember[]) => {
+  const beginGroupRotate = (
+    e: React.MouseEvent,
+    gbox: Box,
+    members: DragMember[],
+    frameRot: number
+  ) => {
     const root = rootRef.current;
     const r = root?.getBoundingClientRect();
     if (!root || !r || !members.length) return;
@@ -3449,6 +3871,7 @@ export function Board() {
       mask: 1,
       c,
       a0: Math.atan2(cy - c.y, cx - c.x),
+      frameRot,
     };
     root.classList.add("dragging-img", "rot-hot");
   };
@@ -3471,13 +3894,32 @@ export function Board() {
     /* 正在编辑的便签：这次按下归 textarea（选字 / 摆光标），**不要**起拖动。
        否则往便签里点一下，整张条就被挪走了。 */
     if (t.closest("textarea")) return;
+    /* AM-0022：Ctrl/⌘ **或 Shift** + 单击 = 加选 / 减选（`withGroup` 口径：点组成员 = 整组进出）。
+       不动节点、不写库、不起任何拖动手势。**必须声明在下面 Shift 分支之前**：Shift 的
+       `onUp` 闭包在 pointerup 时才跑，而 Shift 分支自己会 `return` —— 把 `const` 放在
+       return 之后会永远停在 TDZ（ReferenceError）。 */
+    const toggleAddSelect = (key: number) => {
+      selectLink(null);
+      const hit = withGroup([key]);
+      const next = new Set(selRef.current);
+      const on = next.has(key);
+      for (const k of hit) {
+        if (on) next.delete(k);
+        else next.add(k);
+      }
+      selRef.current = next;
+      setSel(next);
+    };
+
     /* **Shift + 左键拖 = 移动整个窗口**（owner 2026-11-21），**压在图上也算**。
        板子是无边框窗（decorations(false)），能拖窗口的只有顶栏那条 drag-region；
        用户的第一反应是抓画面里任意一处去挪窗 —— 抓空白会拉出框选蓝框，
        抓图则会开始拖那张图。Shift 这条手势把两种都接过来：
        窗口跟指针走、画布内容纹丝不动（和"Shift + 滚轮挪窗口"同一语义，只是换成拖）。
        必须放在图片/便签/手柄判定**之前**：晚一步 `drag.current` 已经起手，
-       同一份位移会被用两次（图跟着窗口跑）。加选因此让给 Ctrl/⌘。 */
+       同一份位移会被用两次（图跟着窗口跑）。
+       AM-0022：Shift+**点击**（位移 <4px）现在是加选/减选（见下面 `onUp`）——
+       挪窗仍然只管"真的拖起来了"（≥4px）；Ctrl/⌘ 加选照旧。 */
     if (e.button === 0 && e.shiftKey) {
       e.preventDefault();
       /* ★ 0.7.0：**先等指针真的动了再拖窗**。
@@ -3508,7 +3950,26 @@ export function Board() {
           }
         })();
       };
+      /* AM-0022：Shift 这条按下现在是**一份按下两件事**——
+         位移 ≥ 4px → 挪窗（上面 `onArm` 的 `startDragging()`，一字不动）；
+         抬起时位移 < 4px → **Shift+单击 = 加选/减选**（下面 `onUp` 的 `!fired` 分支）。 */
       const onUp = () => {
+        if (!fired) {
+          /* AM-0022：Shift+单击（位移 < 4px）= 加选 / 减选。
+             · 标注工具开着（`annOpen`）→ 不抢：那一下归标注手势
+             · 手柄 / 组框手柄 / 关联线 / 标注工具条 / 标注层 → 不抢
+             · 命中用 **mousedown 那一刻的 target（`t`）**：抬起时指针可能已经在别处
+             · Shift+双击 = 两次 toggle → 选区净不变（默认程序打开那条路径照旧） */
+          const blocked = !!t.closest(
+            "[data-handle],[data-group-handle],[data-link-dot],[data-link-end],[data-link],.board-anntools,[data-ann]"
+          );
+          if (!annOpen && !blocked) {
+            const nd = t.closest<HTMLElement>("[data-note]");
+            const cell = nd ? null : t.closest<HTMLElement>("[data-img]");
+            if (nd) toggleAddSelect(-Number(nd.dataset.note));
+            else if (cell) toggleAddSelect(Number(cell.dataset.img));
+          }
+        }
         fired = true;
         detach();
       };
@@ -3679,16 +4140,19 @@ export function Board() {
     /* 组框右下角 = 整组等比缩放。必须排在单张判定前面：手柄压在成员上面 */
     if (ghandle && e.button === 0 && selRef.current.size > 1) {
       const members = buildMembers([...selRef.current]);
-      const gbox = bboxOf(selRef.current);
-      if (members.length && gbox) {
+      /* AM-0022：`gsize` 的基准盒 = **选区帧的 box**（倾斜框），并记下它的基准角 `frameRot`：
+         缩放位移要投到这个角度的局部轴上（B=0 时与 AM-0020 逐值相同）。 */
+      const f = selFrame();
+      if (members.length && f) {
         drag.current = {
           kind: "gsize",
           id: members[0].key,
           sx: e.clientX,
           sy: e.clientY,
-          box: gbox,
+          box: f.box,
           members,
-          gbox,
+          gbox: f.box,
+          frameRot: f.rot,
           mask: 1,
         };
         rootRef.current?.classList.add("dragging-img");
@@ -3719,19 +4183,21 @@ export function Board() {
       annSelRef.current == null &&
       linkSelRef.current == null
     ) {
-      const bb = bboxOf(selRef.current);
+      /* AM-0022：环带与起手都用**倾斜后的选区帧**（只换调用参数：`bboxOf`→`frame.box`、
+         `0`→`frame.rot`；`rotZoneCorner` 本体一字不改，pitfalls #156）。 */
+      const f = selFrame();
       const root = rootRef.current;
       const rr = root?.getBoundingClientRect();
       if (
-        bb &&
+        f &&
         root &&
         rr &&
-        rotZoneCorner(bb, 0, rr, vp.current, e.clientX, e.clientY) != null
+        rotZoneCorner(f.box, f.rot, rr, vp.current, e.clientX, e.clientY) != null
       ) {
         const members = buildMembers([...selRef.current]);
         if (members.length) {
           e.preventDefault();
-          beginGroupRotate(e, bb, members);
+          beginGroupRotate(e, f.box, members, f.rot);
           return;
         }
       }
@@ -3746,18 +4212,10 @@ export function Board() {
          用户以为在选图片，实际丢了一条只能重画的关系。`selectLink(null)` 传 null 时只做
          `linkSelRef = null` + 清线态就 return，**不动节点选区**，所以放在 Ctrl 分支之前是安全的。 */
       selectLink(null);
-      /* Ctrl / ⌘ = 加选减选（Shift 让给"拖窗口"了，见 `onDown` 开头）。**这一下不启动拖动** ——
+      /* Ctrl / ⌘ = 加选减选（AM-0022 起与 Shift+单击共用 `toggleAddSelect`）。**这一下不启动拖动** ——
          想多选却手一抖把它拖走，是这类画布最常见的怨气来源。 */
       if (e.ctrlKey || e.metaKey) {
-        const hit = withGroup([key]);
-        const next = new Set(selRef.current);
-        const on = next.has(key);
-        for (const k of hit) {
-          if (on) next.delete(k);
-          else next.add(k);
-        }
-        selRef.current = next;
-        setSel(next);
+        toggleAddSelect(key);
         e.preventDefault();
         return;
       }
@@ -3877,8 +4335,22 @@ export function Board() {
       const cx = (W / 2 - v.x) / v.k;
       const cy = (H / 2 - v.y) / v.k;
       pos.current.set(it.id, { x: Math.round(cx - w / 2), y: Math.round(cy - h / 2), w, h });
-      remember(it.id);
+      const pPlace = remember(it.id);
       setItems((old) => (old.some((x) => x.id === it.id) ? old : [...old, it]));
+      /* AM-0023：粘贴也是一步（`imgIn`：undo = 摘掉这块板的成员关系、redo = 加回来 + 摆位） */
+      if (shelfId != null) {
+        void recordAfter(pPlace, [
+          {
+            k: "imgIn",
+            shelf: shelfId,
+            ids: [it.id],
+            tiles: [{ ...it }],
+            boxes: [{ id: it.id, box: { ...pos.current.get(it.id)! } }],
+          },
+        ]);
+      } else {
+        void pPlace.catch(() => {});
+      }
       setHint({
         text: snap
           ? t("board.paste_snap", { name: snap.name })
@@ -3892,7 +4364,7 @@ export function Board() {
     } finally {
       pasting.current = false;
     }
-  }, [boot, remember]);
+  }, [boot, remember, recordAfter]);
 
   /* ---------------- 从外面拖文件进来（P2.8） ----------------
      走 WebView 的原生拖放事件（HTML5 drop 在 Tauri 里拿不到真实路径）。
@@ -3925,7 +4397,25 @@ export function Board() {
             const have = new Set(old.map((x) => x.id));
             return [...old, ...items.filter((x) => !have.has(x.id))];
           });
-          items.forEach((it) => remember(it.id));
+          const ps = items.map((it) => remember(it.id));
+          /* AM-0023：一次拖进来的 N 张 = 一步（`imgIn`：undo 整批摘掉、redo 整批加回 + 摆位） */
+          const shelfId = boot?.shelf?.id ?? boot?.coll?.id ?? boot?.snapshot?.id;
+          if (shelfId != null) {
+            void recordAfter(Promise.all(ps), [
+              {
+                k: "imgIn",
+                shelf: shelfId,
+                ids: items.map((it) => it.id),
+                tiles: items.map((it) => ({ ...it })),
+                boxes: items.map((it) => ({
+                  id: it.id,
+                  box: { ...(pos.current.get(it.id) ?? { x: 0, y: 0, w: CW, h: CW }) },
+                })),
+              },
+            ]);
+          } else {
+            void Promise.all(ps).catch(() => {});
+          }
           setHint({ text: t("board.add_paths_done", { n: items.length }), bad: false });
         }
         if (bad.length) {
@@ -3941,7 +4431,7 @@ export function Board() {
         setHint({ text: String(e), bad: true });
       }
     },
-    [remember]
+    [remember, recordAfter, boot]
   );
 
   useEffect(() => {
@@ -3997,6 +4487,505 @@ export function Board() {
     });
   }, [boot?.label, addPaths]);
 
+  /* ================================================================================
+     AM-0023：板统一撤销 / 重做 —— 执行器（undo / redo 都从这里落回库里）
+
+     · undo **倒序**把每条变更的 `before` 写回去，redo **顺序**写 `after`；
+     · 写回**一律走既有写库接口**（不搞"内存里假装"）—— 否则关板重开就没了；
+     · 条目是**可变**的：`applyChange` 会把重建出来的新 `nid` / 新 `lid` 回写进条目，
+       所以"撤销删便签 → 重做删它"删的还是刚重建的那一张（AC-10）。
+     ================================================================================ */
+
+  /** 撤销/重做里**直接**写一条线（**不入栈**）：`lid = null` 新建，返回真 lid。
+   *  不能走 UI 的 `commitLink` —— 它会再记一步，撤销就变成"撤销的撤销"了。 */
+  const rawLinkPut = useCallback(
+    async (board: string, lid: number | null, L: Omit<BoardLink, "lid">): Promise<number> => {
+      const realLid = await source.boardLinkPut(
+        board,
+        lid,
+        L.aKey,
+        L.aSide,
+        L.aT,
+        L.bKey,
+        L.bSide,
+        L.bT
+      );
+      if (L.color) await source.boardLinkColor(board, realLid, L.color);
+      const next =
+        lid == null
+          ? [...linksRef.current, { ...L, lid: realLid }]
+          : linksRef.current.map((x) => (x.lid === lid ? { ...x, ...L, lid } : x));
+      linksRef.current = next;
+      setLinks(next);
+      return realLid;
+    },
+    []
+  );
+
+  /** 撤销/重做里直接删一条线（**不入栈**） */
+  const rawLinkDel = useCallback(async (board: string, lid: number): Promise<void> => {
+    await source.boardLinkDel(board, lid);
+    const next = linksRef.current.filter((L) => L.lid !== lid);
+    linksRef.current = next;
+    setLinks(next);
+    if (linkSelRef.current === lid) {
+      linkSelRef.current = null;
+      setLinkSel(null);
+    }
+  }, []);
+
+  /** 把**一条**变更写回去：`dir = "undo"` 写 `before` / `"redo"` 写 `after` */
+  const applyChange = useCallback(
+    async (ch: BChange, dir: "undo" | "redo"): Promise<void> => {
+      const board = boot?.board;
+      if (!board) return;
+      switch (ch.k) {
+        /* 位置 / 尺寸（含整理）：图片正 key 走 `board_place`，便签负 key 走 `board_note_put` */
+        case "place":
+        case "tidy": {
+          const imgs: [number, number, number, number, number][] = [];
+          for (const it of ch.items) {
+            const b = dir === "undo" ? it.before : it.after;
+            pos.current.set(it.key, { ...b });
+            paintBox(canvasRef.current, it.key, b);
+            syncLinksOf(it.key);
+            if (it.key > 0) {
+              imgs.push([it.key, Math.round(b.x), Math.round(b.y), Math.round(b.w), Math.round(b.h)]);
+              continue;
+            }
+            const n = notesRef.current.find((x) => x.nid === -it.key);
+            if (!n) continue;
+            notesRef.current = notesRef.current.map((x) =>
+              x.nid === -it.key
+                ? { ...x, x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.w), h: Math.round(b.h) }
+                : x
+            );
+            setNotes(notesRef.current);
+            await source.boardNotePut(
+              board,
+              -it.key,
+              Math.round(b.x),
+              Math.round(b.y),
+              Math.round(b.w),
+              Math.round(b.h),
+              n.text,
+              { font: n.font, fs: n.fs, color: n.color, bold: n.bold, vert: n.vert }
+            );
+          }
+          if (imgs.length) await source.boardPlace(board, imgs);
+          return;
+        }
+        /* 旋转角（度） */
+        case "rot": {
+          const imgs: [number, number][] = [];
+          for (const it of ch.items) {
+            const r = dir === "undo" ? it.before : it.after;
+            rotRef.current.set(it.key, r);
+            rotSaved.current.set(it.key, r);
+            const el = elByKey(canvasRef.current, it.key);
+            if (el) el.style.transform = r ? `rotate(${r}deg)` : "";
+            syncLinksOf(it.key);
+            if (it.key > 0) {
+              imgs.push([it.key, r]);
+              continue;
+            }
+            const n = notesRef.current.find((x) => x.nid === -it.key);
+            const b = pos.current.get(it.key);
+            if (!n || !b) continue;
+            notesRef.current = notesRef.current.map((x) =>
+              x.nid === -it.key ? { ...x, rot: r } : x
+            );
+            setNotes(notesRef.current);
+            await source.boardNotePut(
+              board,
+              -it.key,
+              Math.round(b.x),
+              Math.round(b.y),
+              Math.round(b.w),
+              Math.round(b.h),
+              n.text,
+              { font: n.font, fs: n.fs, color: n.color, bold: n.bold, vert: n.vert },
+              r
+            );
+          }
+          if (imgs.length) await source.boardRotPut(board, imgs);
+          return;
+        }
+        /* 便签：文字 / 外观 / 位置尺寸 / 角度，整份写回 */
+        case "note": {
+          const s = dir === "undo" ? ch.before : ch.after;
+          const cur = notesRef.current.find((n) => n.nid === ch.nid);
+          if (!cur) return;
+          notesRef.current = notesRef.current.map((n) =>
+            n.nid === ch.nid
+              ? {
+                  ...n,
+                  x: s.x,
+                  y: s.y,
+                  w: s.w,
+                  h: s.h,
+                  text: s.text,
+                  font: s.font,
+                  fs: s.fs,
+                  color: s.color,
+                  bold: s.bold,
+                  vert: s.vert,
+                  rot: s.rot,
+                }
+              : n
+          );
+          setNotes(notesRef.current);
+          pos.current.set(-ch.nid, { x: s.x, y: s.y, w: s.w, h: s.h });
+          rotRef.current.set(-ch.nid, s.rot);
+          rotSaved.current.set(-ch.nid, s.rot);
+          const el = elByKey(canvasRef.current, -ch.nid);
+          if (el) {
+            el.style.left = `${s.x}px`;
+            el.style.top = `${s.y}px`;
+            el.style.fontSize = `${s.fs > 0 ? s.fs : NOTE_FS_DEF}px`;
+            el.style.fontFamily = fontCss(s.font);
+            el.style.color = s.color;
+            el.style.fontWeight = s.bold ? "700" : "400";
+            el.style.transform = s.rot ? `rotate(${s.rot}deg)` : "";
+          }
+          syncLinksOf(-ch.nid);
+          await source.boardNotePut(
+            board,
+            ch.nid,
+            s.x,
+            s.y,
+            s.w,
+            s.h,
+            s.text,
+            { font: s.font, fs: s.fs, color: s.color, bold: s.bold, vert: s.vert },
+            s.rot
+          );
+          return;
+        }
+        /* 新建便签：undo = 删掉它 / redo = 重建（nid 会变 → 回写条目） */
+        case "noteAdd": {
+          if (dir === "undo") {
+            if (!notesRef.current.some((n) => n.nid === ch.nid)) return;
+            await source.boardNoteDel(board, ch.nid);
+            notesRef.current = notesRef.current.filter((n) => n.nid !== ch.nid);
+            setNotes(notesRef.current);
+            pos.current.delete(-ch.nid);
+            rotRef.current.delete(-ch.nid);
+            rotSaved.current.delete(-ch.nid);
+            setEditId((c) => (c === ch.nid ? null : c));
+            setSel((old) => {
+              if (!old.has(-ch.nid)) return old;
+              const n = new Set(old);
+              n.delete(-ch.nid);
+              return n;
+            });
+            for (const L of linksRef.current.filter(
+              (L) => L.aKey === -ch.nid || L.bKey === -ch.nid
+            )) {
+              await rawLinkDel(board, L.lid);
+            }
+            return;
+          }
+          const s = ch.note;
+          const nid = await source.boardNotePut(
+            board,
+            null,
+            s.x,
+            s.y,
+            s.w,
+            s.h,
+            s.text,
+            { font: s.font, fs: s.fs, color: s.color, bold: s.bold, vert: s.vert },
+            s.rot
+          );
+          notesRef.current = [...notesRef.current, { ...s, nid }];
+          setNotes(notesRef.current);
+          pos.current.set(-nid, { x: s.x, y: s.y, w: s.w, h: s.h });
+          if (s.rot) rotRef.current.set(-nid, s.rot);
+          rotSaved.current.set(-nid, s.rot);
+          /* 回写：这一步之后说的"这张便签"就是新 nid 那一张 */
+          ch.nid = nid;
+          ch.note = { ...s, nid };
+          return;
+        }
+        /* 删除便签：undo = 重建 + 线按新 nid 重指 / redo = 再删一次 */
+        case "noteDel": {
+          if (dir === "redo") {
+            if (!notesRef.current.some((n) => n.nid === ch.nid)) return;
+            await source.boardNoteDel(board, ch.nid);
+            notesRef.current = notesRef.current.filter((n) => n.nid !== ch.nid);
+            setNotes(notesRef.current);
+            pos.current.delete(-ch.nid);
+            rotRef.current.delete(-ch.nid);
+            rotSaved.current.delete(-ch.nid);
+            for (const L of linksRef.current.filter(
+              (L) => L.aKey === -ch.nid || L.bKey === -ch.nid
+            )) {
+              await rawLinkDel(board, L.lid);
+            }
+            return;
+          }
+          const s = ch.note;
+          const oldNid = ch.nid;
+          const nid = await source.boardNotePut(
+            board,
+            null,
+            s.x,
+            s.y,
+            s.w,
+            s.h,
+            s.text,
+            { font: s.font, fs: s.fs, color: s.color, bold: s.bold, vert: s.vert },
+            s.rot
+          );
+          notesRef.current = [...notesRef.current, { ...s, nid }];
+          setNotes(notesRef.current);
+          pos.current.set(-nid, { x: s.x, y: s.y, w: s.w, h: s.h });
+          if (s.rot) rotRef.current.set(-nid, s.rot);
+          rotSaved.current.set(-nid, s.rot);
+          /* 挂在它身上的线要按**新 nid** 重落一遍 —— 否则线会指回一个不存在的
+             `-旧 nid`，开板时被 `liveLinks` 全过滤掉（这就是 AC-10） */
+          for (const L of ch.links) {
+            const aKey = L.aKey === -oldNid ? -nid : L.aKey;
+            const bKey = L.bKey === -oldNid ? -nid : L.bKey;
+            if (aKey === bKey) continue;
+            await rawLinkPut(board, null, {
+              aKey,
+              aSide: L.aSide,
+              aT: L.aT,
+              bKey,
+              bSide: L.bSide,
+              bT: L.bT,
+              color: L.color,
+            });
+          }
+          ch.nid = nid;
+          ch.note = { ...s, nid };
+          return;
+        }
+        /* 图片移出板：undo = 加回成员关系 + 摆位 + 线重挂 / redo = 再摘一次 */
+        case "imgOut": {
+          if (!ch.shelf) return;
+          const want = new Set(ch.tiles.map((it) => it.id));
+          if (dir === "undo") {
+            await source.shelfItemsAdd(ch.shelf, [...want]);
+            if (ch.boxes.length) {
+              await source.boardPlace(
+                board,
+                ch.boxes.map(({ id, box }) => [
+                  id,
+                  Math.round(box.x),
+                  Math.round(box.y),
+                  Math.round(box.w),
+                  Math.round(box.h),
+                ])
+              );
+            }
+            for (const { id, box } of ch.boxes) pos.current.set(id, { ...box });
+            setItems((cur) => {
+              const have = new Set(cur.map((it) => it.id));
+              return [...cur, ...ch.tiles.filter((it) => !have.has(it.id))];
+            });
+            for (const L of ch.links) {
+              await rawLinkPut(board, null, {
+                aKey: L.aKey,
+                aSide: L.aSide,
+                aT: L.aT,
+                bKey: L.bKey,
+                bSide: L.bSide,
+                bT: L.bT,
+                color: L.color,
+              });
+            }
+            return;
+          }
+          await source.shelfItemsRemove(ch.shelf, [...want]);
+          setItems((cur) => cur.filter((it) => !want.has(it.id)));
+          for (const id of want) pos.current.delete(id);
+          for (const L of linksRef.current.filter((x) => want.has(x.aKey) || want.has(x.bKey))) {
+            await rawLinkDel(board, L.lid);
+          }
+          return;
+        }
+        /* 图片加入板（粘贴 / 拖入）：undo = 摘掉成员关系 / redo = 加回来 + 摆位 */
+        case "imgIn": {
+          if (!ch.shelf) return;
+          const want = new Set(ch.ids);
+          if (dir === "undo") {
+            await source.shelfItemsRemove(ch.shelf, ch.ids);
+            setItems((cur) => cur.filter((it) => !want.has(it.id)));
+            for (const id of want) pos.current.delete(id);
+            for (const L of linksRef.current.filter(
+              (x) => want.has(x.aKey) || want.has(x.bKey)
+            )) {
+              await rawLinkDel(board, L.lid);
+            }
+            return;
+          }
+          await source.shelfItemsAdd(ch.shelf, ch.ids);
+          if (ch.boxes.length) {
+            await source.boardPlace(
+              board,
+              ch.boxes.map(({ id, box }) => [
+                id,
+                Math.round(box.x),
+                Math.round(box.y),
+                Math.round(box.w),
+                Math.round(box.h),
+              ])
+            );
+          }
+          for (const { id, box } of ch.boxes) pos.current.set(id, { ...box });
+          setItems((cur) => {
+            const have = new Set(cur.map((it) => it.id));
+            return [...cur, ...ch.tiles.filter((it) => !have.has(it.id))];
+          });
+          return;
+        }
+        /* 关联线：新建 / 删除 / 改挂 / 改色（`null` = 那一边没有这条线） */
+        case "link": {
+          const want = dir === "undo" ? ch.before : ch.after;
+          const cur = linksRef.current.find((L) => L.lid === ch.lid) ?? null;
+          if (!want) {
+            if (cur) await rawLinkDel(board, cur.lid);
+            return;
+          }
+          if (cur) {
+            await rawLinkPut(board, cur.lid, {
+              aKey: want.aKey,
+              aSide: want.aSide,
+              aT: want.aT,
+              bKey: want.bKey,
+              bSide: want.bSide,
+              bT: want.bT,
+              color: want.color,
+            });
+            return;
+          }
+          /* 线已经没了（之前被撤销/重做删掉了）：重建一条，**新 lid 回写进条目** */
+          const realLid = await rawLinkPut(board, null, {
+            aKey: want.aKey,
+            aSide: want.aSide,
+            aT: want.aT,
+            bKey: want.bKey,
+            bSide: want.bSide,
+            bT: want.bT,
+            color: want.color,
+          });
+          ch.lid = realLid;
+          return;
+        }
+        /* 打组 / 解组：按**目标组号**归堆（`0` = 解组） */
+        case "grp": {
+          const list = dir === "undo" ? ch.before : ch.after;
+          const byG = new Map<number, number[]>();
+          for (const [k, g] of list) {
+            const arr = byG.get(g);
+            if (arr) arr.push(k);
+            else byG.set(g, [k]);
+          }
+          for (const [g, keys] of byG) {
+            if (!keys.length) continue;
+            await source.boardGroup(board, keys, g);
+            setGrpMap((old) => {
+              const m = new Map(old);
+              for (const k of keys) {
+                if (g) m.set(k, g);
+                else m.delete(k);
+              }
+              return m;
+            });
+          }
+          return;
+        }
+        /* 标注：整份图层数组的回放（沿用既有 `annApplySnapshot` 的口径） */
+        case "ann": {
+          await annApplySnapshot(dir === "undo" ? ch.before : ch.after);
+          /* 补回来的层拿的是**新 aid** —— 把回写后的现状记进条目，
+             下一次反着走才不会指着一个已经不存在的 aid */
+          const now = annLayersRef.current.map((l) => ({ ...l }));
+          if (dir === "undo") ch.before = now;
+          else ch.after = now;
+          return;
+        }
+      }
+    },
+    [boot?.board, annApplySnapshot, rawLinkPut, rawLinkDel, syncLinksOf]
+  );
+
+  /** 走完一步：undo **倒序**写 `before`、redo **正序**写 `after`（不是随机顺序：
+   *  后面那条变更可能依赖前面那条留下的行） */
+  const applyStep = useCallback(
+    async (st: BStep, dir: "undo" | "redo"): Promise<void> => {
+      const list = dir === "undo" ? [...st.changes].reverse() : st.changes;
+      for (const ch of list) await applyChange(ch, dir);
+    },
+    [applyChange]
+  );
+
+  /** `Ctrl+Z` / 工具条撤销：弹一步、**倒序**写回。空栈**静默**（不写库、不报红）。 */
+  const undoStep = useCallback(async () => {
+    if (undoBusy.current) return;
+    const st = undoStack.current.pop();
+    if (!st) return;
+    undoBusy.current = true;
+    try {
+      await applyStep(st, "undo");
+      redoStack.current.push(st);
+      setHint({ text: t("board.undo_ok"), bad: false });
+    } catch (e) {
+      /* 写库失败：这一步还回撤销栈（下次还能再试），如实报红 */
+      undoStack.current.push(st);
+      setHint({ text: String(e), bad: true });
+    } finally {
+      undoBusy.current = false;
+      setUndoVer((v) => v + 1);
+    }
+  }, [applyStep, t]);
+
+  /** `Ctrl+Shift+Z` / 工具条重做：**正序**写回 `after`，再压回撤销栈（同样按上限截断） */
+  const redoStep = useCallback(async () => {
+    if (undoBusy.current) return;
+    const st = redoStack.current.pop();
+    if (!st) return;
+    undoBusy.current = true;
+    try {
+      await applyStep(st, "redo");
+      const s = undoStack.current;
+      s.push(st);
+      const lim = Math.max(1, undoLimit.current);
+      if (s.length > lim) s.splice(0, s.length - lim);
+      setHint({ text: t("board.redo_ok"), bad: false });
+    } catch (e) {
+      redoStack.current.push(st);
+      setHint({ text: String(e), bad: true });
+    } finally {
+      undoBusy.current = false;
+      setUndoVer((v) => v + 1);
+    }
+  }, [applyStep, t]);
+
+  /* AM-0023：撤销深度跟着**主窗设置**走（`prefs.undoSteps` 存在 `ui-prefs.json`，
+     板窗读不到主窗的 localStorage，只能经 `am_ui_prefs_get` 读）。
+     挂载读一次 + 每 2 秒对一次 —— 用户改完设置不用重开板。 */
+  useEffect(() => {
+    let dead = false;
+    const pull = () => {
+      void source
+        .uiPrefsGet()
+        .then((p) => {
+          if (!dead) undoLimit.current = clampSteps(p.undoSteps);
+        })
+        .catch(() => {});
+    };
+    pull();
+    const timer = window.setInterval(pull, 2000);
+    return () => {
+      dead = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
   /* ---------------- 键盘 ---------------- */
 
   useEffect(() => {
@@ -4033,18 +5022,13 @@ export function Board() {
         if (!e.repeat) void (e.shiftKey ? doUngroup() : doGroup());
         return;
       }
-      /* Ctrl+Z / Ctrl+Shift+Z：**标注优先** —— 工具条开着时它有自己的笔画级历史。
-         没开工具条才落到板级撤销（只撤删除，见 `undoLast`）。
-         两套历史不能混：标注的 redo 栈和板的删除栈语义完全不同，混用会出现
-         "撤销掉一条线、重做却没反应"这种说不清的状态。 */
-      if (annOpen && mod && e.key.toLowerCase() === "z") {
+      /* Ctrl+Z / Ctrl+Shift+Z：**一套栈**（AM-0023）。
+         以前工具条开着走标注自己的快照栈、关着走板的删除栈 —— 同一个键两套语义，
+         用户按下去根本不知道撤了哪一样。现在标注的每一步也进这个统一栈，
+         所以这里**不再有 `annOpen` 特例**了。长按（`e.repeat`）只走一步。 */
+      if (mod && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        if (!e.repeat) (e.shiftKey ? annRedoStep : annUndoStep)();
-        return;
-      }
-      if (mod && !e.shiftKey && e.key.toLowerCase() === "z") {
-        e.preventDefault();
-        if (!e.repeat) undoLast();
+        if (!e.repeat) void (e.shiftKey ? redoStep() : undoStep());
         return;
       }
       /* Delete / Backspace = 删掉选中的那层标注 */
@@ -4131,12 +5115,11 @@ export function Board() {
     doUngroup,
     annOpen,
     annTextAt,
-    annRedoStep,
-    annUndoStep,
     annRemove,
     delLink,
     deleteSelected,
-    undoLast,
+    undoStep,
+    redoStep,
   ]);
 
   /* ---------------- 菜单 ---------------- */
@@ -4476,16 +5459,16 @@ export function Board() {
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [annLayers]);
-  /* 选区包围盒：只在"多选 / 选中了组"时显示。拖动中由 `syncSelBox` 直接改 DOM */
-  /* AM-0020：整组旋转**拖动中**组框要冻结在起手位置 —— 旋转中"未旋转盒的并集"会沿轨道
-     漂移、忽大忽小，跟着它走框就在抖（松手时 settle 里 `syncSelBox()` 一次收紧）。
-     平时（含 gmove/gsize）仍按 `bboxOf` 现算，口径一点没变。 */
-  const selBox =
-    sel.size > 1
-      ? drag.current?.kind === "grot"
-        ? drag.current.box
-        : bboxOf(sel)
-      : null;
+  /* 选区帧（AM-0022）：多选/选中组时显示，**框跟选区旋转角倾斜**（box + 基准角 B）。
+     拖动中由 `syncSelBox` 直接改 DOM；整组旋转拖动中框**冻结**在起手位置、只由 `onMove`
+     改它的 `transform`（松手时 `settle` 里 `syncSelBox()` 一次收紧）。 */
+  const selBox: Frame | null = (() => {
+    if (sel.size <= 1) return null;
+    const d = drag.current;
+    if (d?.kind === "grot") return { box: d.box, rot: d.frameRot ?? 0 };
+    const ms = memberBoxes(sel);
+    return ms.length ? selFrameOf(ms, groupBaseAngle(ms)) : null;
+  })();
   /* 底部字体工具条作用的那张便签：正在编辑的那张优先，否则选区里只有一张便签时 */
   const lookNote = (() => {
     if (editId != null) return notes.find((n) => n.nid === editId) ?? null;
@@ -4521,10 +5504,10 @@ export function Board() {
     return { common: hitC, all: hitA };
   }, [fontQ, extraFonts]);
 
-  /* 快照栈住在 ref 里，改它不会重渲染；`annVer` 就是"栈变过"的信号，
+  /* 栈住在 ref 里，改它不会重渲染；`undoVer` 就是"栈变过"的信号，
      拿它当缓存键算一次可用态（按钮的禁用样式靠这个） */
-  const annCanUndo = useMemo(() => annUndo.current.length > 0, [annVer]);
-  const annCanRedo = useMemo(() => annRedo.current.length > 0, [annVer]);
+  const canUndo = useMemo(() => undoStack.current.length > 0, [undoVer]);
+  const canRedo = useMemo(() => redoStack.current.length > 0, [undoVer]);
 
   /** 粗细 / 字号步进。文字和序号工具下这个数就是字号（和截图工具条同一套语义） */
   const annStepW = (dir: number, big: boolean) => {
@@ -5046,7 +6029,14 @@ export function Board() {
         {selBox && (
           <div
             className="board-selbox"
-            style={{ left: selBox.x, top: selBox.y, width: selBox.w, height: selBox.h }}
+            style={{
+              left: selBox.box.x,
+              top: selBox.box.y,
+              width: selBox.box.w,
+              height: selBox.box.h,
+              /* AM-0022：随选区旋转角倾斜（0° 不写内联 = 与改造前逐像素相同） */
+              transform: selBox.rot ? `rotate(${selBox.rot}deg)` : undefined,
+            }}
           >
             <span className="board-selbox-handle" data-group-handle title={t("board.selbox_handle")} />
           </div>
@@ -5597,19 +6587,20 @@ export function Board() {
 
           <span className="board-anntools-sep" />
 
+          {/* AM-0023：两枚按钮改绑**板统一栈**（和 Ctrl+Z / Ctrl+Shift+Z 同一套） */}
           <button
             className="board-anntool"
-            disabled={!annCanUndo}
+            disabled={!canUndo}
             title={tr("board.ann.undo")}
-            onClick={annUndoStep}
+            onClick={() => void undoStep()}
           >
             {ANN_ICONS.undo}
           </button>
           <button
             className="board-anntool"
-            disabled={!annCanRedo}
+            disabled={!canRedo}
             title={tr("board.ann.redo")}
-            onClick={annRedoStep}
+            onClick={() => void redoStep()}
           >
             {ANN_ICONS.redo}
           </button>
