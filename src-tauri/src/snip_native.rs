@@ -824,7 +824,7 @@ const MENU_ITEMS: [(&str, &str, &str, &str); 4] = [
     ("复制到剪贴板", "Ctrl+C", "copy", "copy"),
     ("保存到截图库", "Ctrl+S", "save", "save"),
     ("另存为 PNG", "Ctrl+Shift+S", "saveas", "saveas"),
-    ("贴到桌面", "Ctrl+P", "peek", "pin"),
+    ("贴到桌面", "中键", "peek", "pin"),
 ];
 
 /// 菜单条目高度 / 条目间距（原型 `.split__tray .menu-item{height:32px}` + `gap:1px`）
@@ -1176,13 +1176,15 @@ fn save_title_rects(panel: [i32; 4], n: usize, paged: bool) -> ([i32; 4], [i32; 
 
 /// 已选指示（关面板后的角标）的矩形：左上角，夹在窗口内（AM-0029：多行版）。
 /// `text_w` = GDI 量出来的**最宽一行**的宽（纯函数测试给一个常数即可），
-/// `rows` = 行数（标题 + 条目行）。行高 / 上下内距见 `SAVE_BADGE_LINE_H` /
-/// `SAVE_BADGE_VPAD`；小窗放不下时整块高度被夹紧（不越界优先，AC-4）。
-fn save_badge_rect(w: i32, h: i32, text_w: i32, rows: usize) -> [i32; 4] {
-    let bw = (text_w + SAVE_BADGE_PAD * 2)
+/// `rows` = 行数（标题 + 条目行）。行高 / 上下内距 / 左右内距由调用方传
+/// （生产路径传 DPI 缩放后的值 —— O-25-6，与角标字号同缩；单测传
+/// `SAVE_BADGE_*` 原值常量，离屏 dpi=96 时两者恒等，断言值不变）；
+/// 离屏幕边的 `SAVE_BADGE_M` 与小窗夹紧不缩（AC-4 越界优先不变）。
+fn save_badge_rect(w: i32, h: i32, text_w: i32, rows: usize, line_h: i32, vpad: i32, pad: i32) -> [i32; 4] {
+    let bw = (text_w + pad * 2)
         .min((w - SAVE_BADGE_M * 2).max(8))
         .min(w.max(1));
-    let bh = (rows as i32 * SAVE_BADGE_LINE_H + SAVE_BADGE_VPAD * 2)
+    let bh = (rows as i32 * line_h + vpad * 2)
         .min((h - SAVE_BADGE_M * 2).max(8))
         .min(h.max(1));
     let x = SAVE_BADGE_M.min((w - bw).max(0));
@@ -1906,7 +1908,7 @@ fn bar_label(k: BarKind) -> (&'static str, &'static str) {
             "cancel" => ("取消", "Esc"),
             /* AM-0013：中键（`WM_MBUTTONDOWN`）也是贴图 —— 快捷键面板里那行
                「中键 贴图」随 `Esc` 行一起撤掉之后，这个提示就靠这里保住。 */
-            "pin" => ("贴图", "Ctrl+P · 中键"),
+            "pin" => ("贴图", "中键"),
             "save" => ("保存到截图库", "Ctrl+S"),
             /* 「更多」格里没有快捷键可写，写清楚里面有什么（draw_tip 的 key 槽
                本来就承担"补充说明"的职责，见形状格的「二级条可切形状」） */
@@ -5776,7 +5778,7 @@ enum TextDbl {
 /// · `Ctrl+A` / `Ctrl+C` / `Ctrl+S` / `Ctrl+Z` / `Esc` / 中键 → 老键位，未改
 ///   （AM-0013：`Ctrl+C` 与 `Esc` 两行**已从本表移除** —— 它们的键位在控件悬停气泡里
 ///   就写着：复制格「复制到剪贴板 Ctrl+C」、取消格「取消 Esc」、贴图格
-///   「贴图 Ctrl+P · 中键」、保存格「保存到截图库 Ctrl+S」、撤销格「撤销 Ctrl+Z」。
+///   「贴图 中键」、保存格「保存到截图库 Ctrl+S」、撤销格「撤销 Ctrl+Z」。
 ///   面板上再列一遍 = 同一句废话占两行，还挤掉真正只能在这里查的键位）
 /// · `C` 复制色值并退出 → `WM_KEYDOWN 0x43 if !ctrl` → `finish_after_color_copy`
 /// · `O` 显示/隐藏鼠标指针 → `WM_KEYDOWN 0x4F if !ctrl` → `Ctx::show_cursor`
@@ -5798,7 +5800,7 @@ const KEYS_ROWS: [(&[&str], &str, &str); 15] = [
     (&["C"], "复制色值并退出", "放大镜可见时才有"),
     /* AM-0013：原「Esc 取消 · 中键 贴图 · Ctrl+Z 撤销」整行撤掉 ——
        Esc / Ctrl+Z 在取消格 / 撤销格气泡里，中键贴图补进了贴图格气泡
-       （`bar_label("pin")` = 「贴图 Ctrl+P · 中键」）。 */
+       （`bar_label("pin")` = 「贴图 中键」）。 */
     (&["O"], "显示 / 隐藏鼠标指针", "默认隐藏"),
     /* 0.7.0 三条：历史回溯 / 检测档 / 指针微调（owner 2026-12-11） */
     (&[",", "."], "回溯 / 前进截图记录", "回放旧画面的整屏帧"),
@@ -6643,7 +6645,7 @@ impl Ctx {
                     let u: Vec<u16> = txt.encode_utf16().collect();
                     let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
                     unsafe {
-                        let f = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+                        let f = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
                         let oldf = SelectObject(self.mem, f);
                         SetBkMode(self.mem, TRANSPARENT);
                         SetTextColor(self.mem, rgb(0x1B1F27));
@@ -6670,7 +6672,7 @@ impl Ctx {
                 let txt: Vec<u16> = n.to_string().encode_utf16().collect();
                 let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
                 unsafe {
-                    let f = CreateFontW(-20, 0, 0, 0, FW_BOLD, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+                    let f = CreateFontW(-20, 0, 0, 0, FW_BOLD, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
                     let old = SelectObject(self.mem, f);
                     SetBkMode(self.mem, TRANSPARENT);
                     SetTextColor(self.mem, 0xFFFFFF);
@@ -6768,7 +6770,7 @@ impl Ctx {
                 134,
                 0,
                 0,
-                4,
+                5,
                 0,
                 face.as_ptr(),
             );
@@ -6864,7 +6866,7 @@ impl Ctx {
                 134,
                 0,
                 0,
-                4,
+                5,
                 0,
                 face.as_ptr(),
             );
@@ -7434,7 +7436,7 @@ impl Ctx {
                 134,
                 0,
                 0,
-                4,
+                5,
                 0,
                 face.as_ptr(),
             );
@@ -7812,7 +7814,7 @@ impl Ctx {
                 *c = self.color;
                 st.bold = self.bold;
                 st.italic = self.italic;
-                st.size = text_px(self.text_sel);
+                st.size = self.font_px(text_px(self.text_sel));
                 st.family = self.font_family();
                 st.stroke = self.text_stroke;
                 /* `angle` 不在这里改：旋转只有 `rotate_to` 一个写点 */
@@ -8835,6 +8837,34 @@ impl Ctx {
         }
     }
 
+    /// 覆盖层文字字号按所在显示器 DPI 缩放（96dpi=100% 时原值返回，离屏测试零影响）。
+    /// 入参/返回都是 CreateFontW 的字符高度（负值取绝对值缩放后仍返回负值）。
+    ///
+    /// 背景（QA O-25-6）：覆盖层文字原来全是固定物理像素（-11/-12/-13…），owner 屏
+    /// 2560×1600 @125%（dpr=1.25）下观感只相当于主界面 10.4 CSS px 的字，又小又糊；
+    /// 主界面是 WebView2，13 CSS px 按 dpr 渲染成 16.25 物理 px。这里用与主界面
+    /// 同一个比例（`window_dpi()/96`）缩放 GDI 字号，向主界面观感对齐。
+    ///
+    /// 配套改动：全部 `CreateFontW` 的 quality 从 4（ANTIALIASED_QUALITY，灰阶）
+    /// 提到 5（CLEARTYPE_QUALITY）。**已知限制**：覆盖层自绘走内存 DC
+    /// （32bpp DIB section + `UpdateLayeredWindow`），ClearType 会被系统静默
+    /// 降级回灰阶 —— 所以对「覆盖层自绘文字」这一步预期没有观感收益；真正能吃到
+    /// ClearType 的是真 HWND 的 EDIT 子控件（改名输入框，绘制到屏幕）与未来任何
+    /// 直接上屏的路径。改动本身无害，两处都改。
+    fn font_px(&self, px: i32) -> i32 {
+        let k = self.window_dpi() as f64 / 96.0;
+        if k == 1.0 {
+            /* 100% 屏（含离屏测试）逐值原样返回，几何断言一个都不动 */
+            return px;
+        }
+        let scaled = (((px.abs() as f64) * k).round() as i32).max(1);
+        if px < 0 {
+            -scaled
+        } else {
+            scaled
+        }
+    }
+
     /// **双击落在"当前选中的那个元素"上**的判定（R11-5.1；纯逻辑，好单测）。
     ///
     /// · 选中的是**文字**且 `angle == 0` → `Edit(i)`（开输入框改它）；
@@ -8901,8 +8931,10 @@ impl Ctx {
     /// 字号 / 字体族对不上（老文字用了本机没有的字号档 / 字体）时**保持当前值**，
     /// 不硬套一个错的。
     fn sync_text_style_from(&mut self, st: &TextStyle) {
-        /* 字号是**档位下标** → 像素高（`text_px`）；这里反查：像素高对得上哪一档 */
-        if let Some(i) = (0..TEXT_SIZES.len()).find(|&i| text_px(i) == st.size) {
+        /* 字号是**档位下标** → 像素高（`text_px`）；这里反查：像素高对得上哪一档。
+           O-25-6：op 里存的字号已经过 DPI 缩放（见 `start_text` / commit 路径），
+           反查也要过同一个 `font_px` 才对得上（离屏 dpi=96 时两者恒等）。 */
+        if let Some(i) = (0..TEXT_SIZES.len()).find(|&i| self.font_px(text_px(i)) == st.size) {
             self.text_sel = i;
         }
         self.bold = st.bold;
@@ -9442,9 +9474,11 @@ impl Ctx {
         let Some((msg, _)) = self.notice.clone() else {
             return;
         };
+        /* O-25-6：字号与内距按所在显示器 DPI 缩放（th 是气泡定高，宁小勿滥不缩）。
+           tw 由 chars×fpx 推导，会跟着一起变大。 */
         let (fpx, th, pad) = match self.notice_at {
-            Some(_) => (13, 28, 10),
-            None => (15, 40, 12),
+            Some(_) => (self.font_px(13), 28, self.font_px(10)),
+            None => (self.font_px(15), 40, self.font_px(12)),
         };
         let tw = ((msg.chars().count() as i32) * fpx + pad * 2 + 16).min((self.w - 40).max(120));
         let (x, y) = match self.notice_at {
@@ -9463,7 +9497,7 @@ impl Ctx {
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let wide: Vec<u16> = msg.encode_utf16().collect();
         unsafe {
-            let f = CreateFontW(-fpx, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f = CreateFontW(-fpx, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let old = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             SetTextColor(self.mem, rgb(self.pal.icon));
@@ -10201,7 +10235,7 @@ impl Ctx {
                 }
             }
             unsafe {
-                let f = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+                let f = CreateFontW(self.font_px(-13), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
                 let oldf = SelectObject(self.mem, f);
                 SetBkMode(self.mem, TRANSPARENT);
                 SetTextColor(
@@ -10488,7 +10522,7 @@ impl Ctx {
         unsafe {
             /* -13 与 `draw_drop` / `draw_more` 同号：同一块屏幕上的字必须同字号，
                否则相邻两块面板的字会"打架"（差 1px 都看得出来）。 */
-            let f = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f = CreateFontW(self.font_px(-13), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             SetTextColor(self.mem, rgb(pal.icon));
@@ -11618,7 +11652,7 @@ impl Ctx {
                 SetBkMode(self.mem, TRANSPARENT);
                 for (r, s, bold, italic, px, col) in need_text {
                     let f = CreateFontW(
-                        -px,
+                        self.font_px(-px),
                         0,
                         if italic { 120 } else { 0 },
                         0,
@@ -11629,7 +11663,7 @@ impl Ctx {
                         134,
                         0,
                         0,
-                        4,
+                        5,
                         0,
                         face.as_ptr(),
                     );
@@ -11840,8 +11874,8 @@ impl Ctx {
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         unsafe {
             /* 文案用 -12（与 `draw_menu` 一致）、键帽用 -11（AM-0004：键帽字体从 -12 收到 -11） */
-            let f_lab = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
-            let f_key = CreateFontW(-11, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f_lab = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f_key = CreateFontW(self.font_px(-11), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let old = SelectObject(self.mem, f_lab);
             let mut max_label = 0i32;
             for (label, _, _, _) in MENU_ITEMS.iter().chain(MENU_TAIL.iter()) {
@@ -12082,7 +12116,7 @@ impl Ctx {
             let lab: Vec<u16> = label.encode_utf16().collect();
             let key_s: Vec<u16> = key.encode_utf16().collect();
             unsafe {
-                let f = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+                let f = CreateFontW(self.font_px(-13), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
                 let oldf = SelectObject(self.mem, f);
                 SetBkMode(self.mem, TRANSPARENT);
                 SetTextColor(self.mem, rgb(if active { pal.accent } else { pal.icon }));
@@ -12299,9 +12333,9 @@ impl Ctx {
         self.bar_plate(x, y, w, h, 8);
         unsafe {
             let f_small =
-                CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+                CreateFontW(self.font_px(-13), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let f_row =
-                CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+                CreateFontW(self.font_px(-14), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f_small);
             SetBkMode(self.mem, TRANSPARENT);
             /* 标题行拆两块（DEF-3）：左 = 标题、右 = 分页提示。矩形来自 `save_title_rects`，
@@ -12463,7 +12497,7 @@ impl Ctx {
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let pal = self.pal;
         unsafe {
-            let f = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f = CreateFontW(self.font_px(-13), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             let umeas: Vec<Vec<u16>> = lines.iter().map(|l| l.encode_utf16().collect()).collect();
@@ -12471,8 +12505,15 @@ impl Ctx {
             for u in &umeas {
                 max_w = max_w.max(self.text_metrics(u).0);
             }
-            /* **几何只算这一处**：`over_ui` / 点击吞掉 / 绘制读的都是这个矩形 */
-            self.save_badge = save_badge_rect(self.w, self.h, max_w, lines.len());
+            /* **几何只算这一处**：`over_ui` / 点击吞掉 / 绘制读的都是这个矩形。
+               O-25-6：行高 / 上下内距 / 左右内距与角标字号同按 DPI 缩放
+               （-16 字形在原 18px 行里会被裁），绘制循环读同一组局部值。 */
+            let (line_h, vpad, pad) = (
+                self.font_px(SAVE_BADGE_LINE_H),
+                self.font_px(SAVE_BADGE_VPAD),
+                self.font_px(SAVE_BADGE_PAD),
+            );
+            self.save_badge = save_badge_rect(self.w, self.h, max_w, lines.len(), line_h, vpad, pad);
             let r = self.save_badge;
             /* **悬停隐藏**（AM-0029，owner：「鼠标移动到哪里就隐藏，鼠标离开后显示」）：
                与 `draw_hint` 完全同一条口径 —— 鼠标压在角标上就整块不画，不写状态，
@@ -12488,12 +12529,12 @@ impl Ctx {
             self.bar_plate(r[0], r[1], r[2], r[3], 8);
             SetTextColor(self.mem, rgb(pal.text2));
             for (i, u) in umeas.iter().enumerate() {
-                let ly = r[1] + SAVE_BADGE_VPAD + i as i32 * SAVE_BADGE_LINE_H;
+                let ly = r[1] + vpad + i as i32 * line_h;
                 let mut rc = RectPos {
-                    left: r[0] + SAVE_BADGE_PAD,
+                    left: r[0] + pad,
                     top: ly,
-                    right: r[0] + r[2] - SAVE_BADGE_PAD,
-                    bottom: ly + SAVE_BADGE_LINE_H,
+                    right: r[0] + r[2] - pad,
+                    bottom: ly + line_h,
                 };
                 /* 0x8000 = DT_END_ELLIPSIS：名字过长在**行内**截断，不许漫出角标 */
                 DrawTextW(
@@ -12525,10 +12566,16 @@ impl Ctx {
            ④ 菜单图标 16 → **15**（与键帽同档，线宽 1.5 下才不挤）。
            两个字体在循环外各建一次，循环里只 `SelectObject` 切换 —— 免得每帧建 8 个 GDI 对象。 */
         unsafe {
-            let f_lab = CreateFontW(-12, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
-            let f_key = CreateFontW(-11, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f_lab = CreateFontW(self.font_px(-12), 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f_key = CreateFontW(self.font_px(-11), 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f_lab);
             SetBkMode(self.mem, TRANSPARENT);
+            /* O-25-6：胶囊高 16 与键帽字号同按 DPI 缩放，在 MENU_ITEM_H 行内重新
+               居中 —— 字号缩了胶囊不缩，-14 的字形会在 16px 胶囊里上下被裁。
+               （行高 MENU_ITEM_H 本身不动：`first_three_rows_keep_the_old_offsets`
+               钉着 5/38/71 的外部事实，且 32px 行装 -15 字绰绰有余。） */
+            let cap_h = self.font_px(16);
+            let cap_dy = (MENU_ITEM_H - cap_h) / 2;
 
             /* 四行动作 + 尾部那行共用同一套画法：`(文案, 键帽, 图标, 墨色, 位置下标)` */
             let rows: [(&str, &str, &str, u32, usize); 6] = [
@@ -12612,13 +12659,13 @@ impl Ctx {
                 let ks: Vec<u16> = key.encode_utf16().collect();
                 let (kw, _) = self.text_metrics(&ks);
                 let kx = x + w - 9 - (kw + 10);
-                self.pfill_round(kx, iy + 8, kx + kw + 10, iy + 24, 4, self.pal.key_bg);
+                self.pfill_round(kx, iy + cap_dy, kx + kw + 10, iy + cap_dy + cap_h, 4, self.pal.key_bg);
                 SetTextColor(self.mem, rgb(self.pal.text3));
                 let mut rk = RectPos {
                     left: kx + 5,
-                    top: iy + 8,
+                    top: iy + cap_dy,
                     right: kx + kw + 5,
-                    bottom: iy + 24,
+                    bottom: iy + cap_dy + cap_h,
                 };
                 DrawTextW(self.mem, ks.as_ptr(), ks.len() as i32, &mut rk, 0x20 | 0x4);
                 /* ③ 文案框右界 = kx - 8（结构性保证"文案不压键帽"） */
@@ -12679,7 +12726,7 @@ impl Ctx {
                 self.pal.icon,
             );
             unsafe {
-                let f = CreateFontW(-12, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+                let f = CreateFontW(self.font_px(-12), 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
                 let oldf = SelectObject(self.mem, f);
                 SetBkMode(self.mem, TRANSPARENT);
                 SetTextColor(self.mem, rgb(self.pal.icon));
@@ -12924,7 +12971,7 @@ impl Ctx {
         unsafe {
             /* -18 而不是 -16：owner 2026-11-18 说"气泡字看不清"。这台机器是 2560×1600 +
                125% 缩放，16px 物理字只相当于 12.8px 逻辑字，比系统正文小一档。 */
-            let f = CreateFontW(-18, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f = CreateFontW(self.font_px(-18), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             let (lab_w, th) = self.text_metrics(&lab);
@@ -13097,8 +13144,8 @@ impl Ctx {
         let sub_u: Vec<u16> = sub_line.encode_utf16().collect();
         unsafe {
             /* ① 先量：主行 -15/600、次行 -12/400（`text_metrics` 量的是**当前字体**） */
-            let f_main = CreateFontW(-15, 0, 0, 0, 600, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
-            let f_sub = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f_main = CreateFontW(self.font_px(-15), 0, 0, 0, 600, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f_sub = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f_main);
             SetBkMode(self.mem, TRANSPARENT);
             let (mw, mh) = self.text_metrics(&main_u);
@@ -13181,7 +13228,7 @@ impl Ctx {
         let cap_esc = "Esc";
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         unsafe {
-            let f = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             /* 键帽宽与 `draw_keys` 同一套公式（+8 内距、最小 18）—— 同一块屏幕上
@@ -13238,7 +13285,7 @@ impl Ctx {
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let tip: Vec<u16> = "拖拽框选 · 单击取窗口".encode_utf16().collect();
         unsafe {
-            let f = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             /* 逐段排：图标 → 文案 → [Ctrl+A] 全屏 → [Esc] 退出 */
@@ -13257,15 +13304,18 @@ impl Ctx {
                 let word_u: Vec<u16> = word.encode_utf16().collect();
                 let u: Vec<u16> = cap.encode_utf16().collect();
                 let cw = (self.text_metrics(&u).0 + 8).max(18);
-                let top = base - 9;
-                self.pfill_round(cx, top, cx + cw, top + 18, 3, pal.key_edge);
-                self.pfill_round(cx + 1, top + 1, cx + cw - 1, top + 17, 2, pal.key_bg);
+                /* O-25-6：键帽高 18 与字号同按 DPI 缩放并重新居中
+                   （字号缩了不缩高，-15 的字形会在 18px 键帽里上下被裁）。 */
+                let kh = self.font_px(18);
+                let top = base - kh / 2;
+                self.pfill_round(cx, top, cx + cw, top + kh, 3, pal.key_edge);
+                self.pfill_round(cx + 1, top + 1, cx + cw - 1, top + kh - 1, 2, pal.key_bg);
                 SetTextColor(self.mem, rgb(pal.icon));
                 let mut krc = RectPos {
                     left: cx,
                     top,
                     right: cx + cw,
-                    bottom: top + 18,
+                    bottom: top + kh,
                 };
                 DrawTextW(
                     self.mem,
@@ -13339,7 +13389,7 @@ impl Ctx {
         let msg = self.long_msg();
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         unsafe {
-            let f = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             let u: Vec<u16> = msg.encode_utf16().collect();
@@ -13369,7 +13419,7 @@ impl Ctx {
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let msg: Vec<u16> = self.long_msg().encode_utf16().collect();
         unsafe {
-            let f = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             SetTextColor(self.mem, rgb(pal.icon));
@@ -13552,8 +13602,8 @@ impl Ctx {
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let pal = self.pal;
         unsafe {
-            let f_key = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
-            let f_txt = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f_key = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f_txt = CreateFontW(self.font_px(-15), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f_key);
             SetBkMode(self.mem, TRANSPARENT);
 
@@ -14191,8 +14241,8 @@ impl Ctx {
 
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         unsafe {
-            let f_small = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
-            let f_val = CreateFontW(-15, 0, 0, 0, FW_BOLD, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            let f_small = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f_val = CreateFontW(self.font_px(-15), 0, 0, 0, FW_BOLD, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f_small);
             SetBkMode(self.mem, TRANSPARENT);
 
@@ -14713,8 +14763,11 @@ impl Ctx {
             .chain(std::iter::once(0))
             .collect();
         let hwnd = CUR.load(std::sync::atomic::Ordering::SeqCst);
-        /* 字号跟二级条档位走（所见即所得）；几何交给纯函数夹屏（可单测） */
-        let px = text_px(self.text_sel);
+        /* 字号跟二级条档位走（所见即所得）；几何交给纯函数夹屏（可单测）。
+           O-25-6：档位→像素这一步按 DPI 缩放（编辑框几何与字体一起变；
+           提交进 op 的 `TextStyle.size` 也走同一缩放，见各 commit 路径，
+           于是 bbox / op_rect / 量宽 / 档位反查仍全部自洽）。 */
+        let px = self.font_px(text_px(self.text_sel));
         let [bx, by, bw, bh] = text_edit_rect(x, y, px, self.w, self.h);
         /* 配色必须在**建窗口之前**落好：`WM_CTLCOLOREDIT` 会在 `WM_SETFONT`
            的同步重绘里立刻回来，而那一刻 `CTX` 的锁还在调用方（`on_mouse`）手上，
@@ -14774,7 +14827,7 @@ impl Ctx {
                 134,
                 0,
                 0,
-                4,
+                5,
                 0,
                 face.as_ptr(),
             );
@@ -14879,7 +14932,7 @@ impl Ctx {
            只读 `self.*` 的话，改完样式再撤销，旧文字会跟着一起变。
            R2 的 `stroke` 同理：**新打的字**按当前两态绘制，旧文字一个字节都不动。 */
         let st = TextStyle {
-            size: text_px(self.text_sel),
+            size: self.font_px(text_px(self.text_sel)),
             bold: self.bold,
             italic: self.italic,
             family: self.font_family(),
@@ -14917,7 +14970,7 @@ impl Ctx {
             return None;
         }
         let st = TextStyle {
-            size: text_px(self.text_sel),
+            size: self.font_px(text_px(self.text_sel)),
             bold: self.bold,
             italic: self.italic,
             family: self.font_family(),
@@ -14961,7 +15014,7 @@ impl Ctx {
         unsafe { GetWindowTextW(self.editor, buf.as_mut_ptr(), n + 1) };
         let s = String::from_utf16_lossy(&buf[..n as usize]);
         let st = TextStyle {
-            size: text_px(self.text_sel),
+            size: self.font_px(text_px(self.text_sel)),
             bold: self.bold,
             italic: self.italic,
             family: self.font_family(),
@@ -19402,8 +19455,8 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                 if let Some(c) = g.as_mut() {
                     /* ★ **长截图期间只留 Esc 与 Ctrl 组合**，其余单键一律吞掉。
                        长截图里鼠标已经被钩子独占、工具栏也只剩 5 格，这时按 "P" 换画笔、
-                       按 Shift 切色值，用户既看不到反馈也理解不了；而 Ctrl+C / Ctrl+S /
-                       Ctrl+P 恰恰是长图要用的三个出口，必须留着（owner 2026-12-03：
+                       按 Shift 切色值，用户既看不到反馈也理解不了；而 Ctrl+C / Ctrl+S
+                       恰恰是长图要用的两个出口，必须留着（owner 2026-12-03：
                        「哪些快捷键比如 ctrl+s 没法保存等，都没法使用」—— 那其实是
                        前台被点走、键全部投给了底下窗口；前台问题已由 `mouse_hook` 从根上
                        解决，这里再把"长截图用不到的键"挡掉，语义才干净）。 */
@@ -19649,15 +19702,14 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                                `show_notice` 会重绘，锁内不能弹（见本节标题那段）。 */
                             color_copy = Some(c.color_text());
                         }
-                        /* Ctrl+P：菜单里写着「贴到桌面 Ctrl+P」，但这颗键**从来没人接**
-                           （0.4.24 实测：菜单能点、Ctrl+P 按了没反应）。用户报的
-                           "快捷键贴图用不了"里有一半就是它。必须放在 `0x50 if !ctrl`
-                           （画笔）之前，否则又是一次"裸键截胡 Ctrl 组合"（见下面那条注释）。 */
-                        0x50 if ctrl => deliver_to(c, "peek"),
+                        /* 2026-12-18 owner：Ctrl+P 贴图撤销，贴图只走鼠标中键 /
+                           工具栏贴图格。Ctrl+P 现为无操作 —— 不落到下面的
+                           `0x50 if !ctrl`（画笔）：ctrl 组合与裸键互斥，进不了那个
+                           分支。菜单 / 贴图格气泡文案已同步改为只写「中键」。 */
                         /* AM-0003：`Ctrl+B` = 加到灵感板（**最近打开的那块活板**）。
                            单键必须"零选择"，否则等于替用户决定；拿不到活板时
                            **不交付、不结束会话**，只提示一句 —— 用户按错不该把这张截图弄丢。
-                           位置：紧挨着上面那颗 `0x50 if ctrl`，因为它同属"交付去向"组。
+                           位置：紧挨着上面那批交付去向分支（`if ctrl` 组），因为它同属"交付去向"组。
                            **绝不能**挪到下面 `0x42 if !ctrl`（Blur）那一片去：
                            虽然 `!ctrl` 与 `ctrl` 互斥不会真截胡，但会破坏
                            "所有 `if ctrl` 都在裸键之前"这条可读的既有秩序，
@@ -26612,13 +26664,13 @@ mod menu_tests {
     ///     （尾部那段是"锁外写剪贴板"的确认，见 `0x43 if ctrl` 上面的注释）
     ///   · `("Ctrl+S", "save")`     ←→ `0x53 if ctrl => deliver_to(c, "save")`
     ///   · `("Ctrl+Shift+S","saveas")` ←→ `0x53 if ctrl && shift => deliver_to(c, "saveas")`
-    ///   · `("Ctrl+P", "peek")`     ←→ `0x50 if ctrl => deliver_to(c, "peek")`
     /// （坑 #46 的双向要求：菜单写的键必须有人接，代码接的键菜单必须写。）
-    const KEYMAP: [(&str, &str); 4] = [
+    /// 2026-12-18 owner：Ctrl+P 贴图撤销 —— 「贴到桌面」行键帽改写「中键」，
+    /// 不再是键帽快捷键，故从本表移除（中键路径不归本表管）。
+    const KEYMAP: [(&str, &str); 3] = [
         ("Ctrl+C", "copy"),
         ("Ctrl+S", "save"),
         ("Ctrl+Shift+S", "saveas"),
-        ("Ctrl+P", "peek"),
     ];
 
     /// 原名 `old_rows_keep_their_text_keys_and_actions`（"老 3 行逐字不变"）——
@@ -26630,7 +26682,7 @@ mod menu_tests {
         assert_eq!(MENU_ITEMS[0], ("复制到剪贴板", "Ctrl+C", "copy", "copy"));
         assert_eq!(MENU_ITEMS[1], ("保存到截图库", "Ctrl+S", "save", "save"));
         assert_eq!(MENU_ITEMS[2], ("另存为 PNG", "Ctrl+Shift+S", "saveas", "saveas"));
-        assert_eq!(MENU_ITEMS[3], ("贴到桌面", "Ctrl+P", "peek", "pin"));
+        assert_eq!(MENU_ITEMS[3], ("贴到桌面", "中键", "peek", "pin"));
         /* ② action 集合 */
         let acts: Vec<&str> = MENU_ITEMS.iter().map(|m| m.2).collect();
         assert_eq!(acts, vec!["copy", "save", "saveas", "peek"]);
@@ -26646,6 +26698,13 @@ mod menu_tests {
             );
         }
         for m in MENU_ITEMS {
+            /* 2026-12-18 owner：Ctrl+P 贴图撤销后，「贴到桌面」的键帽改写「中键」——
+               它不归 WM_KEYDOWN 管（交付走 `WM_MBUTTONDOWN` 的中键分支
+               `deliver("peek")`），所以不进 KEYMAP 键盘对照，单独在这里钉。 */
+            if m.1 == "中键" {
+                assert_eq!(m.2, "peek", "「中键」键帽必须落在贴图（peek）动作上");
+                continue;
+            }
             assert!(
                 KEYMAP.iter().any(|(k, a)| *k == m.1 && *a == m.2),
                 "菜单行「{}」的键帽 {} / 动作 {} 在 KEYMAP 里没有对应的 WM_KEYDOWN 分支",
@@ -36655,7 +36714,7 @@ mod am0013_tests {
         /* 贴图格：AM-0013 把「中键 贴图」从面板行补进了这个气泡 */
         let (label, key) = bar_label(BarKind::Act("pin"));
         assert_eq!(label, "贴图");
-        assert_eq!(key, "Ctrl+P · 中键", "中键贴图必须在贴图格气泡里可见");
+        assert_eq!(key, "中键", "中键贴图必须在贴图格气泡里可见");
         assert!(key.contains("中键"), "贴图气泡必须提到中键");
 
         /* 撤掉那一行里剩下的两块键位：取消格 Esc / 撤销格 Ctrl+Z，外加保存格 Ctrl+S */
@@ -36840,8 +36899,24 @@ mod am0016_save_shelf {
                 );
             }
             /* 已选指示同样夹在窗口里 */
-            let b = save_badge_rect(w, h, 260, 3);
-            let b7 = save_badge_rect(w, h, 260, 7);
+            let b = save_badge_rect(
+                w,
+                h,
+                260,
+                3,
+                SAVE_BADGE_LINE_H,
+                SAVE_BADGE_VPAD,
+                SAVE_BADGE_PAD,
+            );
+            let b7 = save_badge_rect(
+                w,
+                h,
+                260,
+                7,
+                SAVE_BADGE_LINE_H,
+                SAVE_BADGE_VPAD,
+                SAVE_BADGE_PAD,
+            );
             assert!(
                 b7[0] >= 0 && b7[1] >= 0 && b7[0] + b7[2] <= w && b7[1] + b7[3] <= h,
                 "7 行角标同样越不了界（窗口 {w}x{h}）"
