@@ -15,7 +15,8 @@ import { useT } from "../lib/i18n";
  * - 展开由全局 `dockHover` 单值驱动、离开延迟 90ms、110ms 高度过渡；
  *   两块都开时各让一步（`.half` → `min(220px,30vh)`）；
  * - 行：`tag-row coll-row` —— 文件夹图标 13 + **序号** + 名称 + 行尾数字，25px 高 / 内距 0 7px；
- * - 新建 / 改名走 FontManager 的 `.collection-input`（32 高、强调色描边 + 3px 光晕）。
+ * - 新建 / 改名走 FontManager 的 `.collection-input`（AM-0029 逐值对齐：
+ *   28 高、6px 圆角、1px 强调色边框、进改名即全选原名、无 focus 外圈）。
  *
  * 与「标签」的分工：标签是**属性**（一张图可以有多个），分组是**收纳**（要点名看的那一批）。
  */
@@ -163,7 +164,14 @@ function CollDockImpl({
   }, [adding]);
   useEffect(() => {
     if (!renaming) return;
-    const t = window.setTimeout(() => renameRef.current?.querySelector("input")?.focus(), 40);
+    const t = window.setTimeout(() => {
+      /* AM-0029：进改名**即全选原名**（照 FontManager `RenameInput` 的 focus+select） */
+      const el = renameRef.current?.querySelector("input");
+      if (el instanceof HTMLInputElement) {
+        el.focus();
+        el.select();
+      }
+    }, 40);
     return () => window.clearTimeout(t);
   }, [renaming]);
 

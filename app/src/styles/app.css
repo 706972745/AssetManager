@@ -3739,23 +3739,22 @@ body[data-dragging] .batch-bar * {
 .tag-dock-empty-inline {
   padding: 2px 7px 4px 21px;
 }
-/* 就地新建 / 改名（照 FontManager `.collection-input`）：32 高、强调色描边 + 3px 光晕 */
+/* 就地新建 / 改名：逐值照 FontManager `.collection-input`（AM-0029 owner 要求
+   与 FontManager 一致；oracle：tokens.css `--ctl-h:28px` / `--ctl-radius:6px`、
+   app.css:12601–12621 —— 1px 强调色边框、无 focus 外圈） */
 .collection-input {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 32px;
-  padding: 5px 11px;
-  border-radius: var(--r-4);
+  height: 28px;
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: 6px;
   border: 1px solid var(--focus-ring);
   background: var(--e1);
   box-shadow: none;
   color: var(--text-3);
   margin: 1px 0;
-}
-.collection-input:focus-within {
-  outline: var(--focus-ring-w) solid var(--focus-ring);
-  outline-offset: 1px;
 }
 .collection-input input {
   width: 100%;
@@ -6018,23 +6017,20 @@ html[data-theme="light"] .snip-text {
      用户在快照区里滚半天其实没动目录树。 */
   padding-bottom: 4px;
 }
-/* 就地输入行（新建 / 改名）：照 FontManager `.collection-input` —— 高亮一圈，
-   让人一眼看出"正在这里打字"，而不是在列表里多加了一行。 */
+/* 就地输入行（新建 / 改名）：逐值照 FontManager `.collection-input`（AM-0029）——
+   28 高、6px 圆角、1px 强调色边框、无 focus 外圈，让人一眼看出"正在这里打字"。 */
 .snap-input-row {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 32px;
+  height: 28px;
+  min-height: 28px;
   padding: 0 11px;
   margin: 1px 0;
-  border-radius: var(--r-4);
+  border-radius: 6px;
   border: 1px solid var(--focus-ring);
-  background: var(--ui-hover);
+  background: var(--e1);
   box-shadow: none;
-}
-.snap-input-row:focus-within {
-  outline: var(--focus-ring-w) solid var(--focus-ring);
-  outline-offset: 1px;
 }
 .snap-input-row .nav-icon {
   flex: none;
@@ -6048,15 +6044,13 @@ html[data-theme="light"] .snip-text {
 }
 .snap-input {
   width: 100%;
-  height: 22px;
   padding: 0;
   border: 0;
   outline: none;
   background: transparent;
   color: var(--text-1);
   font: inherit;
-  font-size: var(--fs-11);
-  font-weight: 500;
+  font-size: var(--fs-13);
 }
 .snap-input::placeholder {
   color: var(--text-3);

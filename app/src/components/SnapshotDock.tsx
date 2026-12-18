@@ -72,9 +72,19 @@ function SnapshotInput({
   onCancel: () => void;
 }) {
   const [name, setName] = useState(initial);
+  /* AM-0029：进改名**即全选原名**（照 FontManager `RenameInput` 的 focus+select）。
+     `BlinkCaretInput` 不转发 ref，所以挂在容器行上取 input。 */
+  const rowRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      const el = rowRef.current?.querySelector("input");
+      if (el instanceof HTMLInputElement && el.value) el.select();
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, []);
 
   return (
-    <div className="snap-input-row">
+    <div className="snap-input-row" ref={rowRef}>
       <span className="nav-icon">
         <Icon name="camera" size={15} stroke={1.5} />
       </span>

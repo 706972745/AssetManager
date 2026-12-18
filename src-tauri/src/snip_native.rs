@@ -1082,8 +1082,12 @@ const SAVE_GAP: i32 = 6;
 const SAVE_MAX_ROWS: usize = 8;
 /// 空态提示那一行的高
 const SAVE_EMPTY_H: i32 = 30;
-/// 已选指示（关面板后的角标）的高
-const SAVE_BADGE_H: i32 = 26;
+/// 已选指示（关面板后的角标）每一行的高（AM-0029：标题 + 每个分组 / 快照一行）
+const SAVE_BADGE_LINE_H: i32 = 18;
+/// 已选指示的上下内距
+const SAVE_BADGE_VPAD: i32 = 6;
+/// 角标最多列几个条目：超出只列前 5 项 +「… 另 N 项」（AM-0029）
+const SAVE_BADGE_MAX_ITEMS: usize = 6;
 /// 已选指示的左右内距
 const SAVE_BADGE_PAD: i32 = 10;
 /// 已选指示离窗口边的距离（**比选区把手的 9px 大**：压在角上时也不会盖住把手）
@@ -1170,18 +1174,45 @@ fn save_title_rects(panel: [i32; 4], n: usize, paged: bool) -> ([i32; 4], [i32; 
     (tr, pr)
 }
 
-/// 已选指示（关面板后的角标）的矩形：左上角，夹在窗口内。
-/// `text_w` = GDI 量出来的文本宽（纯函数测试给一个常数即可）。
-fn save_badge_rect(w: i32, h: i32, text_w: i32) -> [i32; 4] {
+/// 已选指示（关面板后的角标）的矩形：左上角，夹在窗口内（AM-0029：多行版）。
+/// `text_w` = GDI 量出来的**最宽一行**的宽（纯函数测试给一个常数即可），
+/// `rows` = 行数（标题 + 条目行）。行高 / 上下内距见 `SAVE_BADGE_LINE_H` /
+/// `SAVE_BADGE_VPAD`；小窗放不下时整块高度被夹紧（不越界优先，AC-4）。
+fn save_badge_rect(w: i32, h: i32, text_w: i32, rows: usize) -> [i32; 4] {
     let bw = (text_w + SAVE_BADGE_PAD * 2)
         .min((w - SAVE_BADGE_M * 2).max(8))
         .min(w.max(1));
-    let bh = SAVE_BADGE_H
+    let bh = (rows as i32 * SAVE_BADGE_LINE_H + SAVE_BADGE_VPAD * 2)
         .min((h - SAVE_BADGE_M * 2).max(8))
         .min(h.max(1));
     let x = SAVE_BADGE_M.min((w - bw).max(0));
     let y = SAVE_BADGE_M.min((h - bh).max(0));
     [x, y, bw, bh]
+}
+
+/// 角标要画的**每一行文字**（AM-0029）：标题一行，之后**一个分组 / 快照一行**。
+/// 超过 `SAVE_BADGE_MAX_ITEMS` 个条目只列前 5 个，末行写「… 另 N 项」——
+/// 角标是"这次会存到哪"的读出来源，不是清单，10 行小字不如一句话。
+/// 纯函数；`kind` 不是 `group` 的条目一律按「快照」兜底。
+fn save_badge_lines(rows: &[(&str, &str)]) -> Vec<String> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec!["保存到：".to_string()];
+    let n = rows.len();
+    let head = if n > SAVE_BADGE_MAX_ITEMS {
+        SAVE_BADGE_MAX_ITEMS - 1
+    } else {
+        n
+    };
+    for (kind, name) in &rows[..head] {
+        let tag = if *kind == "group" { "分组" } else { "快照" };
+        lines.push(format!("{tag}：{name}"));
+    }
+    if n > SAVE_BADGE_MAX_ITEMS {
+        lines.push(format!("… 另 {} 项", n - (SAVE_BADGE_MAX_ITEMS - 1)));
+    }
+    lines
 }
 
 /* ---------------- 二级条色板（2 行 × 10 列 = Snipaste 实拍的 20 色） ----------------
@@ -2699,6 +2730,26 @@ pub(super) struct LongShot {
 /// 内存也就 700×5000×4 ≈ 14MB —— 到顶就停，并明确告诉用户（别静默丢帧）。
 const LONG_MAX_H: i32 = 5_000;
 
+/// 横向长截图的宽度上限（AM-0029）：owner 定的 5000px 对**两轴共用**，
+/// 横向以"拼出来的总宽"撞同一条上限，到顶同样收工并明说。
+const LONG_MAX_W: i32 = 5_000;
+
+/// 长截图的拼接轴（AM-0029）：默认纵向，长截图里按 **Tab** 切换。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LongAxis {
+    Vertical,
+    Horizontal,
+}
+
+impl LongAxis {
+    fn toggle(self) -> Self {
+        match self {
+            LongAxis::Vertical => LongAxis::Horizontal,
+            LongAxis::Horizontal => LongAxis::Vertical,
+        }
+    }
+}
+
 /// 第一帧之前等多久（毫秒）：给目标窗口"收下滚轮 → 重排 → 重绘"的时间。
 ///
 /// 这是**只等的第一次**。老实现把它当"唯一的等待"用（等 80ms 就抓一帧），
@@ -3542,6 +3593,9 @@ struct Ctx {
     /// 记住上一滚的位移之后，下一个解就能按"与它同量级"来挑（见 `stack_overlap`
     /// 的 ④⑤ 两条），这是把"中间少一段"从**随机发生**压到**只在首滚可能发生**的关键。
     long_step: Option<i32>,
+    /// 长截图的拼接轴（AM-0029）：纵向 / 横向。Tab 切换；`enter_long` 复位纵向，
+    /// `toggle_long_axis` 切轴时把基准重置成单帧（见那里的注释）。
+    long_axis: LongAxis,
     /// 长截图提示条的矩形（0 宽 = 不画）。与 `hint` 同一套"布局算一次"的纪律。
     long_hint: [i32; 4],
     /// **当前这个洞的矩形**（窗口内 0 基坐标，`None` = 没打洞）。0.6.15 新增。
@@ -4282,7 +4336,9 @@ fn wheel_over_float(c: &Ctx, x: i32, y: i32) -> bool {
         || (c.color_open && c.color_panel[2] > 0 && inside(c.color_panel, x, y))
         /* AM-0016：保存面板 / 已选指示是带字、可点的浮层 —— 在它们上面滚轮不许顺手改线宽 */
         || (c.save_open && c.save[2] > 0 && inside(c.save, x, y))
-        || (c.save_badge[2] > 0 && inside(c.save_badge, x, y))
+        || (c.save_badge[2] > 0
+            && !matches!(c.mouse, Some((mx, my)) if inside(c.save_badge, mx, my))
+            && inside(c.save_badge, x, y))
         || inside(c.keys, x, y)
 }
 
@@ -12069,18 +12125,22 @@ impl Ctx {
         save_items(&self.targets.shelves)
     }
 
-    /// 已选指示要显示的名字（**与会话勾选取交**）。
+    /// 已选指示要显示的条目（**带 kind**，AM-0029：角标要按「分组：/快照：」分行）。
     ///
     /// 勾选里已经被删掉 / 改了 kind 的 shelf 不在这里 —— AC-8 的"不再呈现"就是这一句。
     /// 一个都没勾（或全都失效）→ 空表 → 不画指示（AC-6 的"未选时不显示"）。
-    fn save_picked_names(&self) -> Vec<String> {
+    fn save_picked_rows(&self) -> Vec<SnipShelf> {
         let items = self.save_items();
         let picks = session_save_picks();
         items
             .into_iter()
             .filter(|s| picks.contains(&s.id))
-            .map(|s| s.name)
             .collect()
+    }
+
+    /// 已选指示要显示的名字（与会话勾选取交；`save_picked_rows` 只取名字的薄壳）。
+    fn save_picked_names(&self) -> Vec<String> {
+        self.save_picked_rows().into_iter().map(|s| s.name).collect()
     }
 
     /// F1 / Shift+F1：开 / 关「保存到分组 / 快照」面板（AC-1）。
@@ -12390,38 +12450,60 @@ impl Ctx {
     /// 它只是"这次 Ctrl+S 会顺手加进哪些分组/快照"的读出来源 ——
     /// 不改任何行为，也不进导出图（同 `draw_save_panel`）。
     fn draw_save_badge(&mut self) {
-        let names = self.save_picked_names();
-        if names.is_empty() {
+        let picked = self.save_picked_rows();
+        if picked.is_empty() {
             self.save_badge = [0; 4];
             return;
         }
-        let text = format!("保存到：{}", names.join(" · "));
+        let items: Vec<(&str, &str)> = picked
+            .iter()
+            .map(|s| (s.kind.as_str(), s.name.as_str()))
+            .collect();
+        let lines = save_badge_lines(&items);
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let pal = self.pal;
         unsafe {
             let f = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
-            let u: Vec<u16> = text.encode_utf16().collect();
-            let (tw, _) = self.text_metrics(&u);
+            let umeas: Vec<Vec<u16>> = lines.iter().map(|l| l.encode_utf16().collect()).collect();
+            let mut max_w = 0i32;
+            for u in &umeas {
+                max_w = max_w.max(self.text_metrics(u).0);
+            }
             /* **几何只算这一处**：`over_ui` / 点击吞掉 / 绘制读的都是这个矩形 */
-            self.save_badge = save_badge_rect(self.w, self.h, tw);
+            self.save_badge = save_badge_rect(self.w, self.h, max_w, lines.len());
             let r = self.save_badge;
+            /* **悬停隐藏**（AM-0029，owner：「鼠标移动到哪里就隐藏，鼠标离开后显示」）：
+               与 `draw_hint` 完全同一条口径 —— 鼠标压在角标上就整块不画，不写状态，
+               鼠标一挪走下一帧自动恢复。`over_ui` / `wheel_over_float` / 点击吞掉三处
+               带同一个判据（看不见的角标不算 UI、不吃点击）。 */
+            if let Some((mx, my)) = self.mouse {
+                if inside(r, mx, my) {
+                    SelectObject(self.mem, oldf);
+                    DeleteObject(f);
+                    return;
+                }
+            }
             self.bar_plate(r[0], r[1], r[2], r[3], 8);
             SetTextColor(self.mem, rgb(pal.text2));
-            let mut rc = RectPos {
-                left: r[0] + SAVE_BADGE_PAD,
-                top: r[1],
-                right: r[0] + r[2] - SAVE_BADGE_PAD,
-                bottom: r[1] + r[3],
-            };
-            DrawTextW(
-                self.mem,
-                u.as_ptr(),
-                u.len() as i32,
-                &mut rc,
-                DT_VCENTER | DT_SINGLELINE,
-            );
+            for (i, u) in umeas.iter().enumerate() {
+                let ly = r[1] + SAVE_BADGE_VPAD + i as i32 * SAVE_BADGE_LINE_H;
+                let mut rc = RectPos {
+                    left: r[0] + SAVE_BADGE_PAD,
+                    top: ly,
+                    right: r[0] + r[2] - SAVE_BADGE_PAD,
+                    bottom: ly + SAVE_BADGE_LINE_H,
+                };
+                /* 0x8000 = DT_END_ELLIPSIS：名字过长在**行内**截断，不许漫出角标 */
+                DrawTextW(
+                    self.mem,
+                    u.as_ptr(),
+                    u.len() as i32,
+                    &mut rc,
+                    DT_VCENTER | DT_SINGLELINE | 0x8000,
+                );
+            }
             SelectObject(self.mem, oldf);
             DeleteObject(f);
         }
@@ -13219,15 +13301,29 @@ impl Ctx {
     /// 否则量出来的宽度和画出来的字对不上，胶囊会一边多一截或少一截）。
     fn long_msg(&self) -> String {
         /* 撞上限之后，这条常驻胶囊就是**唯一的解释**（横幅那句真机上画了不显示，
-           见 `Ctx::long_capped` 的注释）。所以它退出长截图模式后还要继续挂着。 */
+           见 `Ctx::long_capped` 的注释）。所以它退出长截图模式后还要继续挂着。
+           上限 5000px 两轴共用（AM-0029），这句对横向同样成立。 */
         if self.long_capped {
             return format!("已到 {LONG_MAX_H}px 上限：长截图结束，可保存 / 复制 / 贴图");
         }
-        let h = self.long_shot.as_ref().map(|l| l.h).unwrap_or(0);
-        if h > 0 {
-            format!("长截图中：滚动鼠标滚轮继续 · Esc 结束 · 已拼 {h}px")
-        } else {
-            "长截图中：滚动鼠标滚轮继续 · Esc 结束".to_string()
+        /* AM-0029：轴感知 —— 用户必须知道现在往哪个方向拼、Tab 是干什么用的 */
+        match self.long_axis {
+            LongAxis::Vertical => {
+                let d = self.long_shot.as_ref().map(|l| l.h).unwrap_or(0);
+                if d > 0 {
+                    format!("长截图中（纵向）：滚轮向下 · Tab 切横向 · Esc 结束 · 已拼 {d}px")
+                } else {
+                    "长截图中（纵向）：滚轮向下 · Tab 切横向 · Esc 结束".to_string()
+                }
+            }
+            LongAxis::Horizontal => {
+                let d = self.long_shot.as_ref().map(|l| l.w).unwrap_or(0);
+                if d > 0 {
+                    format!("长截图中（横向）：Shift+滚轮向右 · Tab 切纵向 · Esc 结束 · 已拼 {d}px")
+                } else {
+                    "长截图中（横向）：Shift+滚轮向右 · Tab 切纵向 · Esc 结束".to_string()
+                }
+            }
         }
     }
 
@@ -13908,7 +14004,9 @@ impl Ctx {
             || (self.save_open && self.save[2] > 0 && inside(self.save, x, y))
             /* AM-0016：已选指示（关面板后的角标）—— 它是文字，放大镜盖上去就读不了了。
                未选时 `save_badge` 是全 0（宽 0），这一项自然为假 → 与现状一致。 */
-            || (self.save_badge[2] > 0 && inside(self.save_badge, x, y))
+            || (self.save_badge[2] > 0
+                && !matches!(self.mouse, Some((mx, my)) if inside(self.save_badge, mx, my))
+                && inside(self.save_badge, x, y))
     }
 
     /// 放大镜面板矩形；None = 这一帧不显示。
@@ -15754,6 +15852,203 @@ fn long_tail_equal(cur: &[u8], cur_h: i32, frame: &[u8], fh: i32, w: i32) -> boo
     cur[off..off + tail] == frame[..tail]
 }
 
+/* ---------------- AM-0029：横向（列向）拼接的纯函数 ----------------
+
+   纵向那套按"行"比对；横向把**列**当行用 —— 签名 / 重叠 / 追加 / 差分各出一支
+   `_h` / `col_*` 版本。**纵向的函数一个字不改**（那是真机跑过的代码），横向只在
+   `long_accept_frame_ex` 的轴分支里被调到。像素布局仍是行主 RGBA：
+   `col_sig` 按列采样，`long_append_h` 逐行把新列拼到右侧（整缓冲重排一次，
+   5000px 上限下是一次几十 MB 级的搬运，40ms 一拍可承受）。 */
+
+/// 一**列**像素的容差签名：与 `row_sig` 同一套 8 段 × R 通道均值口径，
+/// 只是段沿**高度**方向切。`w` 是行宽（用来寻址），`h` 是帧高（分段总数）。
+/// 空段 / 越界与 `row_sig` 同一条收口：宁重复采样也不退化成常量签名。
+fn col_sig(px: &[u8], x: i32, w: i32, h: i32) -> u64 {
+    if w <= 0 || h <= 0 || x < 0 || x >= w {
+        return 0;
+    }
+    let stride = (w as usize) * 4;
+    let mut sig: u64 = 0;
+    for i in 0..ROW_SIG_SEG {
+        let y0 = ((i * h) / ROW_SIG_SEG).min(h - 1);
+        let y1 = (((i + 1) * h) / ROW_SIG_SEG).max(y0 + 1).min(h);
+        let mut sum: u32 = 0;
+        for y in y0..y1 {
+            let off = (y as usize) * stride + (x as usize) * 4;
+            if off + 4 > px.len() {
+                return 0;
+            }
+            sum += u32::from(px[off]);
+        }
+        let avg = sum / (y1 - y0) as u32;
+        sig |= u64::from(avg.min(255)) << ((i as u32) * 8);
+    }
+    sig
+}
+
+/// `stack_overlap_ex` 的**横向版**：把"行"换成"列"，步骤①~⑤逐条对应；
+/// 候选收集直接复用 `overlap_candidates`（它只吃签名数组，轴无关）。
+/// `h` 是两边共同的帧高（取样矩形定死：宽变高不变）。
+fn stack_overlap_ex_h(
+    prev: &[u8],
+    prev_w: i32,
+    new: &[u8],
+    new_w: i32,
+    h: i32,
+    expected: Option<i32>,
+) -> Option<(i32, usize)> {
+    if prev_w <= 0 || new_w <= 0 || h <= 0 {
+        return None;
+    }
+    if prev.len() < (h as usize) * (prev_w as usize) * 4
+        || new.len() < (h as usize) * (new_w as usize) * 4
+    {
+        return None;
+    }
+    let max_k = prev_w.min(new_w);
+    let lo = LONG_MIN_OVERLAP_ROWS.min(new_w / 2).max(1);
+    if max_k < lo {
+        return None;
+    }
+    let ph_base = prev_w - max_k;
+    let nh: Vec<u64> = (0..max_k).map(|x| col_sig(new, x, new_w, h)).collect();
+    let ph: Vec<u64> = (ph_base..prev_w).map(|x| col_sig(prev, x, prev_w, h)).collect();
+    /* ① 整帧没动：与纵向同一条前置判（理由见 `stack_overlap_ex` 的 ①）。 */
+    if new_w <= prev_w {
+        let identical = (0..new_w).all(|d| row_sig_close(nh[d as usize], ph[d as usize]));
+        if identical {
+            return Some((new_w, 0));
+        }
+    }
+    let cands = overlap_candidates(prev_w, &nh, &ph, ph_base, lo, max_k, LONG_OVERLAP_CAP);
+    if cands.is_empty() {
+        return None;
+    }
+    let n_cands = cands.len();
+    /* ③ 软过滤 + ④ 取步进最接近期望值的（与纵向同口径） */
+    let in_range = |k: i32| {
+        let step = new_w - k;
+        step >= LONG_MIN_STEP_ROWS && step <= LONG_MAX_STEP_ROWS
+    };
+    let mut pool: Vec<i32> = cands.iter().copied().filter(|&k| in_range(k)).collect();
+    if pool.is_empty() {
+        pool = cands.clone();
+    }
+    let want = expected.unwrap_or(LONG_DEFAULT_STEP_ROWS);
+    pool.sort_by_key(|&k| ((new_w - k - want).abs(), -k));
+    /* ⑤ 像素级复核：签名数组先筛，回到原始像素按列重算再比一遍 */
+    for &k in pool.iter().take(4) {
+        let bad = (0..k)
+            .filter(|&d| {
+                !row_sig_close(
+                    col_sig(new, d, new_w, h),
+                    col_sig(prev, prev_w - k + d, prev_w, h),
+                )
+            })
+            .count();
+        let allowed = if k * 2 > new_w { k as usize / 10 } else { 0 };
+        if bad <= allowed {
+            return Some((k, n_cands));
+        }
+    }
+    None
+}
+
+/// `long_append` 的**横向版**：把 `new` 的第 `k..` **列**追加到长图右侧。
+///
+/// 行主布局下"加列"必须逐行重排（每行 = 旧行整段 + 新帧该行的 `k..` 段）——
+/// 纵向那支 `extend_from_slice` 的零拷贝在这里没有等价物，代价是一次整缓冲搬运。
+/// 上限换 `LONG_MAX_W`（owner：5000px 两轴共用）；帧高必须与长图高相等
+/// （取样矩形定死，调用方已兜）。
+fn long_append_h(cur: LongShot, frame: &[u8], frame_w: i32, k: i32) -> Result<LongShot, LongShot> {
+    let h = cur.h;
+    let old_w = cur.w;
+    let add = frame_w - k;
+    let old_stride = (old_w as usize) * 4;
+    let new_stride = (frame_w as usize) * 4;
+    if add <= 0
+        || h <= 0
+        || frame_w <= 0
+        || old_w + add > LONG_MAX_W
+        || frame.len() < (h as usize) * new_stride
+    {
+        return Err(cur);
+    }
+    let new_w = old_w + add;
+    let mut px = Vec::with_capacity((new_w as usize) * (h as usize) * 4);
+    let old_px = cur.px;
+    for y in 0..h as usize {
+        let o = y * old_stride;
+        px.extend_from_slice(&old_px[o..o + old_stride]);
+        let s = y * new_stride + (k as usize) * 4;
+        px.extend_from_slice(&frame[s..s + (add as usize) * 4]);
+    }
+    Ok(LongShot { px, w: new_w, h })
+}
+
+/// `long_tail_equal` 的**横向版**（诊断用）：帧的 `fw` **列**与长图**尾部** `fw` 列
+/// 是否逐字节相同。行主布局下没有列连续性可用，按行切片比对。
+fn long_tail_equal_h(cur: &[u8], cur_w: i32, frame: &[u8], fw: i32, h: i32) -> bool {
+    if cur_w <= 0 || fw <= 0 || h <= 0 || fw > cur_w {
+        return false;
+    }
+    let cur_stride = (cur_w as usize) * 4;
+    let fw_stride = (fw as usize) * 4;
+    if cur.len() < (h as usize) * cur_stride || frame.len() < (h as usize) * fw_stride {
+        return false;
+    }
+    let off = ((cur_w - fw) as usize) * 4;
+    for y in 0..h as usize {
+        let co = y * cur_stride + off;
+        let fo = y * fw_stride;
+        if cur[co..co + fw_stride] != frame[fo..fo + fw_stride] {
+            return false;
+        }
+    }
+    true
+}
+
+/// `long_row_diffs` 的**横向版**：9 个等分**列**上按列比，一列里 ≥ thr 个像素
+/// 差了就算这列"变了"。回答的还是同一个问题："这一拍和上一拍有没有真的变"。
+fn long_col_diffs(a: &[u8], b: &[u8], w: i32, h: i32) -> i32 {
+    if w <= 0 || h <= 0 {
+        return i32::MAX;
+    }
+    let stride = (w as usize) * 4;
+    if a.len() < (h as usize) * stride || b.len() < (h as usize) * stride {
+        return i32::MAX;
+    }
+    let thr = (h / 64).max(8);
+    let mut changed = 0;
+    /* 9 个等分采样点，去重（与 `long_row_diffs` 同一套口径） */
+    let mut xs = [0i32; 9];
+    let mut n = 0;
+    for i in 0..9i32 {
+        let x = (i * (w - 1)) / 8;
+        if x >= 0 && x < w && !xs[..n].contains(&x) {
+            xs[n] = x;
+            n += 1;
+        }
+    }
+    for &x in &xs[..n] {
+        let o = (x as usize) * 4;
+        let mut diff = 0;
+        for y in 0..h as usize {
+            let q = y * stride + o;
+            if a[q..q + 3] != b[q..q + 3] {
+                diff += 1;
+                if diff >= thr {
+                    break;
+                }
+            }
+        }
+        if diff >= thr {
+            changed += 1;
+        }
+    }
+    changed
+}
+
 /* ---------------- 长截图（owner ⑤） ----------------
 
    **最小可用版的四条边界，先说清楚**（做不到的不假装做到）：
@@ -15795,6 +16090,8 @@ impl Ctx {
         /* 新的一场长截图，**步进历史清零**：上一场那个"一格走了多少行"是别的
            选区、可能还是别的窗口的，留着会拿错先验去卡这一场的第一滚。 */
         self.long_step = None;
+        /* AM-0029：新的一场从**纵向**开始（上一场切过横向的不许带过来） */
+        self.long_axis = LongAxis::Vertical;
         self.long_on = true;
         /* 新的一场：上一场撞过上限的那句提示不许带过来 */
         self.long_capped = false;
@@ -15820,7 +16117,7 @@ impl Ctx {
         /* 提示里**不再**说"会闪一下"（0.6.12 那句是承认闪烁，owner 不接受）。
            0.6.17 起滚的是**用户自己的滚轮**：覆盖层把鼠标整块让给底下窗口
            （`WS_EX_TRANSPARENT`），框里露的是真页面（洞），没有任何遮挡与跳变。 */
-        self.show_notice("长截图中：用滚轮向下滚，框里就是真页面，Esc 结束".into());
+        self.show_notice("长截图中：滚轮向下滚，框里就是真页面；Tab 切横向；Esc 结束".into());
         /* **最后一步**才起手动滚动层：上面任何一条 early return 都不该让鼠标穿透 */
         self.long_live_start();
     }
@@ -15851,6 +16148,32 @@ impl Ctx {
         /* 光标还回去：注入期间它被搬到过选区中心，不还的话用户退出后鼠标在屏幕中间 */
         self.long_cursor_restore();
         self.show_notice("长截图结束：可以复制 / 保存 / 贴图".into());
+    }
+
+    /// **Tab 切轴**（AM-0029）：纵向 ↔ 横向，其余一切不动。
+    ///
+    /// 为什么切轴要"重置为当前单帧"：长图的累计是按**行**组织的，纵向拼了 N 行之后
+    /// 直接当横向的基准，列匹配对上的是一堆错位的行 —— 干脆把基准回退到"冻结帧上
+    /// 现在的样子"（`base` 里 `long_rect` 那块），两个轴都从干净的单帧重新拼。
+    /// 步进先验 / 回声计数 / 上一拍帧同理，全部清零（与 `enter_long` 同一套纪律）。
+    fn toggle_long_axis(&mut self) {
+        if !self.long_on {
+            return;
+        }
+        self.long_axis = self.long_axis.toggle();
+        let rect = self.long_rect;
+        if let Some((px, w, h)) = crop_bgra_to_rgba(&self.base, self.w, self.h, rect) {
+            self.long_shot = Some(LongShot { px, w, h });
+        }
+        self.long_step = None;
+        self.long_echo_n = 0;
+        self.long_live_prev = None;
+        self.long_miss = 0;
+        self.show_notice(match self.long_axis {
+            LongAxis::Horizontal => "已切横向：向右滚，Tab 切回纵向".into(),
+            LongAxis::Vertical => "已切纵向：向下滚，Tab 切横向".into(),
+        });
+        self.render();
     }
 
     /// 把进入长截图前那个光标位置还回去（`exit_long` / `drop_long` 一共用）。
@@ -16031,7 +16354,14 @@ impl Ctx {
            就是 20MB/s 的白拷，而这里只需要"上一张"活到比较结束。 */
         let prev = std::mem::replace(&mut self.long_live_prev, Some(frame));
         if let Some(p) = prev.as_ref() {
-            if long_row_diffs(p, self.long_live_prev.as_ref().expect("刚放进去"), fw, fh) == 0 {
+            /* AM-0029：轴感知的"变了没有"——纵向比行、横向比列 */
+            let prev_now = self.long_live_prev.as_ref().expect("刚放进去");
+            let moved = if self.long_axis == LongAxis::Vertical {
+                long_row_diffs(p, prev_now, fw, fh)
+            } else {
+                long_col_diffs(p, prev_now, fw, fh)
+            };
+            if moved == 0 {
                 return;
             }
         } else {
@@ -16226,6 +16556,13 @@ impl Ctx {
     ///    0.6.15 口径），**失败路径一律 `long_hole_close()`** —— 画面绝不能留在
     ///    透明洞上，用户得看见"这一滚没成"之后框里还是那张图。
     fn long_scroll(&mut self, ticks: i32) -> bool {
+        /* AM-0029：横向场不吃纵向滚轮（这条注入兜底只认纵向）。手滚（B 方案）才是
+           横向的主路径：用户直接向右滚。抓到的纵向回声硬拼只会把列对齐搅乱 ——
+           明说一句，不拼。 */
+        if self.long_axis == LongAxis::Horizontal {
+            self.show_notice("横向长截图请向右滚：这一记纵向滚轮不拼".into());
+            return true;
+        }
         if ticks > 0 {
             self.show_notice("长截图只能往下拼：请向下滚动".into());
             return true;
@@ -16309,6 +16646,14 @@ impl Ctx {
             return false;
         };
         let cur_w = cur.w;
+        /* AM-0029：横向场从帧长反推帧宽（帧尺寸恒等于取样矩形，调用方已兜）。
+           `fh` 仍是帧高、本函数签名不动 —— 既有单测调用点一个都不用改。 */
+        let horiz = self.long_axis == LongAxis::Horizontal;
+        let frame_w = if horiz && fh > 0 && frame.len() % (fh as usize * 4) == 0 {
+            (frame.len() / (fh as usize * 4)) as i32
+        } else {
+            cur_w
+        };
         /* ★ 诊断埋点（**只读**，不参与任何判定）：把两条判据的原始结论同时留下。
            ① `same_base` —— `long_grab_changed` 用的那把尺子（帧 vs `base` 取样矩形）；
            ② `same_tail` —— `long_append` 拿到 `add == 0` 所依赖的那件事（帧 vs 长图尾部）。
@@ -16316,11 +16661,20 @@ impl Ctx {
            而按代码这两条必然同时成立 / 同时不成立；只有把两边一起打出来才定得了性。
            **这两个局部量除日志外没有任何读者**，删掉它们不影响行为。 */
         let same_base = self.long_frame_same_as_base(frame, cur_w, fh);
-        let same_tail = long_tail_equal(&cur.px, cur.h, frame, fh, cur_w);
+        let same_tail = if horiz {
+            long_tail_equal_h(&cur.px, cur.w, frame, frame_w, fh)
+        } else {
+            long_tail_equal(&cur.px, cur.h, frame, fh, cur_w)
+        };
         /* 失败路径会把 `cur` 整个移进 `long_shot`，先把日志要用的行数摘出来 */
         let prev_h = cur.h;
-        let Some((k, n_cands)) = stack_overlap_ex(&cur.px, cur.h, frame, fh, cur.w, self.long_step)
-        else {
+        let prev_w = cur.w;
+        let overlap = if horiz {
+            stack_overlap_ex_h(&cur.px, cur.w, frame, frame_w, fh, self.long_step)
+        } else {
+            stack_overlap_ex(&cur.px, cur.h, frame, fh, cur.w, self.long_step)
+        };
+        let Some((k, n_cands)) = overlap else {
             self.long_shot = Some(cur);
             /* `k` / `cands` 在这条路上还没有值（没进候选阶段），一律记 0 */
             self.long_log_accept(fh, prev_h, same_base, same_tail, 0, 0, "nooverlap");
@@ -16334,7 +16688,8 @@ impl Ctx {
         /* **位移上限校验**：一格滚轮的位移远小于一整屏，所以"新增部分占了九成以上
            画面"在物理上不可能。真出现了就说明挑中的是一个极小的对齐点。
            这种时候**不拼**比拼错好：明说一句，`base` 一个字不动。 */
-        if (fh - k) * 10 > fh * 9 {
+        let dim = if horiz { frame_w } else { fh };
+        if (dim - k) * 10 > dim * 9 {
             self.long_shot = Some(cur);
             self.long_log_accept(fh, prev_h, same_base, same_tail, k, n_cands, "step");
             if !quiet {
@@ -16342,7 +16697,12 @@ impl Ctx {
             }
             return false;
         }
-        match long_append(cur, frame, fh, k) {
+        let append_res = if horiz {
+            long_append_h(cur, frame, frame_w, k)
+        } else {
+            long_append(cur, frame, fh, k)
+        };
+        match append_res {
             Ok(ls) => {
                 /* 学到这一滚的位移：下一滚挑对齐点时要靠它把"多解"收敛成一个。
                    **两个前提**（缺一不可）：
@@ -16350,7 +16710,7 @@ impl Ctx {
                       学进去会把期望值带偏（周期内容上会一路错到底）；
                    ② 步进落在 `[MIN, MAX]` —— "退回全部候选"那条路上唯一解也可能是
                       step < 20 的巧合，学它等于把物理上不可能的值当先验。 */
-                let step = fh - k;
+                let step = dim - k;
                 if n_cands == 1 && step >= LONG_MIN_STEP_ROWS && step <= LONG_MAX_STEP_ROWS {
                     self.long_step = Some(step);
                 }
@@ -16367,7 +16727,7 @@ impl Ctx {
                    ② 一旦洞被 `long_hole_close()` 收掉（失败路径 / 结束），
                       `render()` 从 `base` 重画出来的就是**这一帧** ——
                       框里不会退回那张更旧的冻结图。 */
-                self.long_write_base(frame, cur_w, fh);
+                self.long_write_base(frame, if horiz { frame_w } else { cur_w }, fh);
                 self.long_log_accept(fh, prev_h, same_base, same_tail, k, n_cands, "ok");
                 /* **重绘限流**（只在手动滚动那一支）：洞里显示的是底下窗口的
                    实时画面，我们这边唯一要跟着变的只有提示条上那句「已拼 Npx」。
@@ -16401,10 +16761,15 @@ impl Ctx {
                    ⚠️ 这里的"相同"是**容差**口径（`ROW_SIG_TOL`），不是逐字节；
                    日志里的 `same_tail`（`long_tail_equal`）仍然是逐字节的，两者可以为
                    `identical` + `same_tail=0`。 */
-                let add = fh - k;
+                let add = if horiz { frame_w - k } else { fh - k };
+                let (prev_dim, cap) = if horiz {
+                    (prev_w, LONG_MAX_W)
+                } else {
+                    (prev_h, LONG_MAX_H)
+                };
                 let why = if add <= 0 {
                     "identical"
-                } else if prev_h + add > LONG_MAX_H {
+                } else if prev_dim + add > cap {
                     "maxh"
                 } else {
                     "append"
@@ -16427,7 +16792,7 @@ impl Ctx {
                         /* 走 `long_log_pending` 而不是直接写盘：这里在 CTX 锁里，
                            项目纪律是**持锁不做 I/O**（WM_TIMER 分支出锁后统一落盘）。 */
                         self.long_log_pending
-                            .push(format!("[long] maxh exit h={prev_h} cap={LONG_MAX_H}"));
+                            .push(format!("[long] maxh exit h={prev_dim} cap={cap}"));
                         /* ★ 到顶就**收工**（owner：「到最长高度了就会提示用户，并且停止滚动」）：
                            `exit_long` 撤钩子 / 撤穿透 / 填洞 / 还光标，**长图原样留着**，
                            用户接着保存 / 复制 / 贴图。提示必须放在它**之后** ——
@@ -16445,7 +16810,7 @@ impl Ctx {
                         }
                         self.long_cursor_restore();
                         self.notice = Some((
-                            format!("已到 {LONG_MAX_H}px 上限：长截图结束，可保存 / 复制 / 贴图"),
+                            format!("已到 {cap}px 上限：长截图结束，可保存 / 复制 / 贴图"),
                             std::time::Instant::now(),
                         ));
                         self.notice_at = None;
@@ -17719,7 +18084,10 @@ unsafe fn on_mouse(down: bool, x: i32, y: i32) {
         }
         /* ⓪-b AM-0016：已选指示（关面板后的角标）同样**吃掉点击** ——
            它可能压在选区角上的把手上，不吞的话"想看一眼角标"会变成拉把手（AC-6）。 */
-        if c.save_badge[2] > 0 && inside(c.save_badge, x, y) {
+        if c.save_badge[2] > 0
+            && !matches!(c.mouse, Some((mx, my)) if inside(c.save_badge, mx, my))
+            && inside(c.save_badge, x, y)
+        {
             return;
         }
         /* R4：选中元素的两个浮层按钮（旋转 / 删除）**优先于点画布** ——
@@ -19039,7 +19407,14 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                        「哪些快捷键比如 ctrl+s 没法保存等，都没法使用」—— 那其实是
                        前台被点走、键全部投给了底下窗口；前台问题已由 `mouse_hook` 从根上
                        解决，这里再把"长截图用不到的键"挡掉，语义才干净）。 */
-                    if c.long_on && !ctrl && w as u32 != 0x1B && w as u32 != 0x70 {
+                    /* AM-0029：Tab（0x09）也要放行 —— 长截图里它是"切横 / 纵轴"。
+                       Shift / Ctrl+Tab 在长截图里没有语义，进了 0x09 那档静默吞掉。 */
+                    if c.long_on
+                        && !ctrl
+                        && w as u32 != 0x1B
+                        && w as u32 != 0x70
+                        && w as u32 != 0x09
+                    {
                         return 0;
                     }
                     match w as u32 {
@@ -19215,6 +19590,15 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                            拼接方向挪到 **Shift+Tab** —— 它原来就占着 Tab，
                            直接抢走会让老用户"按 Tab 拼图"变成"切检测"，所以保留一条退路，
                            并且在面板上把键帽写成 `Shift+Tab`（坑 #46：面板与实现必须成对）。 */
+                        /* AM-0029：长截图里 **裸 Tab 切轴**（纵向 ↔ 横向，owner 2026-12-17：
+                           「在长截图时，可以tab切换为水平/垂直滚动」）。门禁已把 Tab 放行；
+                           Shift / Ctrl+Tab 在长截图里**静默吞掉** —— 切检测 / 切拼接方向
+                           都是结束后才有的功能，长截图里按了只会让人以为键坏了。 */
+                        0x09 if c.long_on => {
+                            if !shift && !ctrl {
+                                c.toggle_long_axis();
+                            }
+                        }
                         0x09 if shift => {
                             if c.areas.len() > 1 {
                                 c.stack_dir = c.stack_dir.toggle();
@@ -19956,6 +20340,7 @@ pub fn run(
                 long_on: false,
                 long_rect: [0; 4],
                 long_step: None,
+                long_axis: LongAxis::Vertical,
                 long_hint: [0; 4],
                 /* 开局没有洞（洞只在 `long_scroll` 里打，见 `long_hole`） */
                 long_hole: None,
@@ -20332,6 +20717,7 @@ mod bar_preview {
             long_on: false,
             long_rect: [0; 4],
             long_step: None,
+            long_axis: LongAxis::Vertical,
             long_hint: [0; 4],
             /* 离屏测试默认"没有洞"（要测打洞的用例自己 `long_hole_open`） */
             long_hole: None,
@@ -27716,6 +28102,134 @@ mod b4_tests {
             assert!(!c.long_accept_frame(&rows(900, 10), 10), "无重叠必须拒绝");
             assert_eq!(c.long_shot.as_ref().unwrap().h, before, "拒绝时不许改长图");
 
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------------- AM-0029：横向长截图（列向拼接） ---------------- */
+
+    /// 列夹具：w×h 帧，第 x 列的 R 值由 x 唯一决定（相邻列差 37 > ROW_SIG_TOL，
+    /// 列与列之间互不"够像"，重叠解才挑得准）。
+    fn cols(w: i32, h: i32) -> Vec<u8> {
+        let stride = (w as usize) * 4;
+        let mut v = vec![0u8; (h as usize) * stride];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let o = y * stride + x * 4;
+                v[o] = ((x as u32 * 37) % 256) as u8;
+                v[o + 3] = 255;
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn b29_h_overlap_matches_columns() {
+        let prev = cols(60, 40);
+        let fresh = cols(40, 40);
+        /* 帧 = prev 的尾部 20 列 + fresh 的尾部 20 列 → 重叠 20、步进 20 */
+        let sp = 60usize * 4;
+        let sf = 40usize * 4;
+        let mut frame = Vec::with_capacity(40usize * 40 * 4);
+        for y in 0..40usize {
+            frame.extend_from_slice(&prev[y * sp + 40 * 4..y * sp + 60 * 4]);
+            frame.extend_from_slice(&fresh[y * sf + 20 * 4..y * sf + 40 * 4]);
+        }
+        let (k, _) = stack_overlap_ex_h(&prev, 60, &frame, 40, 40, None)
+            .expect("列重叠必须挑得出");
+        assert_eq!(k, 20, "重叠 20 列（步进 20）");
+    }
+
+    #[test]
+    fn b29_h_append_adds_columns() {
+        let old = cols(50, 30);
+        let frame = cols(20, 30);
+        let cur = LongShot {
+            px: old.clone(),
+            w: 50,
+            h: 30,
+        };
+        let out = long_append_h(cur, &frame, 20, 0).ok().expect("k=0：20 列全是新的");
+        assert_eq!((out.w, out.h), (70, 30));
+        let stride = 70usize * 4;
+        for y in 0..30usize {
+            let o = y * stride;
+            assert_eq!(&out.px[o..o + 50 * 4], &old[y * 200..y * 200 + 200], "旧列原样");
+            assert_eq!(&out.px[o + 50 * 4..o + 70 * 4], &frame[y * 80..y * 80 + 80], "新列接对");
+        }
+    }
+
+    #[test]
+    fn b29_h_append_respects_width_cap() {
+        let big = LongShot {
+            px: cols(4990, 10),
+            w: 4990,
+            h: 10,
+        };
+        let f20 = cols(20, 10);
+        assert!(
+            long_append_h(big, &f20, 20, 0).is_err(),
+            "4990 + 20 > {LONG_MAX_W}：必须拒"
+        );
+    }
+
+    #[test]
+    fn b29_h_accept_frame_stitches_horizontally() {
+        unsafe {
+            let (mut c, bmp) = wheel_ctx();
+            c.enter_long();
+            c.long_axis = LongAxis::Horizontal;
+            let prev = cols(60, 40);
+            c.long_shot = Some(LongShot {
+                px: prev.clone(),
+                w: 60,
+                h: 40,
+            });
+            c.long_rect = [0, 0, 40, 40];
+            let fresh = cols(40, 40);
+            let sp = 60usize * 4;
+            let sf = 40usize * 4;
+            let mut frame = Vec::with_capacity(40usize * 40 * 4);
+            for y in 0..40usize {
+                frame.extend_from_slice(&prev[y * sp + 40 * 4..y * sp + 60 * 4]);
+                frame.extend_from_slice(&fresh[y * sf + 20 * 4..y * sf + 40 * 4]);
+            }
+            assert!(c.long_accept_frame(&frame, 40), "横向帧必须接上");
+            let ls = c.long_shot.expect("必须还在");
+            assert_eq!((ls.w, ls.h), (80, 40), "40 + (40-20) = 80 列");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    #[test]
+    fn b29_tab_toggle_resets_to_a_single_frame() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            c.base = vec![128u8; (1400 * 900 * 4) as usize];
+            c.long_on = true;
+            c.long_rect = [100, 100, 200, 80];
+            c.long_shot = Some(LongShot {
+                px: vec![7u8; 200 * 80 * 4],
+                w: 200,
+                h: 80,
+            });
+            c.long_step = Some(33);
+            c.long_axis = LongAxis::Vertical;
+            c.toggle_long_axis();
+            assert_eq!(c.long_axis, LongAxis::Horizontal, "纵向 → 横向");
+            assert_eq!(c.long_step, None, "步进先验必须清零");
+            assert_eq!(c.long_live_prev, None, "上一拍帧必须清零");
+            let ls = c.long_shot.clone().expect("切轴必须重置出单帧");
+            assert_eq!((ls.w, ls.h), (200, 80), "基准回到取样矩形这一帧");
+            c.toggle_long_axis();
+            assert_eq!(c.long_axis, LongAxis::Vertical, "再切回纵向");
+            /* 没在长截图里时切轴是空操作 */
+            c.long_on = false;
+            c.long_axis = LongAxis::Horizontal;
+            c.toggle_long_axis();
+            assert_eq!(c.long_axis, LongAxis::Horizontal, "非长截图不切");
             DeleteDC(c.mem);
             DeleteObject(bmp);
         }
@@ -36326,7 +36840,12 @@ mod am0016_save_shelf {
                 );
             }
             /* 已选指示同样夹在窗口里 */
-            let b = save_badge_rect(w, h, 260);
+            let b = save_badge_rect(w, h, 260, 3);
+            let b7 = save_badge_rect(w, h, 260, 7);
+            assert!(
+                b7[0] >= 0 && b7[1] >= 0 && b7[0] + b7[2] <= w && b7[1] + b7[3] <= h,
+                "7 行角标同样越不了界（窗口 {w}x{h}）"
+            );
             assert!(
                 b[0] >= 0 && b[1] >= 0 && b[0] + b[2] <= w && b[1] + b[3] <= h,
                 "已选指示 {b:?} 越界了（窗口 {w}x{h}）"
@@ -36469,6 +36988,71 @@ mod am0016_save_shelf {
             );
             /* 但它**不许**被悄悄删掉：勾选仍是会话态，QA 核 DB 时才看得见"跳过" */
             assert_eq!(session_save_picks(), vec![13]);
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /* ---------------- AM-0029：角标一行一条 + 悬停隐藏 ---------------- */
+
+    #[test]
+    fn b29_badge_lines_one_item_per_line() {
+        let rows = [("group", "JIH"), ("snap", "设计参考")];
+        assert_eq!(
+            save_badge_lines(&rows),
+            vec![
+                "保存到：".to_string(),
+                "分组：JIH".to_string(),
+                "快照：设计参考".to_string(),
+            ],
+            "一个分组 / 快照一行（owner 原话）"
+        );
+        assert!(save_badge_lines(&[]).is_empty(), "未选 → 空表 → 不画");
+    }
+
+    #[test]
+    fn b29_badge_lines_caps_at_six_items() {
+        let rows = [
+            ("group", "g0"),
+            ("group", "g1"),
+            ("group", "g2"),
+            ("group", "g3"),
+            ("group", "g4"),
+            ("group", "g5"),
+            ("group", "g6"),
+            ("group", "g7"),
+        ];
+        let lines = save_badge_lines(&rows);
+        assert_eq!(lines.len(), 7, "标题 + 前 5 项 + 「另 N 项」");
+        assert_eq!(lines[6], "… 另 3 项");
+        let lines6 = save_badge_lines(&rows[..6]);
+        assert_eq!(lines6.len(), 7, "恰好 6 项：标题 + 6 项全列");
+        assert!(!lines6[6].starts_with('…'), "6 项不出省略行");
+    }
+
+    #[test]
+    fn b29_badge_hidden_under_mouse_is_not_ui() {
+        let _g = pick_guard(); /* 勾选是会话级全局，必须持守卫防污染并行测试 */
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            c.targets = targets_fixture();
+            c.save_open = true;
+            c.save_layout();
+            c.save_apply(SaveHit::Item(1));
+            c.save_open = false;
+            c.mouse = None;
+            c.draw_save_badge();
+            assert!(c.save_badge[2] > 0, "前提：勾了东西、角标要画出来");
+            let r = c.save_badge;
+            c.mouse = Some((r[0] + 4, r[1] + 4));
+            c.draw_save_badge();
+            assert!(
+                !c.over_ui(r[0] + 4, r[1] + 4),
+                "悬停中的角标不算 UI（与 hint 同一条口径）"
+            );
+            c.mouse = None;
+            c.draw_save_badge();
+            assert!(c.over_ui(r[0] + 4, r[1] + 4), "鼠标离开后恢复");
             DeleteDC(c.mem);
             DeleteObject(bmp);
         }
