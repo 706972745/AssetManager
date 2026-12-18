@@ -6031,12 +6031,15 @@ html[data-theme="light"] .snip-text {
   border: 1px solid var(--focus-ring);
   background: var(--e1);
   box-shadow: none;
+  /* 与 `.collection-input` 同口径：容器文字 = `--text-3`，图标 `color: inherit`
+     继承之（AM081-539：此前图标写死 `--text-2`，与分组输入行不一致）。 */
+  color: var(--text-3);
 }
 .snap-input-row .nav-icon {
   flex: none;
   display: grid;
   place-items: center;
-  color: var(--text-2);
+  color: inherit;
 }
 .snap-input-row .blink-caret-field {
   flex: 1 1 auto;
