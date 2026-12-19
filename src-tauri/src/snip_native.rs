@@ -4978,13 +4978,17 @@ fn image_place(w: i32, h: i32, cx: i32, cy: i32, area: [i32; 4]) -> [i32; 4] {
    放大镜取样直接读 `Ctx::base`（冻结帧的原始 BGRA），不读 `bits` ——
    后者已经压暗、画过标注，取到的颜色是"用户看到的假颜色"。
 
-   8 倍、184×136 是照 `Snip.tsx` 的 `LOUPE` 口径（184/8=23、136/8=17，
-   都是奇数，光标那一像素正好落在面板正中心，描边框才对得齐）。 */
+   取样窗口 13×9 源像素、每源像素 96dpi 下放大 14px：**0.8.1 min3**（owner
+   「中间显示的取色范围展示不好看，再改改」）把旧的 23×17 × 8 倍（满屏网格线像坐标纸）
+   换成少而大 + 圆角取色区 + 极淡十字参考线 + 中心格圆角标记。
+   13×9 都是奇数 → 光标下那一源像素（中心格 (6,4)）严格落在网格正中。 */
 
-const LOUPE_ZOOM: i32 = 8;
-/// 放大镜显示区（取样 23×17 个源像素）—— **96dpi 基准值**，实物按 `k = dpi/96` 缩放
-const LOUPE_W: i32 = 184;
-const LOUPE_H: i32 = 136;
+/// 每个源像素在 96dpi 下的放大边长（基准值；实物 = `loupe_sc(LOUPE_CELL, k)`）
+const LOUPE_CELL: i32 = 14;
+/// 取样窗口的**源像素个数**：13×9（奇数 × 奇数 → 中心格严格居中）。
+/// 96dpi 网格 182×126；125% 下 cell 18 → 234×162。
+const LOUPE_SW: i32 = 13;
+const LOUPE_SH: i32 = 9;
 /// 面板内距（放大镜不能顶到圆角上）。0.8.1 第二次极简：6 → **10**（留白）
 const LOUPE_PAD: i32 = 10;
 /// 放大镜下方：坐标 + 色块/色值。0.8.1：56 → **66**（坐标行与色块行之间留 10px 缝）
@@ -5048,14 +5052,17 @@ fn loupe_font_px(px: i32, dpi: u32) -> i32 {
 /// 1. **所有长度都从 96dpi 基准值按 `k` 缩放**（与字号同一把尺子，`k`=1 逐值不变）；
 /// 2. **宽由最宽内容行兜底**：`need_w` = 实测的（坐标 / 色块+色值 / 提示）最宽一行，
 ///    面板宽 = `max(网格宽, need_w) + 2*内距` —— 任何 dpr、任何文案长度都不裁字。
-///    取样网格本身（23×17 个源像素、8 倍）不动，只跟着 k 变大。
+///    取样窗口（13×9 源像素，0.8.1 min3 从 23×17 缩来）不动，只跟着 k 放大。
 #[derive(Clone, Copy, Debug)]
 struct LoupeGeo {
     /// 内距
     pad: i32,
-    /// 每个源像素的放大边长（`LOUPE_ZOOM * k`，取整 ≥ 1）
+    /// 每个源像素的放大边长（`LOUPE_CELL * k`，取整 ≥ 1；96dpi = 14）
     cell: i32,
-    /// 取样网格显示区（`23*cell` × `17*cell`；k=1 时就是 184×136）
+    /// 取样窗口的源像素个数（`LOUPE_SW` × `LOUPE_SH`，奇数 × 奇数）
+    sw: i32,
+    sh: i32,
+    /// 取样网格显示区（`sw*cell` × `sh*cell`；96dpi 182×126）
     gw: i32,
     gh: i32,
     /// 面板总宽 / 总高
@@ -5079,18 +5086,21 @@ struct LoupeGeo {
 fn loupe_geo(dpi: u32, need_w: i32) -> LoupeGeo {
     let k = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
     let pad = loupe_sc(LOUPE_PAD, k);
-    let cell = loupe_sc(LOUPE_ZOOM, k);
-    /* 源像素个数不动（23×17，奇数 → 光标那一像素正落在网格中心） */
-    let gw = (LOUPE_W / LOUPE_ZOOM) * cell;
-    let gh = (LOUPE_H / LOUPE_ZOOM) * cell;
+    let cell = loupe_sc(LOUPE_CELL, k);
+    /* 源像素个数不动（13×9，奇数 → 光标那一像素正落在网格中心） */
+    let (sw, sh) = (LOUPE_SW, LOUPE_SH);
+    let gw = sw * cell;
+    let gh = sh * cell;
     let info_h = loupe_sc(LOUPE_INFO_H, k);
     let hint_h = loupe_sc(LOUPE_HINT_H, k);
     LoupeGeo {
         pad,
         cell,
+        sw,
+        sh,
         gw,
         gh,
-        /* ★ 宽度自适应：最宽内容行 + 左右内距（不再靠 184 的巧合） */
+        /* ★ 宽度自适应：最宽内容行 + 左右内距（不再靠旧固定宽度的巧合） */
         pw: gw.max(need_w.max(0)) + pad * 2,
         ph: pad + gh + info_h + hint_h + pad,
         info_h,
@@ -5102,6 +5112,37 @@ fn loupe_geo(dpi: u32, need_w: i32) -> LoupeGeo {
         block: loupe_sc(LOUPE_BLOCK, k),
         gap: loupe_sc(LOUPE_GAP, k),
     }
+}
+
+/// 圆角矩形某一像素行的左右内缩量（`y` = 像素行；与 `Ctx::pfill_round_a` 同一把尺子）。
+///
+/// 抽出来给「取色区圆角裁切」复用：放大像素是逐格 `put` 的，没法整块 `pfill_round`，
+/// 只能按行裁 —— 两处必须是同一条曲线，否则圆角描边和圆角裁切对不上。
+fn round_inset(y: i32, y0: i32, y1: i32, r: i32) -> i32 {
+    let r = r.min((y1 - y0) / 2).max(0);
+    let rr = r as f32;
+    /* 像素中心到圆心的纵向距离；只有落在上下两个 r 区间里才需要缩进 */
+    let dy = if y < y0 + r {
+        (y0 + r) as f32 - (y as f32 + 0.5)
+    } else if y >= y1 - r {
+        (y as f32 + 0.5) - (y1 - r) as f32
+    } else {
+        0.0
+    };
+    if dy > 0.0 {
+        (rr - (rr * rr - dy * dy).max(0.0).sqrt()).round() as i32
+    } else {
+        0
+    }
+}
+
+/// 中心格（光标下那一源像素）在取样网格内的矩形 `[x0, y0, x1, y1)`（相对网格左上角）。
+///
+/// 奇数 × 奇数窗口 → 中心格左右、上下各留同样多格（`x0 == gw - x1`）。
+fn loupe_center_cell(g: &LoupeGeo) -> [i32; 4] {
+    let x0 = (g.sw / 2) * g.cell;
+    let y0 = (g.sh / 2) * g.cell;
+    [x0, y0, x0 + g.cell, y0 + g.cell]
 }
 
 /// 96dpi 面板宽（= `loupe_geo(96, 0).pw`）。纯函数单测用（生产走 `loupe_panel_w_for`）。
@@ -11211,6 +11252,12 @@ impl Ctx {
                 pts.push((cx + rf * rad.cos(), cy + rf * rad.sin()));
             }
         }
+        /* 0.8.1 min3：**补首尾闭合** —— 原来只画 `windows(2)`，右边那条竖边
+           （最后一点 → 第一点）从来没画过（34% 选中环上不太明显，圆角取色区 /
+           中心标记一用就露馅：框右侧整条缺）。 */
+        if let Some(&first) = pts.first() {
+            pts.push(first);
+        }
         for w in pts.windows(2) {
             self.pline_aa_a(w[0].0, w[0].1, w[1].0, w[1].1, 1.0, c, a);
         }
@@ -11218,21 +11265,8 @@ impl Ctx {
 
     fn pfill_round_a(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, r: i32, c: u32, a: f32) {
         let r = r.min((x1 - x0) / 2).min((y1 - y0) / 2).max(0);
-        let rr = r as f32;
         for y in y0..y1 {
-            /* 像素中心到圆心的纵向距离；只有落在上下两个 r 区间里才需要缩进 */
-            let dy = if y < y0 + r {
-                (y0 + r) as f32 - (y as f32 + 0.5)
-            } else if y >= y1 - r {
-                (y as f32 + 0.5) - (y1 - r) as f32
-            } else {
-                0.0
-            };
-            let inset = if dy > 0.0 {
-                (rr - (rr * rr - dy * dy).max(0.0).sqrt()).round() as i32
-            } else {
-                0
-            };
+            let inset = round_inset(y, y0, y1, r);
             if x1 - inset > x0 + inset {
                 self.pfill_a(x0 + inset, y, x1 - inset, y + 1, c, a);
             }
@@ -14613,9 +14647,9 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
         let (cr, cg, cb) = self.sample_base(mx, my);
         let g = self.loupe_geo_now(mx, my);
 
-        /* 先把 23×17 个源像素抄进临时缓冲：draw 要 &mut self，不能一边借 base 一边 put。 */
-        let sw = LOUPE_W / LOUPE_ZOOM;
-        let sh = LOUPE_H / LOUPE_ZOOM;
+        /* 先把 13×9 个源像素抄进临时缓冲：draw 要 &mut self，不能一边借 base 一边 put。 */
+        let sw = g.sw;
+        let sh = g.sh;
         let sx0 = mx - sw / 2;
         let sy0 = my - sh / 2;
         let mut tile = Vec::with_capacity((sw * sh * 4) as usize);
@@ -14631,54 +14665,63 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
         let gx = px + g.pad;
         let gy = py + g.pad;
         let cell = g.cell.max(1);
+        /* 取色区外形：四角圆角（约 1/3 格：96dpi 4px / 125% 6px），放大像素只落在圆角内 */
+        let rad = (cell / 3).max(2).min(g.gw / 2).min(g.gh / 2);
         for yy in 0..g.gh {
             let row = (yy / cell) as usize * sw as usize;
-            for xx in 0..g.gw {
+            let inset = round_inset(gy + yy, gy, gy + g.gh, rad);
+            for xx in inset..(g.gw - inset) {
                 let o = (row + (xx / cell) as usize) * 4;
                 self.put(gx + xx, gy + yy, tile[o], tile[o + 1], tile[o + 2], 1.0);
             }
         }
-        /* 像素网格：每 `cell`（96dpi 下 8px）一条极淡的线。没有它放大后看着像一张
-           模糊的图，用户分不清"取的是不是这一个像素"。 */
-        for i in 1..sw {
-            self.pline_a(
-                gx + i * cell,
-                gy,
-                gx + i * cell,
-                gy + g.gh - 1,
-                1,
-                0x000000,
-                0.10,
-            );
+        /* ★ 0.8.1 min3：**不再画满屏逐格网格线**（23×17 条线像坐标纸，owner「不好看」）。
+           只留一条穿过中心格中心的极淡十字参考线（`pal.text2` 32% 叠加，深浅底都不突兀），
+           两端停在中心标记外缘、不压标记。 */
+        let cc = loupe_center_cell(&g);
+        let (bx0, by0, bx1, by1) = (gx + cc[0], gy + cc[1], gx + cc[2], gy + cc[3]);
+        /* 中心标记：格缘外 `mark` px 环 + 格内 1px 环；十字线在它外面再空 `gap` px */
+        let mark = 2;
+        let gap = (cell / 6).max(2);
+        let (cxm, cym) = ((bx0 + bx1) / 2, (by0 + by1) / 2);
+        for (dx0, dy0, dx1, dy1) in [
+            (cxm, gy, cxm, by0 - mark - gap),
+            (cxm, by1 + mark + gap, cxm, gy + g.gh - 1),
+            (gx, cym, bx0 - mark - gap, cym),
+            (bx1 + mark + gap, cym, gx + g.gw - 1, cym),
+        ] {
+            if dx1 >= dx0 && dy1 >= dy0 {
+                self.pline_a(dx0, dy0, dx1, dy1, 1, self.pal.text2, 0.32);
+            }
         }
-        for j in 1..sh {
-            self.pline_a(
-                gx,
-                gy + j * cell,
-                gx + g.gw - 1,
-                gy + j * cell,
-                1,
-                0x000000,
-                0.10,
-            );
-        }
-        self.pframe(gx - 1, gy - 1, gx + g.gw, gy + g.gh, 1, self.pal.edge);
-
-        /* 中心像素描边：白色外框 + 黑色内框，中心那一像素本身要露出来（`cell`×`cell`）。
-           参考 `Snip.tsx` 的 9px 取样框，但那里是白色实心，会盖住取到的颜色。
-           `half = cell/2 + 1`：96dpi（cell=8）下就是原来的 ±5 / ±4。 */
-        let ccx = gx + g.gw / 2;
-        let ccy = gy + g.gh / 2;
-        let half = cell / 2 + 1;
-        self.pframe(ccx - half, ccy - half, ccx + half, ccy + half, 1, 0xFFFFFF);
-        self.pframe(
-            ccx - half + 1,
-            ccy - half + 1,
-            ccx + half - 1,
-            ccy + half - 1,
-            1,
-            0x000000,
+        /* 取色区圆角描边：1px `pal.edge`（抗锯齿圆角与上面的裁切同一条曲线） */
+        self.pstroke_round_a(
+            gx - 1,
+            gy - 1,
+            gx + g.gw + 1,
+            gy + g.gh + 1,
+            rad + 1,
+            self.pal.edge,
+            1.0,
         );
+
+        /* 中心像素标记（0.8.1 min3）：不再是直角方框套方框 ——
+           中心格**外面 `mark` px 圆角环（`pal.bg`）+ 格缘 1px 内环（`pal.icon`）**，
+           随主题自适应；中心格本身照旧露出来（内环只压住格缘 1px）。
+           圆角半径 `mr`：96dpi 2px / 125% 3px（跟单格边长走）。 */
+        let mr = (cell / 6).max(2);
+        for d in (1..=mark).rev() {
+            self.pstroke_round_a(
+                bx0 - d,
+                by0 - d,
+                bx1 + d,
+                by1 + d,
+                mr + d,
+                self.pal.bg,
+                1.0,
+            );
+        }
+        self.pstroke_round_a(bx0, by0, bx1, by1, mr, self.pal.icon, 1.0);
 
         /* 信息区：坐标 / 色块 + 色值 / 提示（三段各有自己的顶与高，见 `LoupeGeo`） */
         let iy = gy + g.gh;
@@ -27380,26 +27423,26 @@ mod pick_tests {
     fn loupe_geometry_scales_with_dpi() {
         let g96 = loupe_geo(96, 0);
         assert_eq!(
-            (g96.pad, g96.cell, g96.gw, g96.gh),
-            (10, 8, 184, 136),
-            "96dpi 基准：内距 10 / 每源像素 8 / 网格 184×136"
+            (g96.pad, g96.cell, g96.sw, g96.sh, g96.gw, g96.gh),
+            (10, 14, 13, 9, 182, 126),
+            "96dpi 基准（min3）：内距 10 / 每源像素 14 / 13×9 格 / 网格 182×126"
         );
         assert_eq!(
             (g96.pw, g96.ph),
-            (204, 250),
-            "面板 196×218 → 204×250（留白加宽加高；网格本体仍在）"
+            (202, 240),
+            "面板 = 网格 182×126 + 内距 10×2 + 信息区 66 + 提示区 28 → 202×240"
         );
-        assert_eq!((loupe_panel_w(), loupe_panel_h()), (204, 250));
-        assert_eq!((loupe_panel_w_for(96, 0), loupe_panel_h_for(96)), (204, 250));
-        /* 125%（dpi=120）：每个源像素 8 → 10、网格 230×170，整块按 k 长大 */
+        assert_eq!((loupe_panel_w(), loupe_panel_h()), (202, 240));
+        assert_eq!((loupe_panel_w_for(96, 0), loupe_panel_h_for(96)), (202, 240));
+        /* 125%（dpi=120）：源像素 14 → 18、13×9 格 → 网格 234×162，整块按 k 长大 */
         let g120 = loupe_geo(120, 0);
-        assert_eq!((g120.cell, g120.gw, g120.gh), (10, 230, 170), "125% 下网格按 k 缩放");
+        assert_eq!((g120.cell, g120.gw, g120.gh), (18, 234, 162), "125% 下网格按 k 缩放");
         assert_eq!(
             (g120.pad, g120.info_h, g120.hint_h),
             (13, 83, 35),
             "内距 / 段高同步缩放"
         );
-        assert_eq!((g120.pw, g120.ph), (256, 314), "125% 整块：256×314");
+        assert_eq!((g120.pw, g120.ph), (260, 306), "125% 整块：260×306");
         assert!(
             g120.pw > g96.pw && g120.ph > g96.ph,
             "高 dpi 必须更大 —— 留在 96dpi 的格子里就是这次裁字的根因"
@@ -27432,8 +27475,8 @@ mod pick_tests {
             let need96 = c.loupe_need_w(mx, my, 96);
             let g96 = loupe_geo(96, need96);
             assert!(
-                g96.pw >= 204,
-                "自适应只许加宽、不许比基准 204 窄：{}",
+                g96.pw >= 202,
+                "自适应只许加宽、不许比基准 202 窄：{}",
                 g96.pw
             );
             assert_eq!(
@@ -27517,6 +27560,64 @@ mod pick_tests {
                 "光标 ({cx},{cy}) 处 125% 面板出屏：{r:?}"
             );
         }
+    }
+
+    /// **取色范围展示（0.8.1 min3）**：取样窗口奇数 × 奇数（中心格严格居中），
+    /// 网格宽高 = 源像素数 × 单格边长；96 / 125 / 150% 三档都钉住。
+    #[test]
+    fn loupe_sample_window_is_odd_and_centered() {
+        assert_eq!(
+            (LOUPE_SW, LOUPE_SH),
+            (13, 9),
+            "13×9 源像素（少而大：格从 8px 放大到 14px）"
+        );
+        assert!(
+            LOUPE_SW % 2 == 1 && LOUPE_SH % 2 == 1,
+            "奇数 × 奇数才能让光标下那一像素严格居中"
+        );
+        assert_eq!(
+            (LOUPE_SW / 2, LOUPE_SH / 2),
+            (6, 4),
+            "光标下那一像素 = 中心格索引 (6,4)"
+        );
+        for (dpi, cell, gw, gh) in [
+            (96u32, 14, 182, 126),
+            (120, 18, 234, 162),
+            (144, 21, 273, 189),
+        ] {
+            let g = loupe_geo(dpi, 0);
+            assert_eq!(
+                (g.sw, g.sh),
+                (LOUPE_SW, LOUPE_SH),
+                "dpi={dpi}：取样窗口不随 dpi 改"
+            );
+            assert_eq!(
+                (g.cell, g.gw, g.gh),
+                (cell, gw, gh),
+                "dpi={dpi}：网格 = 源像素 × 单格（cell={cell}）"
+            );
+            assert_eq!(
+                (g.gw, g.gh),
+                (g.sw * g.cell, g.sh * g.cell),
+                "dpi={dpi}：网格宽高 = 源像素数 × 单格边长"
+            );
+            let c = loupe_center_cell(&g);
+            assert_eq!(
+                (c[2] - c[0], c[3] - c[1]),
+                (cell, cell),
+                "dpi={dpi}：中心格正好 1 格大小"
+            );
+            assert_eq!(c[0], g.gw - c[2], "dpi={dpi}：中心格左右等距");
+            assert_eq!(c[1], g.gh - c[3], "dpi={dpi}：中心格上下等距");
+        }
+        /* 圆角裁切与圆角描边共用同一条曲线：中间行不缩、贴边行要缩 */
+        assert_eq!(round_inset(10, 0, 20, 4), 0, "中间行不缩");
+        assert!(round_inset(0, 0, 20, 4) > 0, "贴顶行必须缩（圆角）");
+        assert_eq!(
+            round_inset(0, 0, 20, 4),
+            round_inset(19, 0, 20, 4),
+            "上下圆角对称（同一条曲线）"
+        );
     }
 
     /// 底部提示那句：T1 的「并退出」与 Shift 说明都还在（**字面一个字没删**）。
