@@ -1083,13 +1083,14 @@ const SAVE_MAX_ROWS: usize = 8;
 /// 空态提示那一行的高
 const SAVE_EMPTY_H: i32 = 30;
 /// 已选指示（关面板后的角标）每一行的高（AM-0029：标题 + 每个分组 / 快照一行）
-const SAVE_BADGE_LINE_H: i32 = 18;
+/// 0.8.1 减法极简：18→20（行距放一档，与快捷键面板/提示条的新节奏对齐）
+const SAVE_BADGE_LINE_H: i32 = 20;
 /// 已选指示的上下内距
-const SAVE_BADGE_VPAD: i32 = 6;
+const SAVE_BADGE_VPAD: i32 = 8;
 /// 角标最多列几个条目：超出只列前 5 项 +「… 另 N 项」（AM-0029）
 const SAVE_BADGE_MAX_ITEMS: usize = 6;
 /// 已选指示的左右内距
-const SAVE_BADGE_PAD: i32 = 10;
+const SAVE_BADGE_PAD: i32 = 12;
 /// 已选指示离窗口边的距离（**比选区把手的 9px 大**：压在角上时也不会盖住把手）
 const SAVE_BADGE_M: i32 = 10;
 
@@ -3266,6 +3267,9 @@ struct Ctx {
     /// 快捷键面板这一帧是不是被"鼠标压在上面"收起来了（`over_ui` 要跟着一起失效，
     /// 否则面板看不见却还在吃点击 —— 那比挡内容更糟）。
     keys_hidden: bool,
+    /// 快捷键面板是否已展开（0.8.1 减法极简）：`false` = 只画核心 6 行（默认），
+    /// `true` = 画全部 15 行。`?` 键（`toggle_keys_panel`）切换，新选区 / 新会话复位。
+    keys_expanded: bool,
     ops: Vec<Op>,
     redo: Vec<Op>,
     tool: Tool,
@@ -4978,18 +4982,24 @@ fn image_place(w: i32, h: i32, cx: i32, cy: i32, area: [i32; 4]) -> [i32; 4] {
    都是奇数，光标那一像素正好落在面板正中心，描边框才对得齐）。 */
 
 const LOUPE_ZOOM: i32 = 8;
-/// 放大镜显示区（取样 23×17 个源像素）
+/// 放大镜显示区（取样 23×17 个源像素）—— **96dpi 基准值**，实物按 `k = dpi/96` 缩放
 const LOUPE_W: i32 = 184;
 const LOUPE_H: i32 = 136;
-/// 面板内距（放大镜不能顶到圆角上）
-const LOUPE_PAD: i32 = 6;
-/// 放大镜下方：坐标 + 色块/色值
-const LOUPE_INFO_H: i32 = 56;
-/// 最底部两行提示（按 C / 按 Shift）
-/// 放大镜底部的提示条高度。AM-0004：36（两行 12px）→ **20**（一行），
-/// 面板因此从 196×240 变成 **196×224**。`loupe_panel_h()` 自动跟随，
-/// `pick_tests::loupe_flips_and_stays_on_screen` 一行未改仍绿。
-const LOUPE_HINT_H: i32 = 20;
+/// 面板内距（放大镜不能顶到圆角上）。0.8.1 第二次极简：6 → **10**（留白）
+const LOUPE_PAD: i32 = 10;
+/// 放大镜下方：坐标 + 色块/色值。0.8.1：56 → **66**（坐标行与色块行之间留 10px 缝）
+const LOUPE_INFO_H: i32 = 66;
+/// 信息区里坐标行 / 色块行的偏移与高（相对 `iy`，96dpi 基准；0.8.1 重排）
+const LOUPE_COORD_Y: i32 = 8;
+const LOUPE_COORD_H: i32 = 18;
+const LOUPE_ROW_Y: i32 = 36;
+const LOUPE_ROW_H: i32 = 22;
+/// 色块边长与它到色值的间距（0.8.1：20 → **22**、间距 8）
+const LOUPE_BLOCK: i32 = 22;
+const LOUPE_GAP: i32 = 8;
+/// 放大镜底部的提示条高度。AM-0004：36（两行 12px）→ 20（一行）；
+/// 0.8.1：20 → **28**（一行、文字垂直居中 —— 旧版是贴底的 `hy+1..19`）。
+const LOUPE_HINT_H: i32 = 28;
 /// 面板离屏幕边的硬留白
 const LOUPE_MARGIN: i32 = 4;
 /// 面板与光标的间距（放右下方；贴边时翻到左上方）
@@ -4997,12 +5007,123 @@ const LOUPE_OFFSET: i32 = 18;
 /// 「单击」与「拖动」的分界（物理像素）。手抖几个像素仍然算单击。
 const CLICK_SLOP: i32 = 5;
 
-fn loupe_panel_w() -> i32 {
-    LOUPE_W + LOUPE_PAD * 2
+/// 放大镜底部那句提示（**量宽与落笔读同一个字符串** —— 否则量的是 A 句、
+/// 画的是 B 句，面板照样"以为够宽"地把字裁掉）。
+///
+/// T1（owner 2026-12-11）：`C` 的语义是"复制色值**并结束截图**"，
+/// 「并退出」这三个字必须留着（坑 #46：面板写着只复制、按下去窗口就关了）。
+const LOUPE_HINT: &str = "按 C 复制色值并退出 · Shift 切 RGB/HEX";
+
+/// 把 96dpi 基准长度换成物理像素（`k = dpi/96`）；`k == 1.0` 逐值原样返回。
+fn loupe_sc(base: i32, k: f64) -> i32 {
+    if k == 1.0 {
+        base
+    } else {
+        ((base as f64 * k).round() as i32).max(1)
+    }
 }
 
+/// 与 `Ctx::font_px` 同一把尺子，但 **dpi 是入参**：纯函数，单测能喂 120 验 125% 屏。
+fn loupe_font_px(px: i32, dpi: u32) -> i32 {
+    let k = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+    if k == 1.0 {
+        return px;
+    }
+    let s = (((px.abs() as f64) * k).round() as i32).max(1);
+    if px < 0 {
+        -s
+    } else {
+        s
+    }
+}
+
+/// 放大镜面板的**几何唯一真源**（0.8.1 第二次减法极简）。
+///
+/// 背景：O-25-6 把覆盖层文字按 `dpi/96` 放大（dpr=1.25 时 -12 → 15px），
+/// 但放大镜的宽高 / 内距 / 信息区行偏移还停在 96dpi 的固定物理像素上 ——
+/// 提示串一行 300+px 塞进 184px 的文字右界，`DT_SINGLELINE` 直接裁断
+/// （owner 2026-12-19 截图：「Shift 切 RGB/HEX」只露出「Shift」）。
+///
+/// 两条纪律：
+/// 1. **所有长度都从 96dpi 基准值按 `k` 缩放**（与字号同一把尺子，`k`=1 逐值不变）；
+/// 2. **宽由最宽内容行兜底**：`need_w` = 实测的（坐标 / 色块+色值 / 提示）最宽一行，
+///    面板宽 = `max(网格宽, need_w) + 2*内距` —— 任何 dpr、任何文案长度都不裁字。
+///    取样网格本身（23×17 个源像素、8 倍）不动，只跟着 k 变大。
+#[derive(Clone, Copy, Debug)]
+struct LoupeGeo {
+    /// 内距
+    pad: i32,
+    /// 每个源像素的放大边长（`LOUPE_ZOOM * k`，取整 ≥ 1）
+    cell: i32,
+    /// 取样网格显示区（`23*cell` × `17*cell`；k=1 时就是 184×136）
+    gw: i32,
+    gh: i32,
+    /// 面板总宽 / 总高
+    pw: i32,
+    ph: i32,
+    /// 信息区 / 提示区段高
+    info_h: i32,
+    hint_h: i32,
+    /// 信息区内：坐标行 / 色块行的顶与高
+    coord_y: i32,
+    coord_h: i32,
+    row_y: i32,
+    row_h: i32,
+    /// 色块边长与它到色值的间距
+    block: i32,
+    gap: i32,
+}
+
+/// 按 `dpi` 与最宽内容行宽 `need_w` 算放大镜几何（纯函数）。
+/// 96dpi（离屏测试 / 100% 屏）时所有值就是上面那组基准常量的原值。
+fn loupe_geo(dpi: u32, need_w: i32) -> LoupeGeo {
+    let k = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+    let pad = loupe_sc(LOUPE_PAD, k);
+    let cell = loupe_sc(LOUPE_ZOOM, k);
+    /* 源像素个数不动（23×17，奇数 → 光标那一像素正落在网格中心） */
+    let gw = (LOUPE_W / LOUPE_ZOOM) * cell;
+    let gh = (LOUPE_H / LOUPE_ZOOM) * cell;
+    let info_h = loupe_sc(LOUPE_INFO_H, k);
+    let hint_h = loupe_sc(LOUPE_HINT_H, k);
+    LoupeGeo {
+        pad,
+        cell,
+        gw,
+        gh,
+        /* ★ 宽度自适应：最宽内容行 + 左右内距（不再靠 184 的巧合） */
+        pw: gw.max(need_w.max(0)) + pad * 2,
+        ph: pad + gh + info_h + hint_h + pad,
+        info_h,
+        hint_h,
+        coord_y: loupe_sc(LOUPE_COORD_Y, k),
+        coord_h: loupe_sc(LOUPE_COORD_H, k),
+        row_y: loupe_sc(LOUPE_ROW_Y, k),
+        row_h: loupe_sc(LOUPE_ROW_H, k),
+        block: loupe_sc(LOUPE_BLOCK, k),
+        gap: loupe_sc(LOUPE_GAP, k),
+    }
+}
+
+/// 96dpi 面板宽（= `loupe_geo(96, 0).pw`）。纯函数单测用（生产走 `loupe_panel_w_for`）。
+#[cfg(test)]
+fn loupe_panel_w() -> i32 {
+    loupe_geo(96, 0).pw
+}
+
+/// 96dpi 面板高（= `loupe_geo(96, 0).ph`）。纯函数单测用（生产走 `loupe_panel_h_for`）。
+#[cfg(test)]
 fn loupe_panel_h() -> i32 {
-    LOUPE_PAD + LOUPE_H + LOUPE_INFO_H + LOUPE_HINT_H
+    loupe_geo(96, 0).ph
+}
+
+/// 面板宽（按 dpi 缩放 + 最宽内容行兜底）
+fn loupe_panel_w_for(dpi: u32, need_w: i32) -> i32 {
+    loupe_geo(dpi, need_w).pw
+}
+
+/// 面板高（按 dpi 缩放）
+fn loupe_panel_h_for(dpi: u32) -> i32 {
+    loupe_geo(dpi, 0).ph
 }
 
 /// `R, G, B`（owner 截图里的默认格式，如 `250, 250, 248`）
@@ -5039,10 +5160,17 @@ fn clamp_panel(v: i32, size: i32, total: i32) -> i32 {
     }
 }
 
-/// 放大镜面板矩形：默认在光标右下，右边/下边放不下就翻到左/上，最后夹进屏幕。
-/// 纯函数，单测直接覆盖四角与翻转。
+/// 放大镜面板矩形（**96dpi 基准**、无自适应宽；纯函数，单测直接覆盖四角与翻转）。
+/// 生产路径走 `loupe_at_dpi`（真实 dpi + 实测最宽内容行）。
+#[cfg(test)]
 fn loupe_at(cx: i32, cy: i32, sw: i32, sh: i32) -> [i32; 4] {
-    let (pw, ph) = (loupe_panel_w(), loupe_panel_h());
+    loupe_at_dpi(cx, cy, sw, sh, 96, 0)
+}
+
+/// 放大镜面板矩形：默认在光标右下，右边/下边放不下就翻到左/上，最后夹进屏幕。
+/// `need_w` = 最宽内容行实测宽（`Ctx::loupe_need_w`）→ 宽度自适应防裁字。
+fn loupe_at_dpi(cx: i32, cy: i32, sw: i32, sh: i32, dpi: u32, need_w: i32) -> [i32; 4] {
+    let (pw, ph) = (loupe_panel_w_for(dpi, need_w), loupe_panel_h_for(dpi));
     let mut x = cx + LOUPE_OFFSET;
     let mut y = cy + LOUPE_OFFSET;
     if x + pw > sw - LOUPE_MARGIN {
@@ -5782,31 +5910,64 @@ enum TextDbl {
 ///   面板上再列一遍 = 同一句废话占两行，还挤掉真正只能在这里查的键位）
 /// · `C` 复制色值并退出 → `WM_KEYDOWN 0x43 if !ctrl` → `finish_after_color_copy`
 /// · `O` 显示/隐藏鼠标指针 → `WM_KEYDOWN 0x4F if !ctrl` → `Ctx::show_cursor`
-const KEYS_ROWS: [(&[&str], &str, &str); 15] = [
-    (&["框外拖"], "再框一块（多框选）", "拼接方向 Shift+Tab"),
-    (&["再点工具"], "回到选框（可拖选区）", "二级条里改样式"),
-    (&["滚轮"], "线条粗细（Shift 4px）", "[ ] 也能调"),
-    (&["F"], "形状填充", "二级条可切矩形 / 椭圆"),
+/// · `?` 展开 / 收起本面板 → `WM_KEYDOWN 0xBF if !ctrl` → `Ctx::toggle_keys_panel`
+///
+/// ---- 0.8.1 减法极简（owner：「截图界面的文字排版太密集难看，参考主界面」）----
+/// 表从「15 行全画」改成「**核心 6 行常驻 + 其余 10 行折叠**」（第四列 `core`）。
+/// 表共 16 行 = 原 15 行 + 新增的 `?` 行（核心 6 = 原表 5 条高频 + `?`）。
+/// · 折叠态（默认）只画前 `KEYS_CORE_ROWS` 行；按 `?`（或 `/`）展开全部 16 行，再按收起；
+/// · **核心行必须排在最前面**（`KeysRow` 第 4 列只是标记，真正让"切一段"成立的是
+///   前缀不变式 —— 单测 `keys_core_rows_are_a_prefix_within_six` 钉住）；
+/// · 这次是**减法**：一行信息都没删，只是默认不画（展开后与原 15 行逐字一致）。
+///
+/// 一行 = `(键帽组, 主说明, 次级说明, 是否核心行)`。
+type KeysRow = (&'static [&'static str], &'static str, &'static str, bool);
+
+/// 折叠态显示的高频行数（= 表里 `core == true` 的条数，单测钉住两者恒等）
+const KEYS_CORE_ROWS: usize = 6;
+
+const KEYS_ROWS: [KeysRow; 16] = [
+    /* ---------- 前 6 行 = 默认（折叠态）就看得见的高频键 ---------- */
     /* AM-0016：F1 换成「保存到分组 / 快照」多选面板（Shift+F1 同效）——
        **不再**是"重新截图"（那块能力挪进面板里的按钮，见 `draw_save_panel`）。 */
-    (&["F1"], "保存到分组 / 快照（多选）", "Shift+F1 同效"),
-    (&["右键"], "取消框选 · 无选区再按退出", "标注编辑中先收笔"),
-    (&["A"], "描边字 / 填充字", "只在文字工具下"),
-    (&["Ctrl", "R"], "旋转选中的文本框", "拖动调角度 · Esc 取消"),
-    (&["Del"], "删除选中的元素", "Ctrl+Z 可撤销"),
-    (&["Ctrl", "A"], "选中整屏", "↑↓←→ 微调"),
+    (&["F1"], "保存到分组 / 快照（多选）", "Shift+F1 同效", true),
+    (&["右键"], "取消框选 · 无选区再按退出", "标注编辑中先收笔", true),
+    /* 0.7.0：检测档（窗口 / 界面元素） */
+    (&["Tab"], "切换窗口 / 界面元素检测", "Shift+Tab 切拼接方向", true),
+    (&[",", "."], "回溯 / 前进截图记录", "回放旧画面的整屏帧", true),
+    (&["Ctrl", "A"], "选中整屏", "↑↓←→ 微调", true),
+    /* 0.8.1：`?` 自己也是一行 —— 否则用户永远不知道还有 10 行被折起来了
+       （面板底那行小字是同一句提示，两处一起才够） */
+    (&["?"], "展开 / 收起全部快捷键", "折叠态只留高频 6 条", true),
+    /* ---------- 其余 10 行 = 按 `?` 展开后才画 ---------- */
+    (&["框外拖"], "再框一块（多框选）", "拼接方向 Shift+Tab", false),
+    (&["再点工具"], "回到选框（可拖选区）", "二级条里改样式", false),
+    (&["滚轮"], "线条粗细（Shift 4px）", "[ ] 也能调", false),
+    (&["F"], "形状填充", "二级条可切矩形 / 椭圆", false),
+    (&["A"], "描边字 / 填充字", "只在文字工具下", false),
+    (&["Ctrl", "R"], "旋转选中的文本框", "拖动调角度 · Esc 取消", false),
+    (&["Del"], "删除选中的元素", "Ctrl+Z 可撤销", false),
     /* AM-0013：原第 11 行「Ctrl+C 复制到剪贴板 · Ctrl+S 存到截图库」撤掉 ——
        两颗键在复制格 / 保存格的悬停气泡里都写着（`bar_label`）。 */
-    (&["C"], "复制色值并退出", "放大镜可见时才有"),
+    (&["C"], "复制色值并退出", "放大镜可见时才有", false),
     /* AM-0013：原「Esc 取消 · 中键 贴图 · Ctrl+Z 撤销」整行撤掉 ——
        Esc / Ctrl+Z 在取消格 / 撤销格气泡里，中键贴图补进了贴图格气泡
        （`bar_label("pin")` = 「贴图 中键」）。 */
-    (&["O"], "显示 / 隐藏鼠标指针", "默认隐藏"),
-    /* 0.7.0 三条：历史回溯 / 检测档 / 指针微调（owner 2026-12-11） */
-    (&[",", "."], "回溯 / 前进截图记录", "回放旧画面的整屏帧"),
-    (&["Tab"], "切换窗口 / 界面元素检测", "Shift+Tab 切拼接方向"),
-    (&["W", "A", "S", "D"], "指针移动 1 像素", "有选区时"),
+    (&["O"], "显示 / 隐藏鼠标指针", "默认隐藏", false),
+    (&["W", "A", "S", "D"], "指针移动 1 像素", "有选区时", false),
 ];
+
+/// 折叠态（`expanded = false`）给前 `KEYS_CORE_ROWS` 行，展开态给全部 16 行。
+///
+/// **唯一取行口的入口**：`draw_keys` 与单测都走它 —— "折叠态画几行"与
+/// "面板高度按几行算"因此不可能各说各话。
+fn keys_rows_for(expanded: bool) -> &'static [KeysRow] {
+    if expanded {
+        &KEYS_ROWS[..]
+    } else {
+        &KEYS_ROWS[..KEYS_CORE_ROWS]
+    }
+}
 
 /* ================================================================================
    AM-0027 · 截图历史 = **整屏帧记录**（整屏 PNG + areas/sel + 帧几何）
@@ -6200,11 +6361,47 @@ fn base_dim_of(rgba: &[u8], w: i32, h: i32) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((base, dim))
 }
 
+/// 快捷键面板：内距 / 行高 / 键帽高 / 键列最小宽（`draw_keys` 与 `keys_panel_h` 共用，
+/// 改一处就同时改到"怎么画"和"多高"—— 0.8.1 减法极简把节奏放得更松：
+/// 行高 24→30、内距 12→16、键帽高 18→20，键列 116→自适应+保底 100）。
+const KEYS_PANEL_PAD: i32 = 16;
+const KEYS_PANEL_ROW_H: i32 = 30;
+const KEYS_PANEL_CAP_H: i32 = 20;
+const KEYS_PANEL_KCOL: i32 = 100;
+/// 面板底部那行小字（折叠态「? 全部快捷键」/ 展开态「? 收起」）的高
+const KEYS_PANEL_FOOT_H: i32 = 22;
+
 /// 快捷键面板的总高（`draw_keys` 与单测共用的**唯一公式**）
+///
+/// 行高 / 内距之后多出 `KEYS_PANEL_FOOT_H` 那一行（面板底的 `?` 提示）——
+/// 折叠态与展开态只差 `rows`，所以"折叠态一定比展开态矮"是公式自带的。
 fn keys_panel_h(rows: usize) -> i32 {
-    const ROW_H: i32 = 24;
-    const PAD: i32 = 12;
-    PAD * 2 + ROW_H * rows as i32
+    KEYS_PANEL_PAD * 2 + KEYS_PANEL_ROW_H * rows as i32 + KEYS_PANEL_FOOT_H
+}
+
+/// 长截图胶囊的**行内排版**（纯函数，0.8.1 减法极简新增）。
+///
+/// 入参：`main_w` = 主文宽；`caps` = 每颗键帽的 `(键帽宽, 词宽)`。
+/// 返回：`(总宽, 主文相对 x, [(键帽相对 x, 词相对 x); n])` —— 全部相对胶囊左边。
+///
+/// 为什么单独抽出来：`long_hint_layout` 要量宽、`draw_long_hint` 要落笔，
+/// 两边各写一遍算式迟早会错开（胶囊一边多一截 / 文字压到键帽上）。
+/// 同一个函数喂两边，就不可能对不上。
+fn long_hint_pack(main_w: i32, caps: &[(i32, i32)]) -> (i32, i32, Vec<(i32, i32)>) {
+    const MAIN_X: i32 = 34; // 左内距 14 + 红点 10 + 红点与文字间距 10
+    /* 主文与第一颗键帽之间留 12；**没有键帽时**右内距只剩 14（= 原来的 +48 口径） */
+    let mut x = MAIN_X + main_w + if caps.is_empty() { 14 } else { 12 };
+    let mut xs: Vec<(i32, i32)> = Vec::with_capacity(caps.len());
+    for (i, &(cw, ww)) in caps.iter().enumerate() {
+        let cap_x = x;
+        x += cw + 4;
+        let word_x = x;
+        x += ww;
+        /* 组与组之间 10；最后一组之后是右内距 14 */
+        x += if i + 1 == caps.len() { 14 } else { 10 };
+        xs.push((cap_x, word_x));
+    }
+    (x, MAIN_X, xs)
 }
 
 impl Ctx {
@@ -8535,6 +8732,11 @@ impl Ctx {
     /// 微拖回退（`sel` 落到 `areas.last()`）与"新选区恰好等于某个已有块"都被 `contains` 挡住，不清场。
     fn sync_areas_on_up(&mut self, new_sel: bool) {
         let Some(s) = self.sel else { return };
+        /* 0.8.1：**新选区落定 = 面板复位成折叠**。展开是"我现在想看全部键"的一次性
+           请求，换了一块选区就是新一轮活（和清理 `frame_replayed` 同一个时机）。 */
+        if new_sel {
+            self.keys_expanded = false;
+        }
         if new_sel && self.frame_replayed && !self.areas.contains(&s) {
             self.areas.clear();
         }
@@ -8581,6 +8783,30 @@ impl Ctx {
             "检测：窗口（Tab 切到界面元素）"
         };
         self.show_notice(msg.to_string());
+    }
+
+    /// `?`：展开 / 收起快捷键面板（0.8.1 减法极简）。
+    ///
+    /// `WM_KEYDOWN 0xBF` 与单测共用的**唯一落点**（分派层在测试进程里跑不起来，
+    /// 状态切换必须能脱离窗口测 —— 见 `question_key_toggles_keys_panel_expansion`）。
+    ///
+    /// 三条不响应的理由（都返回 `false`，调用方不必再判）：
+    /// · 长截图态：那时只有 Esc / Tab / F1 有意义（`WM_KEYDOWN` 顶上早就把其余单键吞了）；
+    /// · 文字输入框开着：键盘属于 EDIT 子窗，`?` 是用户要打进去的字符；
+    /// · 其它浮层（「更多」/ 主菜单 / 保存面板）开着：面板本身多半被压住，
+    ///   这时展开也看不见，而状态会留到下次打开 —— 干脆等它关了再说。
+    fn toggle_keys_panel(&mut self) -> bool {
+        if self.long_on
+            || self.editor != 0
+            || self.more_open
+            || self.menu_open
+            || self.save_open
+        {
+            return false;
+        }
+        self.keys_expanded = !self.keys_expanded;
+        self.render();
+        true
     }
 
     /// 关掉**所有**浮层（下拉 / 取色面板 / 主菜单 / 「更多」面板 / 二级面板）。
@@ -12507,7 +12733,8 @@ impl Ctx {
             }
             /* **几何只算这一处**：`over_ui` / 点击吞掉 / 绘制读的都是这个矩形。
                O-25-6：行高 / 上下内距 / 左右内距与角标字号同按 DPI 缩放
-               （-16 字形在原 18px 行里会被裁），绘制循环读同一组局部值。 */
+               （-16 字形在原 18px 行里会被裁；0.8.1 起行高 20 / 内距 8·12 又是一档），
+               绘制循环读同一组局部值。 */
             let (line_h, vpad, pad) = (
                 self.font_px(SAVE_BADGE_LINE_H),
                 self.font_px(SAVE_BADGE_VPAD),
@@ -13207,6 +13434,17 @@ impl Ctx {
        为什么只有 2 个接线点（`render()` 各一行 + `over_ui()` 一项）：提示不可点，
        就不需要碰 `on_mouse` 那条最热的路径（设计 §1.A 的落点 ③⑤ 因此都不用做）。 */
 
+/// 未选区提示条的主文（`hint_layout` 量宽 / `draw_hint` 落笔**读同一个常量**）。
+const HINT_TIP: &str = "拖拽框选 · 单击取窗口";
+
+/// 提示条右端留下的核心键帽：只有 `Esc 退出`。
+///
+/// 0.8.1 减法极简：原来的 `Ctrl+A 全屏` 撤了 —— 它不是"现在该干什么"，
+/// 而是快捷键表里的一行（已进面板核心行）。这两处（量宽 / 落笔）与
+/// `shortcuts_dropped_from_panel_still_live_in_cell_tips` 的纪律一样：
+/// 从这儿撤掉的东西，必须在别处还查得到。
+const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
+
     /// 量出提示条矩形。**必须在 `render()` 的布局段调用**（`fill_base` 之前）：
     /// `over_ui` 在绘制段被 `loupe_rect` / `hover_window` 读，放晚了会有一帧
     /// "放大镜压在提示条上"。
@@ -13221,11 +13459,7 @@ impl Ctx {
         if self.notice.is_some() {
             return;
         }
-        let tip = "拖拽框选 · 单击取窗口";
-        let lead = "全屏";
-        let tail = "退出";
-        let cap_a = "Ctrl+A";
-        let cap_esc = "Esc";
+        let tip = Self::HINT_TIP;
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         unsafe {
             let f = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
@@ -13240,15 +13474,17 @@ impl Ctx {
             let mut w = 14 + 16 + 8; // 左内距 + 图标 + 图标与文字间距
             let tu: Vec<u16> = tip.encode_utf16().collect();
             w += self.text_metrics(&tu).0 + 16;
-            w += cap_w(self, cap_a) + 4;
-            let lu: Vec<u16> = lead.encode_utf16().collect();
-            w += self.text_metrics(&lu).0 + 10;
-            w += cap_w(self, cap_esc) + 4;
-            let xu: Vec<u16> = tail.encode_utf16().collect();
-            w += self.text_metrics(&xu).0 + 14;
+            /* 0.8.1 减法极简：右端只留 `Esc 退出` 这一组键帽（`Ctrl+A 全屏` 已进
+               快捷键面板的核心行）—— 量宽与 `draw_hint` 读同一份 `HINT_CAPS`。 */
+            for (cap, word) in Self::HINT_CAPS.iter() {
+                let wu: Vec<u16> = word.encode_utf16().collect();
+                w += cap_w(self, cap) + 4;
+                w += self.text_metrics(&wu).0 + 10;
+            }
+            w += 4; // 右端收口（原 `14 - 10`：最后一组之后只剩右内距）
             SelectObject(self.mem, oldf);
             DeleteObject(f);
-            let h = 42;
+            let h = 40;
             let x = ((self.w - w) / 2).clamp(4, (self.w - w - 4).max(4));
             self.hint = [x, 18, w, h];
         }
@@ -13283,12 +13519,12 @@ impl Ctx {
             pal.accent,
         );
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
-        let tip: Vec<u16> = "拖拽框选 · 单击取窗口".encode_utf16().collect();
+        let tip: Vec<u16> = Self::HINT_TIP.encode_utf16().collect();
         unsafe {
             let f = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
-            /* 逐段排：图标 → 文案 → [Ctrl+A] 全屏 → [Esc] 退出 */
+            /* 逐段排：图标 → 文案 → 核心键帽（`HINT_CAPS`：现在只剩 `Esc 退出`） */
             let mut cx = x + 14 + 16 + 8;
             let base = y + h / 2;
             SetTextColor(self.mem, rgb(pal.icon));
@@ -13300,7 +13536,7 @@ impl Ctx {
             };
             DrawTextW(self.mem, tip.as_ptr(), tip.len() as i32, &mut rc, DT_VCENTER | DT_SINGLELINE);
             cx = rc.right + 16;
-            for (cap, word) in [("Ctrl+A", "全屏"), ("Esc", "退出")] {
+            for (cap, word) in Self::HINT_CAPS.iter() {
                 let word_u: Vec<u16> = word.encode_utf16().collect();
                 let u: Vec<u16> = cap.encode_utf16().collect();
                 let cw = (self.text_metrics(&u).0 + 8).max(18);
@@ -13349,31 +13585,52 @@ impl Ctx {
 
     /// 长截图提示条要写的那句话（布局与绘制**必须**读同一个字符串，
     /// 否则量出来的宽度和画出来的字对不上，胶囊会一边多一截或少一截）。
+    ///
+    /// 0.8.1 减法极简：把「长截图中（纵向）：… · Tab 切横向 · Esc 结束」那种
+    /// **括号句 + 三段说明**压成一句主线：「长截图 · 滚轮向下 · 已拼 600px」。
+    /// 后半截（`Tab 横向` / `Esc 结束`）改由**键帽**说（见 `long_hint_caps`）——
+    /// 同一个意思不再用文字重复一遍。`滚轮向下` 是主线上**唯一的动作说明**，必须留。
     fn long_msg(&self) -> String {
         /* 撞上限之后，这条常驻胶囊就是**唯一的解释**（横幅那句真机上画了不显示，
            见 `Ctx::long_capped` 的注释）。所以它退出长截图模式后还要继续挂着。
-           上限 5000px 两轴共用（AM-0029），这句对横向同样成立。 */
+           上限 5000px 两轴共用（AM-0029），这句对横向同样成立。
+           这一档没有键帽（`long_hint_caps` 返回空）：已经不在长截图里，
+           Tab / Esc 都不再有意义，解释必须自己说全。 */
         if self.long_capped {
-            return format!("已到 {LONG_MAX_H}px 上限：长截图结束，可保存 / 复制 / 贴图");
+            return format!("已到 {LONG_MAX_H}px 上限 · 可保存 / 复制 / 贴图");
         }
-        /* AM-0029：轴感知 —— 用户必须知道现在往哪个方向拼、Tab 是干什么用的 */
+        /* AM-0029：轴感知 —— 用户必须知道现在往哪个方向拼 */
         match self.long_axis {
             LongAxis::Vertical => {
                 let d = self.long_shot.as_ref().map(|l| l.h).unwrap_or(0);
                 if d > 0 {
-                    format!("长截图中（纵向）：滚轮向下 · Tab 切横向 · Esc 结束 · 已拼 {d}px")
+                    format!("长截图 · 滚轮向下 · 已拼 {d}px")
                 } else {
-                    "长截图中（纵向）：滚轮向下 · Tab 切横向 · Esc 结束".to_string()
+                    "长截图 · 滚轮向下".to_string()
                 }
             }
             LongAxis::Horizontal => {
                 let d = self.long_shot.as_ref().map(|l| l.w).unwrap_or(0);
                 if d > 0 {
-                    format!("长截图中（横向）：Shift+滚轮向右 · Tab 切纵向 · Esc 结束 · 已拼 {d}px")
+                    format!("长截图 · Shift+滚轮向右 · 已拼 {d}px")
                 } else {
-                    "长截图中（横向）：Shift+滚轮向右 · Tab 切纵向 · Esc 结束".to_string()
+                    "长截图 · Shift+滚轮向右".to_string()
                 }
             }
+        }
+    }
+
+    /// 长截图胶囊右端的核心键帽：切轴 + 结束（0.8.1 减法极简：这两颗从文案里搬出来）。
+    ///
+    /// 撞上限（`long_capped`）时返回**空**：那时已经不在长截图里，`Tab` / `Esc`
+    /// 不再有语义 —— 画上去就是"面板写着有、按下去没反应"（坑 #46）。
+    fn long_hint_caps(&self) -> &'static [(&'static str, &'static str)] {
+        if self.long_capped {
+            return &[];
+        }
+        match self.long_axis {
+            LongAxis::Vertical => &[("Tab", "横向"), ("Esc", "结束")],
+            LongAxis::Horizontal => &[("Tab", "纵向"), ("Esc", "结束")],
         }
     }
 
@@ -13387,16 +13644,30 @@ impl Ctx {
             return;
         }
         let msg = self.long_msg();
+        let caps = self.long_hint_caps();
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         unsafe {
             let f = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             let u: Vec<u16> = msg.encode_utf16().collect();
-            /* 左内距 14 + 红点 10 + 间距 10 + 右内距 14 */
-            let w = self.text_metrics(&u).0 + 48;
+            let main_w = self.text_metrics(&u).0;
+            /* 键帽 / 词的宽与 `draw_long_hint` 完全同一套公式（+8 内距、最小 18），
+               位置由 `long_hint_pack` 统一算 —— 量多宽就画多宽。 */
+            let mut measured: Vec<(i32, i32)> = Vec::new();
+            for (cap, word) in caps.iter() {
+                let cu: Vec<u16> = cap.encode_utf16().collect();
+                let wu: Vec<u16> = word.encode_utf16().collect();
+                measured.push((
+                    (self.text_metrics(&cu).0 + 8).max(18),
+                    self.text_metrics(&wu).0,
+                ));
+            }
+            let (w, _, _) = long_hint_pack(main_w, &measured);
             SelectObject(self.mem, oldf);
             DeleteObject(f);
+            /* 小窗兜底：再长也不许比屏宽（超出部分由 DrawTextW 的右界裁掉） */
+            let w = w.min((self.w - 16).max(120));
             let h = 40;
             let x = ((self.w - w) / 2).clamp(4, (self.w - w - 4).max(4));
             self.long_hint = [x, 18, w, h];
@@ -13405,6 +13676,9 @@ impl Ctx {
 
     /// 画长截图提示条。**常驻**（owner：「要提示用户在长截图」）——
     /// 它不属于 `notice`（那个到点会消失），所以走自己的一对字段 + 自己的绘制。
+    ///
+    /// 0.8.1 减法极简：红点 + 主文（`long_msg`）+ 右端两颗核心键帽（`long_hint_caps`）。
+    /// 键帽与主文之间**留出间距**，两者都走 `font_px` 缩放（与 `draw_hint` 同一套）。
     fn draw_long_hint(&mut self) {
         if self.long_hint[2] <= 0 {
             return;
@@ -13418,15 +13692,31 @@ impl Ctx {
         self.pdisc_aa((x + 19) as f32, (y + h / 2) as f32, 5.0, pal.accent);
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let msg: Vec<u16> = self.long_msg().encode_utf16().collect();
+        let caps = self.long_hint_caps();
+        let base = y + h / 2;
         unsafe {
             let f = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
+            /* 先量（与布局同源）→ 再由 `long_hint_pack` 给出每段的相对 x */
+            let main_w = self.text_metrics(&msg).0;
+            let mut measured: Vec<(i32, i32)> = Vec::new();
+            let mut cap_txt: Vec<(Vec<u16>, Vec<u16>, i32)> = Vec::new();
+            for (cap, word) in caps.iter() {
+                let cu: Vec<u16> = cap.encode_utf16().collect();
+                let wu: Vec<u16> = word.encode_utf16().collect();
+                let cw = (self.text_metrics(&cu).0 + 8).max(18);
+                let ww = self.text_metrics(&wu).0;
+                measured.push((cw, ww));
+                cap_txt.push((cu, wu, cw));
+            }
+            let (_, main_x, xs) = long_hint_pack(main_w, &measured);
+            /* ① 主文 */
             SetTextColor(self.mem, rgb(pal.icon));
             let mut rc = RectPos {
-                left: x + 34,
+                left: x + main_x,
                 top: y,
-                right: x + w - 14,
+                right: x + main_x + main_w,
                 bottom: y + h,
             };
             DrawTextW(
@@ -13436,6 +13726,43 @@ impl Ctx {
                 &mut rc,
                 DT_VCENTER | DT_SINGLELINE,
             );
+            /* ② 右端键帽 + 词（与 `draw_hint` 同一套键帽画法与配色） */
+            let kh = self.font_px(18);
+            let top = base - kh / 2;
+            for (i, (cu, wu, cw)) in cap_txt.iter().enumerate() {
+                let (cxp, wxp) = xs[i];
+                let kx = x + cxp;
+                self.pfill_round(kx, top, kx + *cw, top + kh, 3, pal.key_edge);
+                self.pfill_round(kx + 1, top + 1, kx + *cw - 1, top + kh - 1, 2, pal.key_bg);
+                SetTextColor(self.mem, rgb(pal.icon));
+                let mut krc = RectPos {
+                    left: kx,
+                    top,
+                    right: kx + *cw,
+                    bottom: top + kh,
+                };
+                DrawTextW(
+                    self.mem,
+                    cu.as_ptr(),
+                    cu.len() as i32,
+                    &mut krc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                SetTextColor(self.mem, rgb(pal.text2));
+                let mut wrc = RectPos {
+                    left: x + wxp,
+                    top: y,
+                    right: x + wxp + self.text_metrics(wu).0,
+                    bottom: y + h,
+                };
+                DrawTextW(
+                    self.mem,
+                    wu.as_ptr(),
+                    wu.len() as i32,
+                    &mut wrc,
+                    DT_VCENTER | DT_SINGLELINE,
+                );
+            }
             SelectObject(self.mem, oldf);
             DeleteObject(f);
         }
@@ -13584,21 +13911,17 @@ impl Ctx {
     /// 说明 15px、键帽 12px、行高 24、内距 12，键列仍锁 116px 保证竖线对齐。
     ///
     /// 中文只能走 `DrawTextW`（点像素画不了字形），所以顺序是"先量宽 → 算面板尺寸 → 再画"。
+    ///
+    /// ---- 0.8.1 减法极简（owner：「文字排版太密集难看」）----
+    /// · **默认只画核心 6 行**（`keys_rows_for(false)`）；按 `?` 展开全部 15 行；
+    /// · 节奏放得更松：内距 16 / 行高 30 / 键帽 20，与主界面的卡片留白同一个口径；
+    /// · 键列宽**按最长那组键帽自适应**（保底 `KEYS_PANEL_KCOL`）—— 居中的键帽列
+    ///   不必再为「W A S D」那 4 个键提前留一大段空白；
+    /// · 面板底多一行小字（`pal.text3`、-12）：折叠态「? 全部快捷键」/ 展开态「? 收起」——
+    ///   没有它，用户永远猜不到还有 10 行被折起来了（坑 #46 的同一类）。
     fn draw_keys(&mut self) {
-        const KCOL: i32 = 116; // 键列固定宽，说明列才能对齐
-        const ROW_H: i32 = 24;
-        const PAD: i32 = 12;
-        const CAP_H: i32 = 18;
-
-        /* 这一版工具栏重排之后，提示面板的文案**必须跟着改** ——
-           写着"悬停组按钮展开"而界面上已经没有组按钮，比不提示更糟（坑 #46 的同类）。
-
-           AM-0007 · R7：行数从 7 行扩到 12 行，把本轮新增的键全部写进来。
-           **每一条都必须真能按出来**（面板写着有、按下去没反应是本项目踩过的坑）：
-           F1 → `WM_KEYDOWN 0x70`；右键 → `WM_RBUTTONDOWN`；
-           A（文字工具）→ `0x41 if !ctrl && tool == Text`；Ctrl+R → `0x52 if ctrl`；
-           Del → `0x2E`。 */
-        let rows = KEYS_ROWS;
+        let expanded = self.keys_expanded;
+        let rows = keys_rows_for(expanded);
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let pal = self.pal;
         unsafe {
@@ -13607,17 +13930,23 @@ impl Ctx {
             let oldf = SelectObject(self.mem, f_key);
             SetBkMode(self.mem, TRANSPARENT);
 
-            /* ① 键帽宽 = 字宽 + 左右各 4px，最小 18px（↑↓←→ 这种单字符靠这个保底） */
+            /* ① 键帽宽 = 字宽 + 左右各 4px，最小 18px（↑↓←→ 这种单字符靠这个保底）；
+                  顺带记下最长的那一组，键列宽按它自适应 */
             let mut caps: Vec<Vec<i32>> = Vec::new();
             let mut cap_txt: Vec<Vec<Vec<u16>>> = Vec::new();
-            for (keys, _, _) in rows {
+            let mut kcol = KEYS_PANEL_KCOL;
+            for (keys, _, _, _) in rows.iter().copied() {
                 let mut ws = Vec::new();
                 let mut ts = Vec::new();
+                let mut run = 0;
                 for k in keys {
                     let u: Vec<u16> = k.encode_utf16().collect();
-                    ws.push((self.text_metrics(&u).0 + 8).max(18));
+                    let kw = (self.text_metrics(&u).0 + 8).max(18);
+                    ws.push(kw);
                     ts.push(u);
+                    run += kw + 3;
                 }
+                kcol = kcol.max(run + 6);
                 caps.push(ws);
                 cap_txt.push(ts);
             }
@@ -13626,18 +13955,19 @@ impl Ctx {
             SelectObject(self.mem, f_txt);
             let mut descs: Vec<(Vec<u16>, Vec<u16>, i32, i32)> = Vec::new();
             let mut inner_w = 0;
-            for (_, desc, extra) in rows {
+            for (_, desc, extra, _) in rows.iter().copied() {
                 let d: Vec<u16> = desc.encode_utf16().collect();
                 let e: Vec<u16> = extra.encode_utf16().collect();
                 let dw = self.text_metrics(&d).0;
                 let ew = if e.is_empty() { 0 } else { self.text_metrics(&e).0 + 12 };
                 /* +8 是右侧留白：不留的话最长那行（Ctrl+Shift+S 另存为…）会正好贴到面板边框上 */
-                inner_w = inner_w.max(KCOL + dw + ew + 8);
+                inner_w = inner_w.max(kcol + dw + ew + 8);
                 descs.push((d, e, dw, ew));
             }
-            let pw = (inner_w + PAD * 2).min(self.w - 32);
+            let pw = (inner_w + KEYS_PANEL_PAD * 2).min(self.w - 32);
             /* 高度与 `keys_panel_h` 同源（R7：行数变了高度必须跟着变，
-               否则第 8 行之后会被面板边框切掉 —— "面板上没写"和"写了看不见"一样糟） */
+               否则第 8 行之后会被面板边框切掉 —— "面板上没写"和"写了看不见"一样糟）。
+               0.8.1：行数改成 `rows.len()` = 折叠态 6 / 展开态 15，公式一个字没变。 */
             let ph = keys_panel_h(rows.len());
             /* 右下角，离屏幕边 24px（Snipaste 的提示位置） */
             let bx = (self.w - pw - 24).max(4);
@@ -13664,20 +13994,27 @@ impl Ctx {
 
             /* ③ 逐行画：键帽 → 说明 → 次级说明 */
             for i in 0..rows.len() {
-                let ry = by + PAD + i as i32 * ROW_H;
+                let ry = by + KEYS_PANEL_PAD + i as i32 * KEYS_PANEL_ROW_H;
                 SelectObject(self.mem, f_key);
-                let mut kx = bx + PAD;
+                let mut kx = bx + KEYS_PANEL_PAD;
                 for (j, u) in cap_txt[i].iter().enumerate() {
                     let kw = caps[i][j];
-                    let top = ry + (ROW_H - CAP_H) / 2;
-                    self.pfill_round(kx, top, kx + kw, top + CAP_H, 3, pal.key_edge);
-                    self.pfill_round(kx + 1, top + 1, kx + kw - 1, top + CAP_H - 1, 2, pal.key_bg);
+                    let top = ry + (KEYS_PANEL_ROW_H - KEYS_PANEL_CAP_H) / 2;
+                    self.pfill_round(kx, top, kx + kw, top + KEYS_PANEL_CAP_H, 3, pal.key_edge);
+                    self.pfill_round(
+                        kx + 1,
+                        top + 1,
+                        kx + kw - 1,
+                        top + KEYS_PANEL_CAP_H - 1,
+                        2,
+                        pal.key_bg,
+                    );
                     SetTextColor(self.mem, rgb(pal.icon));
                     let mut rc = RectPos {
                         left: kx,
                         top,
                         right: kx + kw,
-                        bottom: top + CAP_H,
+                        bottom: top + KEYS_PANEL_CAP_H,
                     };
                     DrawTextW(
                         self.mem,
@@ -13690,13 +14027,13 @@ impl Ctx {
                 }
 
                 SelectObject(self.mem, f_txt);
-                let dx = bx + PAD + KCOL;
+                let dx = bx + KEYS_PANEL_PAD + kcol;
                 SetTextColor(self.mem, rgb(pal.text2));
                 let mut drc = RectPos {
                     left: dx,
                     top: ry,
-                    right: bx + pw - PAD,
-                    bottom: ry + ROW_H,
+                    right: bx + pw - KEYS_PANEL_PAD,
+                    bottom: ry + KEYS_PANEL_ROW_H,
                 };
                 DrawTextW(
                     self.mem,
@@ -13710,8 +14047,8 @@ impl Ctx {
                     let mut erc = RectPos {
                         left: dx + descs[i].2 + 10,
                         top: ry,
-                        right: bx + pw - PAD,
-                        bottom: ry + ROW_H,
+                        right: bx + pw - KEYS_PANEL_PAD,
+                        bottom: ry + KEYS_PANEL_ROW_H,
                     };
                     DrawTextW(
                         self.mem,
@@ -13721,6 +14058,29 @@ impl Ctx {
                         DT_VCENTER | DT_SINGLELINE,
                     );
                 }
+            }
+            /* ④ 面板底的那行小字：折叠态「? 全部快捷键」/ 展开态「? 收起」。
+               字号 -12（与键帽同一档）、`pal.text3`（三级灰 = 弱提示，不抢说明文字）。
+               行高就是 `KEYS_PANEL_FOOT_H` —— 与 `keys_panel_h` 里那一项同源。 */
+            {
+                SelectObject(self.mem, f_key);
+                SetTextColor(self.mem, rgb(pal.text3));
+                let foot = if expanded { "? 收起" } else { "? 全部快捷键" };
+                let fu: Vec<u16> = foot.encode_utf16().collect();
+                let fy = by + KEYS_PANEL_PAD + rows.len() as i32 * KEYS_PANEL_ROW_H;
+                let mut frc = RectPos {
+                    left: bx + KEYS_PANEL_PAD,
+                    top: fy,
+                    right: bx + pw - KEYS_PANEL_PAD,
+                    bottom: fy + KEYS_PANEL_FOOT_H,
+                };
+                DrawTextW(
+                    self.mem,
+                    fu.as_ptr(),
+                    fu.len() as i32,
+                    &mut frc,
+                    DT_VCENTER | DT_SINGLELINE | 0x8000,
+                );
             }
             SelectObject(self.mem, oldf);
             DeleteObject(f_key);
@@ -14059,6 +14419,82 @@ impl Ctx {
                 && inside(self.save_badge, x, y))
     }
 
+    /// 放大镜这一帧的几何（dpi 缩放 + 最宽内容行兜底）。`loupe_rect` 与 `draw_loupe`
+    /// 读同一个函数、同一组入参（dpi / 鼠标点）→ 矩形与里面画的东西不可能对不上。
+    fn loupe_geo_now(&self, mx: i32, my: i32) -> LoupeGeo {
+        let dpi = self.window_dpi();
+        loupe_geo(dpi, self.loupe_need_w(mx, my, dpi))
+    }
+
+    /// 放大镜最宽**内容行**的实测宽（物理像素）：坐标串 / 色块+色值 / 底部提示。
+    ///
+    /// 为什么必须实测而不是写死一个数：`font_px` 把字号按 dpi 放大（-12 在 125%
+    /// 屏上是 15px、-15 是 19px），光提示串在 1.25 下就有 300+px 宽 —— 面板宽不跟着
+    /// 实测走，就只能靠"96dpi 下碰巧够用"，那正是这次裁字的根因（坑的同一类：
+    /// 量出来的宽和画出来的字不是同一把尺子）。
+    fn loupe_need_w(&self, mx: i32, my: i32, dpi: u32) -> i32 {
+        let (cr, cg, cb) = self.sample_base(mx, my);
+        let coord = format!("({}, {})", self.ox + mx, self.oy + my);
+        let value = if self.hex {
+            fmt_hex(cr, cg, cb)
+        } else {
+            fmt_rgb(cr, cg, cb)
+        };
+        let g = loupe_geo(dpi, 0);
+        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
+        unsafe {
+            let f_small = CreateFontW(
+                loupe_font_px(-12, dpi),
+                0,
+                0,
+                0,
+                FW_NORMAL,
+                0,
+                0,
+                0,
+                134,
+                0,
+                0,
+                5,
+                0,
+                face.as_ptr(),
+            );
+            let f_val = CreateFontW(
+                loupe_font_px(-15, dpi),
+                0,
+                0,
+                0,
+                FW_BOLD,
+                0,
+                0,
+                0,
+                134,
+                0,
+                0,
+                5,
+                0,
+                face.as_ptr(),
+            );
+            let oldf = SelectObject(self.mem, f_small);
+            SetBkMode(self.mem, TRANSPARENT);
+            let cu: Vec<u16> = coord.encode_utf16().collect();
+            let coord_w = self.text_metrics(&cu).0;
+            let hu: Vec<u16> = LOUPE_HINT.encode_utf16().collect();
+            let hint_w = self.text_metrics(&hu).0;
+            SelectObject(self.mem, f_val);
+            let vu: Vec<u16> = value.encode_utf16().collect();
+            let value_w = self.text_metrics(&vu).0;
+            SelectObject(self.mem, oldf);
+            DeleteObject(f_val);
+            DeleteObject(f_small);
+            /* +2 是给 GDI 字形外扩留的余量（可用宽恰好等于实测宽时，个别字形会缺半像素） */
+            coord_w
+                .max(hint_w)
+                .max(g.block + g.gap + value_w)
+                + 2
+        }
+    }
+
     /// 放大镜面板矩形；None = 这一帧不显示。
     fn loupe_rect(&self) -> Option<[i32; 4]> {
         /* ★ **长截图期间一律不画放大镜**（0.6.15 真机根因 2，别删）。
@@ -14083,7 +14519,8 @@ impl Ctx {
         if self.over_ui(x, y) {
             return None;
         }
-        let r = loupe_at(x, y, self.w, self.h);
+        let dpi = self.window_dpi();
+        let r = loupe_at_dpi(x, y, self.w, self.h, dpi, self.loupe_need_w(x, y, dpi));
         /* ★ 0.7.0：**指针落进放大镜面板里时把它收起来**（owner 2026-12-11
            「包括顶部的提示框也一样」）。平时它跟着光标走、光标永远在它外面；
            只有贴到屏幕边被夹住时才会重合 —— 那种时候它正好压着用户要框的那一块。 */
@@ -14156,9 +14593,15 @@ impl Ctx {
         self.pframe(r[0], r[1], r[0] + r[2], r[1] + r[3], 2, c);
     }
 
-    /// 放大镜面板：取样网格 + 中心像素描边 + 坐标 + 色块/色值 + 两行提示。
+    /// 放大镜面板：取样网格 + 中心像素描边 + 坐标 + 色块/色值 + 一行提示。
     ///
     /// 取样走 `base`（冻结帧），所以压暗、窗口高亮、标注都不会污染取到的颜色。
+    ///
+    /// ---- 0.8.1 第二次减法极简（owner 2026-12-19：「排版正常有留白，别裁字」）----
+    /// · 几何全部走 `loupe_geo`：**按 dpi 缩放 + 按实测最宽内容行自适应宽**（根因修复）；
+    /// · 留白：内距 6→10、信息区 56→66、提示区 20→28、色块 20→22、色块到色值 8；
+    ///   坐标行（小字 `text2`）/ 色块+色值（粗体 `icon`）/ 提示（`text3`）三层分开；
+    /// · 文字右界一律 `px + pw - pad`（面板内），提示行垂直居中（旧版贴底 `hy+1..19`）。
     fn draw_loupe(&mut self) {
         let Some([px, py, pw, ph]) = self.loupe_rect() else {
             return;
@@ -14168,6 +14611,7 @@ impl Ctx {
             None => return,
         };
         let (cr, cg, cb) = self.sample_base(mx, my);
+        let g = self.loupe_geo_now(mx, my);
 
         /* 先把 23×17 个源像素抄进临时缓冲：draw 要 &mut self，不能一边借 base 一边 put。 */
         let sw = LOUPE_W / LOUPE_ZOOM;
@@ -14177,30 +14621,31 @@ impl Ctx {
         let mut tile = Vec::with_capacity((sw * sh * 4) as usize);
         for yy in 0..sh {
             for xx in 0..sw {
-                let (r, g, b) = self.sample_base(sx0 + xx, sy0 + yy);
-                tile.extend_from_slice(&[r, g, b, 255]);
+                let (r, g_, b) = self.sample_base(sx0 + xx, sy0 + yy);
+                tile.extend_from_slice(&[r, g_, b, 255]);
             }
         }
 
         /* AM-0004：圆角 10 → 12 */
         self.bar_plate(px, py, pw, ph, 12);
-        let gx = px + LOUPE_PAD;
-        let gy = py + LOUPE_PAD;
-        for yy in 0..LOUPE_H {
-            let row = (yy / LOUPE_ZOOM) as usize * sw as usize;
-            for xx in 0..LOUPE_W {
-                let o = (row + (xx / LOUPE_ZOOM) as usize) * 4;
+        let gx = px + g.pad;
+        let gy = py + g.pad;
+        let cell = g.cell.max(1);
+        for yy in 0..g.gh {
+            let row = (yy / cell) as usize * sw as usize;
+            for xx in 0..g.gw {
+                let o = (row + (xx / cell) as usize) * 4;
                 self.put(gx + xx, gy + yy, tile[o], tile[o + 1], tile[o + 2], 1.0);
             }
         }
-        /* 像素网格：每 8px 一条极淡的线。没有它 8 倍放大看着像一张模糊的图，
-           用户分不清"取的是不是这一个像素"。 */
+        /* 像素网格：每 `cell`（96dpi 下 8px）一条极淡的线。没有它放大后看着像一张
+           模糊的图，用户分不清"取的是不是这一个像素"。 */
         for i in 1..sw {
             self.pline_a(
-                gx + i * LOUPE_ZOOM,
+                gx + i * cell,
                 gy,
-                gx + i * LOUPE_ZOOM,
-                gy + LOUPE_H - 1,
+                gx + i * cell,
+                gy + g.gh - 1,
                 1,
                 0x000000,
                 0.10,
@@ -14209,62 +14654,84 @@ impl Ctx {
         for j in 1..sh {
             self.pline_a(
                 gx,
-                gy + j * LOUPE_ZOOM,
-                gx + LOUPE_W - 1,
-                gy + j * LOUPE_ZOOM,
+                gy + j * cell,
+                gx + g.gw - 1,
+                gy + j * cell,
                 1,
                 0x000000,
                 0.10,
             );
         }
-        self.pframe(gx - 1, gy - 1, gx + LOUPE_W, gy + LOUPE_H, 1, self.pal.edge);
+        self.pframe(gx - 1, gy - 1, gx + g.gw, gy + g.gh, 1, self.pal.edge);
 
-        /* 中心像素描边：白色外框 + 黑色内框，中心那一像素本身要露出来（8×8）。
-           参考 `Snip.tsx` 的 9px 取样框，但那里是白色实心，会盖住取到的颜色。 */
-        let ccx = gx + LOUPE_W / 2;
-        let ccy = gy + LOUPE_H / 2;
-        self.pframe(ccx - 5, ccy - 5, ccx + 5, ccy + 5, 1, 0xFFFFFF);
-        self.pframe(ccx - 4, ccy - 4, ccx + 4, ccy + 4, 1, 0x000000);
+        /* 中心像素描边：白色外框 + 黑色内框，中心那一像素本身要露出来（`cell`×`cell`）。
+           参考 `Snip.tsx` 的 9px 取样框，但那里是白色实心，会盖住取到的颜色。
+           `half = cell/2 + 1`：96dpi（cell=8）下就是原来的 ±5 / ±4。 */
+        let ccx = gx + g.gw / 2;
+        let ccy = gy + g.gh / 2;
+        let half = cell / 2 + 1;
+        self.pframe(ccx - half, ccy - half, ccx + half, ccy + half, 1, 0xFFFFFF);
+        self.pframe(
+            ccx - half + 1,
+            ccy - half + 1,
+            ccx + half - 1,
+            ccy + half - 1,
+            1,
+            0x000000,
+        );
 
-        /* 信息区：坐标 / 色块 + 色值 / 两行提示 */
-        let iy = gy + LOUPE_H;
-        let hy = iy + LOUPE_INFO_H;
+        /* 信息区：坐标 / 色块 + 色值 / 提示（三段各有自己的顶与高，见 `LoupeGeo`） */
+        let iy = gy + g.gh;
+        let hy = iy + g.info_h;
         let coord = format!("({}, {})", self.ox + mx, self.oy + my);
         let value = if self.hex {
             fmt_hex(cr, cg, cb)
         } else {
             fmt_rgb(cr, cg, cb)
         };
-        self.pfill(gx + 2, iy + 26, gx + 22, iy + 46, ((cr as u32) << 16) | ((cg as u32) << 8) | cb as u32);
+        /* 色块：在色块那一行里垂直居中（96dpi：数值行 22 高、色块 22 → 正好齐） */
+        let bx0 = gx;
+        let by0 = iy + g.row_y + (g.row_h - g.block).max(0) / 2;
+        self.pfill(
+            bx0,
+            by0,
+            bx0 + g.block,
+            by0 + g.block,
+            ((cr as u32) << 16) | ((cg as u32) << 8) | cb as u32,
+        );
         /* 边框用图标墨色：色块可能是纯黑，深色面板上用 `edge_out` 会整块看不见 */
-        self.pframe(gx + 2, iy + 26, gx + 22, iy + 46, 1, self.pal.icon);
+        self.pframe(bx0, by0, bx0 + g.block, by0 + g.block, 1, self.pal.icon);
 
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
+        /* 文字右界 = 面板右边减内距（`pw` 已按最宽内容行兜底 → 这一条就是"不裁字"） */
+        let right = px + pw - g.pad;
         unsafe {
             let f_small = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let f_val = CreateFontW(self.font_px(-15), 0, 0, 0, FW_BOLD, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
             let oldf = SelectObject(self.mem, f_small);
             SetBkMode(self.mem, TRANSPARENT);
 
+            /* ① 坐标行：小字、第二级灰（`text2`），上下居中在自己的行里 */
             SelectObject(self.mem, f_small);
             SetTextColor(self.mem, rgb(self.pal.text2));
             let u: Vec<u16> = coord.encode_utf16().collect();
             let mut rc = RectPos {
-                left: gx + 2,
-                top: iy + 4,
-                right: gx + LOUPE_W,
-                bottom: iy + 24,
+                left: gx,
+                top: iy + g.coord_y,
+                right,
+                bottom: iy + g.coord_y + g.coord_h,
             };
-            DrawTextW(self.mem, u.as_ptr(), u.len() as i32, &mut rc, DT_SINGLELINE);
+            DrawTextW(self.mem, u.as_ptr(), u.len() as i32, &mut rc, DT_VCENTER | DT_SINGLELINE);
 
+            /* ② 色块 + 色值：色值是整块面板的"读数"，粗体 + 图标墨色（最高对比） */
             SelectObject(self.mem, f_val);
             SetTextColor(self.mem, rgb(self.pal.icon));
             let u2: Vec<u16> = value.encode_utf16().collect();
             let mut rc2 = RectPos {
-                left: gx + 30,
-                top: iy + 26,
-                right: gx + LOUPE_W,
-                bottom: iy + 48,
+                left: gx + g.block + g.gap,
+                top: iy + g.row_y,
+                right,
+                bottom: iy + g.row_y + g.row_h,
             };
             DrawTextW(
                 self.mem,
@@ -14280,18 +14747,20 @@ impl Ctx {
                两行的**全部信息仍在**（"按 C 复制色值并退出" 与 "Shift 切 RGB/HEX"），
                只是用 `·` 连成一句 —— 面板矮 16px，遮住的截图内容就少 16px。
                （设计 §4.9：PRD 想把提示彻底移出放大镜、改成"首次进截图态说一次"，
-               那需要"首次"状态 = 新行为，本轮不采纳。） */
+               那需要"首次"状态 = 新行为，本轮不采纳。）
+               0.8.1：这句是**量宽（`loupe_need_w`）与落笔共读**的 `LOUPE_HINT` ——
+               以前字面写死在这儿，量宽只按 184 的右界算，dpr=1.25 就被裁断。 */
             /* T1（owner 2026-12-11）：`C` 的语义是"复制色值**并结束截图**"，
                提示必须写出"并退出"这三个字 —— 面板写着只复制、按下去窗口就关了，
                是最招人骂的那一类（坑 #46）。 */
-            let u3: Vec<u16> = "按 C 复制色值并退出 · Shift 切 RGB/HEX".encode_utf16().collect();
+            let u3: Vec<u16> = LOUPE_HINT.encode_utf16().collect();
             let mut rc3 = RectPos {
-                left: gx + 2,
-                top: hy + 1,
-                right: gx + LOUPE_W,
-                bottom: hy + 19,
+                left: gx,
+                top: hy,
+                right,
+                bottom: hy + g.hint_h,
             };
-            DrawTextW(self.mem, u3.as_ptr(), u3.len() as i32, &mut rc3, DT_SINGLELINE);
+            DrawTextW(self.mem, u3.as_ptr(), u3.len() as i32, &mut rc3, DT_VCENTER | DT_SINGLELINE);
             SelectObject(self.mem, oldf);
             DeleteObject(f_val);
             DeleteObject(f_small);
@@ -14300,6 +14769,7 @@ impl Ctx {
         self.solidify([px, py, pw, ph]);
     }
 }
+
 
 extern "system" {
     fn GetWindowRect(h: Hwnd, r: *mut RectPos) -> i32;
@@ -16170,7 +16640,7 @@ impl Ctx {
         /* 提示里**不再**说"会闪一下"（0.6.12 那句是承认闪烁，owner 不接受）。
            0.6.17 起滚的是**用户自己的滚轮**：覆盖层把鼠标整块让给底下窗口
            （`WS_EX_TRANSPARENT`），框里露的是真页面（洞），没有任何遮挡与跳变。 */
-        self.show_notice("长截图中：滚轮向下滚，框里就是真页面；Tab 切横向；Esc 结束".into());
+        self.show_notice("滚轮向下拼 · Tab 切横向 · Esc 结束".into());
         /* **最后一步**才起手动滚动层：上面任何一条 early return 都不该让鼠标穿透 */
         self.long_live_start();
     }
@@ -16223,8 +16693,8 @@ impl Ctx {
         self.long_live_prev = None;
         self.long_miss = 0;
         self.show_notice(match self.long_axis {
-            LongAxis::Horizontal => "已切横向：向右滚，Tab 切回纵向".into(),
-            LongAxis::Vertical => "已切纵向：向下滚，Tab 切横向".into(),
+            LongAxis::Horizontal => "已切横向 · Tab 切回纵向".into(),
+            LongAxis::Vertical => "已切纵向 · Tab 切回横向".into(),
         });
         self.render();
     }
@@ -16863,7 +17333,7 @@ impl Ctx {
                         }
                         self.long_cursor_restore();
                         self.notice = Some((
-                            format!("已到 {cap}px 上限：长截图结束，可保存 / 复制 / 贴图"),
+                            format!("已到 {cap}px 上限 · 可保存 / 复制 / 贴图"),
                             std::time::Instant::now(),
                         ));
                         self.notice_at = None;
@@ -19801,6 +20271,14 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
                             };
                             c.show_notice(msg.to_string());
                         }
+                        /* 0.8.1 减法极简：`?` = 展开 / 收起快捷键面板（`/` 同键 ——
+                           Windows 上 `?` 就是 Shift+0xBF，所以这一档**不挡 shift**
+                           （挡了就变成"面板写着 ?、按 ? 没反应"，坑 #46）。只挡 ctrl。
+                           状态切换全在 `toggle_keys_panel` 里（长截图 / 输入框 / 浮层开着
+                           一律不响应），这里只负责接线。 */
+                        0xBF if !ctrl => {
+                            c.toggle_keys_panel();
+                        }
                         // 方向键：微调选区；Shift+方向键改大小（网页版同手感）
                         0x25 | 0x26 | 0x27 | 0x28 => {
                             if let Some(mut r) = c.sel {
@@ -20281,6 +20759,7 @@ pub fn run(
                 frame_replayed: false,
                 detect_elem: false,
                 keys_hidden: false,
+                keys_expanded: false,
                 ops: Vec::new(),
                 redo: Vec::new(),
                 tool: Tool::Select,
@@ -20652,6 +21131,7 @@ mod bar_preview {
             frame_replayed: false,
             detect_elem: false,
             keys_hidden: false,
+            keys_expanded: false,
             oy: 0,
             pal,
             mem,
@@ -23283,6 +23763,288 @@ mod bar_preview {
         }
     }
 
+    /* ==================== 0.8.1 减法极简：核心行 / `?` 展开 ==================== */
+
+    /// 折叠态 = `KEYS_ROWS` 的**前缀**，且核心行 ≤ 6 条；两态合起来一条信息都没丢。
+    ///
+    /// 为什么钉"前缀"而不是只数条数：`draw_keys` 是拿 `&KEYS_ROWS[..KEYS_CORE_ROWS]`
+    /// 当折叠态的 —— 只要有人把一条 `core` 行挪到第 7 个位置，折叠态就会漏掉它
+    /// 而展开态还在，界面就成了"每次都要按 ? 才能看到 F1"。这条断言把错位钉死。
+    #[test]
+    fn keys_core_rows_are_a_prefix_within_six() {
+        assert!(
+            KEYS_CORE_ROWS <= 6,
+            "折叠态最多只留 6 行（owner：默认 5-6 个高频键位），现在是 {KEYS_CORE_ROWS}"
+        );
+        assert!(KEYS_CORE_ROWS >= 5, "少于 5 条就不叫'高频键'了，好几颗最常用的会消失");
+        /* ① core 标记的条数 == 折叠态行数，且**全部集中在最前面** */
+        let marked = KEYS_ROWS.iter().filter(|(_, _, _, core)| *core).count();
+        assert_eq!(marked, KEYS_CORE_ROWS, "core 标记条数与 KEYS_CORE_ROWS 不一致");
+        assert!(
+            KEYS_ROWS[..KEYS_CORE_ROWS].iter().all(|(_, _, _, core)| *core),
+            "前 6 行必须全是 core（折叠态是按前缀切的）"
+        );
+        assert!(
+            KEYS_ROWS[KEYS_CORE_ROWS..].iter().all(|(_, _, _, core)| !*core),
+            "6 行之后不许再有 core 行（它们会被前缀切掉 = 永远看不见）"
+        );
+        /* ② 两态取行：折叠 6 行、展开 16 行（全部） */
+        assert_eq!(keys_rows_for(false).len(), KEYS_CORE_ROWS);
+        assert_eq!(keys_rows_for(true).len(), KEYS_ROWS.len());
+        assert_eq!(keys_rows_for(true).len(), 16, "原 15 行 + `?` 自己那一行，一条都不许少");
+        /* ③ 核心 6 行就是 owner 点名的那几颗高频键 */
+        let core = keys_rows_for(false);
+        for cap in ["F1", "右键", "Tab", ",", "Ctrl", "?"] {
+            assert!(
+                core.iter().any(|(keys, _, _, _)| keys.contains(&cap)),
+                "折叠态（核心 6 行）里缺 {cap:?} —— 它是 owner 点名的高频键"
+            );
+        }
+        /* ④ 折叠态那 6 行里**必须有一条能告诉用户"还有更多"**（`?` 自己那一行） */
+        assert!(
+            core.iter().any(|(keys, _, _, _)| keys.contains(&"?")),
+            "折叠态里没有 `?` 那一行 —— 用户永远不知道还有 10 行被折起来了"
+        );
+    }
+
+    /// `?` 展开 / 收起：状态机本身可离线测（分派层跑不起来，见下面那条接线锁）。
+    #[test]
+    fn question_key_toggles_keys_panel_expansion() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            /* 默认折叠（owner：减法极简，默认只留 5-6 个高频键位） */
+            assert!(!c.keys_expanded, "开局必须是折叠态");
+            /* ① 按一下 `?` → 展开全部 15+1 行 */
+            assert!(c.toggle_keys_panel(), "干净状态下 `?` 必须生效");
+            assert!(c.keys_expanded, "按了 `?` 必须变成展开态");
+            c.render();
+            let full_h = c.keys[3];
+            assert_eq!(
+                full_h,
+                keys_panel_h(KEYS_ROWS.len()),
+                "展开态面板高度必须按全部行算"
+            );
+            /* 展开态是最高的一版：它也不许跑出屏幕，且说明文字没被 `w-32` 上限裁
+               （1400 宽足够 —— 一旦哪行文案长到撞上限，这里立刻红） */
+            assert!(
+                c.keys[0] >= 4 && c.keys[1] >= 4,
+                "面板左上角跑出屏幕：{:?}",
+                c.keys
+            );
+            assert!(
+                c.keys[0] + c.keys[2] <= c.w && c.keys[1] + c.keys[3] <= c.h,
+                "面板右边/下边跑出屏幕：{:?}（窗口 {}x{}）",
+                c.keys,
+                c.w,
+                c.h
+            );
+            assert!(
+                c.keys[2] < c.w - 32,
+                "面板宽度撞了 `w-32` 上限 = 有行文案被裁：pw={}",
+                c.keys[2]
+            );
+            /* ② 再按一下 → 收起 */
+            assert!(c.toggle_keys_panel(), "展开态再按 `?` 必须收起");
+            assert!(!c.keys_expanded);
+            c.render();
+            assert_eq!(
+                c.keys[3],
+                keys_panel_h(KEYS_CORE_ROWS),
+                "折叠态面板高度必须按核心行算"
+            );
+            assert!(c.keys[3] < full_h, "折叠态必须比展开态矮");
+
+            /* ③ 不该抢的场景一律不响应（返回 false，状态一个字不动） */
+            c.editor = 0x1234;
+            assert!(!c.toggle_keys_panel(), "文字输入框开着时 `?` 是用户要打的字");
+            assert!(!c.keys_expanded, "输入框场景下不许偷偷改状态");
+            c.editor = 0;
+            c.save_open = true;
+            assert!(!c.toggle_keys_panel(), "保存面板开着时不响应 `?`");
+            assert!(!c.keys_expanded);
+            c.save_open = false;
+            /* ④ 新选区落定 → 复位成折叠（"换一块选区 = 新一轮活"） */
+            c.keys_expanded = true;
+            c.sel = Some([100, 100, 200, 120]);
+            c.sel0 = [100, 100, 200, 120];
+            c.areas = vec![[100, 100, 200, 120]];
+            c.sync_areas_on_up(true);
+            assert!(!c.keys_expanded, "新选区落定后必须复位成折叠");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// `?` 键的**接线锁**：分派层（`wnd_proc`）在测试进程里跑不起来，只能读源码钉住。
+    ///
+    /// 与 `dispatch_wiring_is_pinned_to_the_source` 同一个理由：这一档一旦被删/被
+    /// 挪到长截图早退之前，症状正是本项目最恨的「面板写着 ?、按下去没反应」
+    /// 或「长截图里按 ? 误触」，而单测全绿没人发现。
+    #[test]
+    fn question_key_arm_is_wired_to_the_toggle() {
+        let src = include_str!("snip_native.rs");
+        let wp = src.find("fn wnd_proc(").expect("找不到 wnd_proc（分派入口改名了？）");
+        let kd = src[wp..]
+            .find("WM_KEYDOWN => {")
+            .map(|i| wp + i)
+            .expect("wnd_proc 里找不到 WM_KEYDOWN 分派");
+        let kd_end = src[kd..]
+            .find("WM_PAINT =>")
+            .map(|i| kd + i)
+            .expect("WM_KEYDOWN 后面没有 WM_PAINT？锚点变了");
+        let arm = &src[kd..kd_end];
+        let q = arm
+            .find("0xBF if !ctrl =>")
+            .expect("`?` 键（0xBF）那一档不见了 —— 面板上写着 ? 就按不出来");
+        let body: String = arm[q..].chars().take(160).collect();
+        assert!(
+            body.contains("toggle_keys_panel"),
+            "`?` 档没有接到 `toggle_keys_panel`：{body}"
+        );
+        /* 长截图期间只放 Esc / Tab / F1 —— `?` 档必须排在那个早退**之后** */
+        let guard = arm
+            .find("if c.long_on")
+            .expect("长截图那一档早退不见了（WM_KEYDOWN 顶上那段）");
+        assert!(
+            guard < q,
+            "`?` 档排在长截图早退之前了：长截图里按 ? 会误触面板（那时只认 Esc/Tab/F1）"
+        );
+    }
+
+    /// 提示条（`HINT_TIP` / `HINT_CAPS`）是量宽与落笔**共读**的那一份，
+    /// 减法之后右端只剩 `Esc 退出`；`Ctrl+A 全屏` 已进面板核心行。
+    #[test]
+    fn hint_bar_keeps_only_esc_after_the_trim() {
+        assert_eq!(
+            Ctx::HINT_TIP,
+            "拖拽框选 · 单击取窗口",
+            "主文还是那句'现在该干什么'"
+        );
+        assert_eq!(Ctx::HINT_CAPS.len(), 1, "右端只留一组键帽（减法极简）");
+        assert_eq!(Ctx::HINT_CAPS[0], ("Esc", "退出"), "留下的那一组必须是 Esc 退出");
+        assert!(
+            !Ctx::HINT_CAPS
+                .iter()
+                .any(|(c, w)| c.contains("Ctrl+A") || w.contains("全屏")),
+            "`Ctrl+A 全屏` 已进快捷键面板核心行，提示条不许再挤一遍"
+        );
+        /* 面板核心行里必须还查得到 Ctrl+A（否则就是"从界面消失了"） */
+        assert!(
+            keys_rows_for(false)
+                .iter()
+                .any(|(keys, _, _, _)| keys.join("+") == "Ctrl+A"),
+            "Ctrl+A 从提示条撤掉之后必须在折叠态面板里还看得见"
+        );
+        /* 几何也跟着瘦了：看一眼真的比原来矮（42 → 40） */
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1200, 420, Palette::dark());
+            c.sel = None;
+            c.notice = None;
+            c.render();
+            assert_eq!(c.hint[3], 40, "提示条高 42→40");
+            assert!(c.hint[2] > 0, "提示条必须算得出来");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 长截图胶囊：文案短句化，`Tab` / `Esc` 从文字里搬进键帽。
+    #[test]
+    fn long_msg_stays_short_and_keeps_the_scroll_hint() {
+        let mk = || unsafe {
+            let (c, bmp) = mk_ctx(800, 600, Palette::dark());
+            (c, bmp)
+        };
+        /* ① 纵向：唯一的滚动说明「滚轮向下」必须在；括号句与 Tab/Esc 文字不许再有 */
+        let (mut c, bmp) = mk();
+        c.long_axis = LongAxis::Vertical;
+        let m = c.long_msg();
+        assert!(m.contains("长截图"), "主信息里要写明现在在长截图：{m}");
+        assert!(m.contains("滚轮向下"), "纵向的滚动方式必须留着：{m}");
+        assert!(!m.contains("（纵向）"), "括号句是'密集'的主要来源，已撤：{m}");
+        assert!(!m.contains("Tab"), "Tab 已搬进键帽，文字里不许再说一遍：{m}");
+        assert!(!m.contains("已拼"), "还没拼到东西就不许写「已拼」：{m}");
+        assert_eq!(
+            c.long_hint_caps(),
+            &[("Tab", "横向"), ("Esc", "结束")],
+            "纵向胶囊右端的两颗核心键帽"
+        );
+        /* ② 拼到 600px 之后进度要出来 */
+        c.long_shot = Some(LongShot {
+            px: Vec::new(),
+            w: 100,
+            h: 600,
+        });
+        let m = c.long_msg();
+        assert!(m.contains("已拼 600px"), "进度必须看得见：{m}");
+        /* ③ 横向换说法，但 Tab 指向相反的那一轴 */
+        c.long_axis = LongAxis::Horizontal;
+        let m = c.long_msg();
+        assert!(m.contains("Shift+滚轮向右"), "横向的滚动方式必须写着：{m}");
+        assert_eq!(c.long_hint_caps(), &[("Tab", "纵向"), ("Esc", "结束")]);
+        /* ④ 撞上限：已经不在长截图里 → Tab/Esc 不再有意义，一颗键帽都不画；
+              解释必须自己说全（这一条是退出后唯一的说明） */
+        c.long_capped = true;
+        let m = c.long_msg();
+        assert!(m.contains("上限"), "撞上限要说清是上限：{m}");
+        assert!(m.contains("可保存") && m.contains("复制"), "出口要写出来：{m}");
+        assert!(c.long_hint_caps().is_empty(), "撞上限后不许再画 Tab / Esc 键帽");
+        unsafe {
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 长截图胶囊的排版纯函数：没有键帽时 = 原 `text_w + 48` 口径；
+    /// 有键帽时段与段不重叠、总宽恰好包住最后一段 + 右内距。
+    #[test]
+    fn long_hint_pack_lays_out_caps_after_the_main_text() {
+        /* 没有键帽（撞上限那一档）：34 + main + 14 == 原来的 main + 48 */
+        let (w, main_x, xs) = long_hint_pack(200, &[]);
+        assert_eq!(main_x, 34, "主文左起仍在 14 左距 + 10 红点 + 10 间距");
+        assert_eq!(w, 200 + 48, "没有键帽时总宽必须还是原来的 text_w + 48");
+        assert!(xs.is_empty());
+        /* 两颗键帽：Tab 横向 / Esc 结束 */
+        let (w, main_x, xs) = long_hint_pack(200, &[(38, 30), (38, 30)]);
+        assert_eq!(xs.len(), 2);
+        assert!(xs[0].0 > main_x + 200, "第一颗键帽必须排在主文之后（不许压字）");
+        assert!(xs[0].1 > xs[0].0 + 38, "词跟在它自己的键帽之后");
+        assert!(xs[1].0 > xs[0].1 + 30, "组与组之间要留缝（10px）");
+        /* 总宽 = 最后一段（词）的右边缘 + 14 右内距 */
+        let last_word_end = xs[1].1 + 30;
+        assert_eq!(w, last_word_end + 14, "总宽必须正好包住右端那一段");
+        /* 单调性：多一颗键帽只会更宽 */
+        let (w1, _, _) = long_hint_pack(200, &[(38, 30)]);
+        assert!(w1 > 200 + 48, "加一颗键帽必须比没键帽宽");
+        assert!(w > w1, "两颗键帽比一颗宽");
+    }
+
+    /// 保存角标：行高 20 / 上下 8 / 左右 12（原 18/6/10），且"前 5 行 + … 另 N 项"
+    /// 的折叠规则一个字没动。
+    #[test]
+    fn save_badge_uses_the_looser_rhythm_and_keeps_the_fold_rule() {
+        assert_eq!(SAVE_BADGE_LINE_H, 20);
+        assert_eq!(SAVE_BADGE_VPAD, 8);
+        assert_eq!(SAVE_BADGE_PAD, 12);
+        /* 3 行角标：高 = 3*20 + 8*2 = 76；宽 = 260 + 12*2 = 284 */
+        let b = save_badge_rect(
+            1400,
+            900,
+            260,
+            3,
+            SAVE_BADGE_LINE_H,
+            SAVE_BADGE_VPAD,
+            SAVE_BADGE_PAD,
+        );
+        assert_eq!(b, [10, 10, 284, 76], "角标几何（离边 10 不变）");
+        /* 折叠规则不变：6 条上限 → 前 5 条 + 「… 另 N 项」 */
+        let rows: Vec<(&str, &str)> = (0..8).map(|_| ("group", "x")).collect();
+        let lines = save_badge_lines(&rows);
+        assert_eq!(lines.len(), 7, "标题 + 前 5 条 + 汇总行 = 7 行");
+        assert_eq!(lines[0], "保存到：");
+        assert_eq!(lines[6], "… 另 3 项", "8 条时列 5 条 + 另 3 项");
+    }
+
     /* ==================== AM-0007 · R7：快捷键面板 ==================== */
 
     /// 面板上写的键 == 代码里真能按的键（至少本轮新增的 5 条要一条不少）。
@@ -23291,19 +24053,19 @@ mod bar_preview {
         let has = |cap: &str, desc: &str| {
             KEYS_ROWS
                 .iter()
-                .any(|(keys, d, _)| keys.contains(&cap) && d.contains(desc))
+                .any(|(keys, d, _, _)| keys.contains(&cap) && d.contains(desc))
         };
         /* AM-0016：F1 换成「保存到分组 / 快照（多选）」—— 面板**不许**再写"重新截图"
            （坑 #46：面板写着有、按下去没反应，比不写更糟）。 */
         assert!(has("F1", "保存到分组"), "面板缺 F1 保存到分组 / 快照");
         assert!(
-            !KEYS_ROWS.iter().any(|(_, d, _)| d.contains("重新截图")),
+            !KEYS_ROWS.iter().any(|(_, d, _, _)| d.contains("重新截图")),
             "F1 已不再是「重新截图」（AM-0016 把它挪进面板按钮）：面板文案不许留旧说法"
         );
         assert!(
             KEYS_ROWS
                 .iter()
-                .any(|(keys, _, extra)| keys.contains(&"F1") && extra.contains("Shift+F1")),
+                .any(|(keys, _, extra, _)| keys.contains(&"F1") && extra.contains("Shift+F1")),
             "F1 那行的次级说明要写明 Shift+F1 同效（AC-1 / AC-13）"
         );
         assert!(has("右键", "取消框选"), "面板缺 右键取消框选（AM-0027 两段式）");
@@ -23320,39 +24082,63 @@ mod bar_preview {
         assert!(
             !KEYS_ROWS
                 .iter()
-                .any(|(_, d, extra)| d.contains("移除当前块") || extra.contains("移除当前块")),
+                .any(|(_, d, extra, _)| d.contains("移除当前块") || extra.contains("移除当前块")),
             "右键已改成「取消整次框选」，面板不许再写旧的「移除当前块」"
         );
         assert!(
             !KEYS_ROWS
                 .iter()
-                .any(|(_, _, extra)| extra.contains("一次退到底")),
+                .any(|(_, _, extra, _)| extra.contains("一次退到底")),
             "右键两段式：面板不许再写旧的「一次退到底」"
         );
         /* 反过来钉一句：面板必须把「取消框选」这半句写出来（两段式的第一段） */
         assert!(
             KEYS_ROWS
                 .iter()
-                .any(|(keys, d, _)| keys.contains(&"右键") && d.contains("取消")),
+                .any(|(keys, d, _, _)| keys.contains(&"右键") && d.contains("取消")),
             "右键的那一档（取消框选）必须在面板上写出来"
         );
     }
 
     /// 面板高度永远跟着行数走（行数扩到 12 之后第 12 行不许被切掉）。
+    ///
+    /// 0.8.1：行数改成「折叠态 6 / 展开态 16」，公式多出底部那行 `?` 小字
+    /// （`KEYS_PANEL_FOOT_H`）。两条一起验：**折叠态比展开态矮**、且两者都与
+    /// `keys_panel_h(行数)` 严格相等（高度不许和行数脱钩）。
     #[test]
     fn keys_panel_height_follows_row_count() {
         assert!(KEYS_ROWS.len() >= 12, "本轮新增 5 条，行数必须 ≥ 12");
-        assert_eq!(keys_panel_h(KEYS_ROWS.len()), 24 + 24 * KEYS_ROWS.len() as i32);
+        assert_eq!(
+            keys_panel_h(KEYS_ROWS.len()),
+            KEYS_PANEL_PAD * 2 + KEYS_PANEL_ROW_H * KEYS_ROWS.len() as i32 + KEYS_PANEL_FOOT_H
+        );
         /* 面板必须放得下最后一行：底边不许超出面板矩形 */
         unsafe {
             let (mut c, bmp) = mk_ctx(1400, 900, Palette::dark());
+            /* 折叠态（默认）：只按核心 6 行算高 */
             c.keys = [0; 4];
+            c.keys_expanded = false;
             c.render();
             assert!(c.keys[2] > 0, "快捷键面板没画出来");
+            let folded = c.keys[3];
+            assert_eq!(
+                folded,
+                keys_panel_h(KEYS_CORE_ROWS),
+                "折叠态面板高度与核心行数脱钩了"
+            );
+            /* 展开态：按全部行走 —— 且一定比折叠态高 */
+            c.keys = [0; 4];
+            c.keys_expanded = true;
+            c.render();
             assert_eq!(
                 c.keys[3],
                 keys_panel_h(KEYS_ROWS.len()),
                 "面板高度与行数脱钩了"
+            );
+            assert!(
+                folded < c.keys[3],
+                "折叠态 {folded} 必须比展开态 {} 矮（面板上多画了 10 行）",
+                c.keys[3]
             );
             DeleteDC(c.mem);
             DeleteObject(bmp);
@@ -26585,6 +27371,167 @@ mod pick_tests {
         assert_eq!(fmt_hex(255, 255, 255), "#FFFFFF");
         /* 单个数字必须补零：10 / 171 / 255 → 0A AB FF */
         assert_eq!(fmt_hex(10, 171, 255), "#0AABFF");
+    }
+
+    /* ------------ 0.8.1 第二次减法极简：放大镜几何 DPI 缩放 + 防裁字 ------------ */
+
+    /// 面板几何**跟 dpi 一起缩放**（与 `font_px` 同一把尺子），96dpi 基准值钉死。
+    #[test]
+    fn loupe_geometry_scales_with_dpi() {
+        let g96 = loupe_geo(96, 0);
+        assert_eq!(
+            (g96.pad, g96.cell, g96.gw, g96.gh),
+            (10, 8, 184, 136),
+            "96dpi 基准：内距 10 / 每源像素 8 / 网格 184×136"
+        );
+        assert_eq!(
+            (g96.pw, g96.ph),
+            (204, 250),
+            "面板 196×218 → 204×250（留白加宽加高；网格本体仍在）"
+        );
+        assert_eq!((loupe_panel_w(), loupe_panel_h()), (204, 250));
+        assert_eq!((loupe_panel_w_for(96, 0), loupe_panel_h_for(96)), (204, 250));
+        /* 125%（dpi=120）：每个源像素 8 → 10、网格 230×170，整块按 k 长大 */
+        let g120 = loupe_geo(120, 0);
+        assert_eq!((g120.cell, g120.gw, g120.gh), (10, 230, 170), "125% 下网格按 k 缩放");
+        assert_eq!(
+            (g120.pad, g120.info_h, g120.hint_h),
+            (13, 83, 35),
+            "内距 / 段高同步缩放"
+        );
+        assert_eq!((g120.pw, g120.ph), (256, 314), "125% 整块：256×314");
+        assert!(
+            g120.pw > g96.pw && g120.ph > g96.ph,
+            "高 dpi 必须更大 —— 留在 96dpi 的格子里就是这次裁字的根因"
+        );
+        /* 字号那把尺子：dpi 入参版与 `font_px` 同口径 */
+        assert_eq!(loupe_font_px(-12, 96), -12, "96dpi 原样返回");
+        assert_eq!(loupe_font_px(-12, 120), -15, "-12 在 125% 下是 15px（与 font_px 一致）");
+        assert_eq!(loupe_font_px(-15, 120), -19, "-15 在 125% 下是 19px");
+    }
+
+    /// **宽度自适应防裁**：最宽内容行（坐标 / 色块+色值 / 提示）实测多宽，面板就至少多宽。
+    /// 96 / 125 / 150% 三档都用真 GDI 量（`text_metrics`，`font_px` 同口径）。
+    #[test]
+    fn loupe_width_never_clips_the_widest_text_line() {
+        use super::bar_preview::mk_ctx;
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1200, 800, Palette::dark());
+            let (mx, my) = (600, 400);
+            for dpi in [96u32, 120, 144] {
+                let need = c.loupe_need_w(mx, my, dpi);
+                let g = loupe_geo(dpi, need);
+                let avail = g.pw - g.pad * 2;
+                assert!(
+                    avail >= need,
+                    "dpi={dpi}：可用宽 {avail} < 最宽内容行 {need} → 会被 `DT_SINGLELINE` 裁字"
+                );
+                assert!(need > 0, "dpi={dpi}：量出来的内容宽不可能是 0");
+            }
+            /* 96dpi 下提示串本身就已经比 184 宽（旧版 96dpi 也在裁）→ 自适应必须真的把它放宽 */
+            let need96 = c.loupe_need_w(mx, my, 96);
+            let g96 = loupe_geo(96, need96);
+            assert!(
+                g96.pw >= 204,
+                "自适应只许加宽、不许比基准 204 窄：{}",
+                g96.pw
+            );
+            assert_eq!(
+                g96.pw,
+                g96.gw.max(need96) + g96.pad * 2,
+                "宽 = max(网格宽, 最宽内容行) + 2 内距"
+            );
+            /* HEX 档（Shift 切过去）与 RGB 档都得量过：最宽那档说了算 */
+            let need_rgb = c.loupe_need_w(mx, my, 96);
+            c.hex = true;
+            let need_hex = c.loupe_need_w(mx, my, 96);
+            assert!(
+                loupe_geo(96, need_rgb).pw.max(loupe_geo(96, need_hex).pw)
+                    >= loupe_geo(96, need_hex).pw,
+                "RGB / HEX 两档都要装得下"
+            );
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// 信息区三段（坐标 / 色块+色值 / 提示）在 96dpi 与 125% 下都**不重叠、不出框**。
+    #[test]
+    fn loupe_info_rows_are_spaced_and_inside_the_panel() {
+        for dpi in [96u32, 120] {
+            let g = loupe_geo(dpi, 0);
+            assert!(
+                g.coord_y + g.coord_h <= g.row_y,
+                "dpi={dpi}：坐标行（{}..{}）压到了色块行（{}）",
+                g.coord_y,
+                g.coord_y + g.coord_h,
+                g.row_y
+            );
+            assert!(
+                g.row_y >= g.coord_y + g.coord_h + 6,
+                "dpi={dpi}：坐标行与色块行之间至少要留 6px 缝（现在 {}）",
+                g.row_y - (g.coord_y + g.coord_h)
+            );
+            assert!(
+                g.row_y + g.row_h + 6 <= g.info_h,
+                "dpi={dpi}：色块行底（{}）在信息区（{}）里没有留白",
+                g.row_y + g.row_h,
+                g.info_h
+            );
+            assert!(
+                g.block <= g.row_h,
+                "dpi={dpi}：色块 {} 比它所在那一行 {} 还高",
+                g.block,
+                g.row_h
+            );
+            assert_eq!(
+                g.ph,
+                g.pad + g.gh + g.info_h + g.hint_h + g.pad,
+                "dpi={dpi}：总高 = 内距 + 网格 + 信息区 + 提示区 + 内距（底边也留白）"
+            );
+            assert!(
+                g.hint_h >= 24 || dpi > 96,
+                "dpi={dpi}：提示区高 {} 太挤（旧版 20 就是贴上/下边裁字的原因）",
+                g.hint_h
+            );
+        }
+    }
+
+    /// 125% 屏 + 实测宽：四角翻转/夹紧照旧成立（面板变宽了也得留得下）。
+    #[test]
+    fn loupe_flips_at_125_percent_with_measured_width() {
+        let (sw, sh) = (2560, 1600);
+        let need = 300;
+        let (pw, ph) = (loupe_panel_w_for(120, need), loupe_panel_h_for(120));
+        for (cx, cy) in [
+            (0, 0),
+            (sw - 1, 0),
+            (0, sh - 1),
+            (sw - 1, sh - 1),
+            (sw / 2, sh / 2),
+        ] {
+            let r = loupe_at_dpi(cx, cy, sw, sh, 120, need);
+            assert_eq!((r[2], r[3]), (pw, ph), "125% 宽高：{r:?}");
+            assert!(
+                r[0] >= 0 && r[1] >= 0 && r[0] + pw <= sw && r[1] + ph <= sh,
+                "光标 ({cx},{cy}) 处 125% 面板出屏：{r:?}"
+            );
+        }
+    }
+
+    /// 底部提示那句：T1 的「并退出」与 Shift 说明都还在（**字面一个字没删**）。
+    #[test]
+    fn loupe_hint_keeps_t1_wording() {
+        assert!(LOUPE_HINT.contains("按 C"), "提示要写明按 C：{LOUPE_HINT}");
+        assert!(LOUPE_HINT.contains("复制色值"), "提示要写明复制色值：{LOUPE_HINT}");
+        assert!(
+            LOUPE_HINT.contains("并退出"),
+            "T1：C 是「复制色值并退出」，这三个字不许删：{LOUPE_HINT}"
+        );
+        assert!(
+            LOUPE_HINT.contains("Shift 切 RGB/HEX"),
+            "Shift 切换说明必须在（两行的信息压成一行，一个都不许丢）：{LOUPE_HINT}"
+        );
     }
 }
 
@@ -32246,32 +33193,42 @@ mod am0007_qa_tests {
     /// AM-0013：**17 → 15 行** —— 撤掉「Ctrl+C 复制到剪贴板」与「Esc 取消」两行
     /// （它们的键位已在复制格 / 取消格 / 贴图格 / 保存格 / 撤销格的悬停气泡里，
     /// 见 `bar_label`；面板再列一遍是重复信息）。
+    /// 0.8.1 减法极简：**前 6 行 = 折叠态常驻的核心行**（高频），其余 10 行折叠。
+    /// 行数 15 → 16（多出来的是 `?` 自己那一行）。
     #[test]
     fn qa_keys_panel_is_pinned_to_the_twelve_documented_rows() {
         /* T1 加 `C`（复制色值并退出）、T2 加 `O`（显示/隐藏指针）→ 12 条变 14 条；
-           0.7.0 加 `, .` / `Tab` / `WASD` → 17 条；AM-0013 撤掉 Ctrl+C 与 Esc 两行 → 15 条 */
-        let want: [(&str, &str); 15] = [
+           0.7.0 加 `, .` / `Tab` / `WASD` → 17 条；AM-0013 撤掉 Ctrl+C 与 Esc 两行 → 15 条；
+           0.8.1 加 `?`（展开 / 收起面板）一行 + **重排成「核心 6 行在前」** → 16 条 */
+        let want: [(&str, &str); 16] = [
+            /* ---- 前 6 行：折叠态（默认）就看得到 ---- */
+            /* AM-0016：F1 从「重新截图」改成「保存到分组 / 快照（多选）」 */
+            ("F1", "保存到分组"),
+            ("右键", "取消框选"),
+            ("Tab", "检测"),
+            (",+.", "回溯"),
+            ("Ctrl+A", "选中整屏"),
+            ("?", "全部快捷键"),
+            /* ---- 后 10 行：按 `?` 展开才画 ---- */
             ("框外拖", "再框一块"),
             ("再点工具", "回到选框"),
             ("滚轮", "线条粗细"),
             ("F", "形状填充"),
-            /* AM-0016：F1 从「重新截图」改成「保存到分组 / 快照（多选）」 */
-            ("F1", "保存到分组"),
-            ("右键", "取消框选"),
             ("A", "描边字"),
             ("Ctrl+R", "旋转"),
             ("Del", "删除"),
-            ("Ctrl+A", "选中整屏"),
             ("C", "复制色值并退出"),
             ("O", "隐藏鼠标指针"),
-            (",+.", "回溯"),
-            ("Tab", "检测"),
             ("W+A+S+D", "指针移动"),
         ];
         assert_eq!(
             KEYS_ROWS.len(),
-            15,
-            "面板行数必须是 15（AM-0013：Ctrl+C / Esc 两行已由控件气泡承载）"
+            16,
+            "面板行数必须是 16（原 15 行 + `?` 自己那一行；AM-0013 撤的 Ctrl+C / Esc 不回来）"
+        );
+        assert_eq!(
+            KEYS_CORE_ROWS, 6,
+            "折叠态常驻 6 行高频（`keys_core_rows_are_a_prefix_within_six` 还会钉前缀）"
         );
         for (i, (keys, desc)) in want.iter().enumerate() {
             let joined = KEYS_ROWS[i].0.join("+");
@@ -32282,26 +33239,34 @@ mod am0007_qa_tests {
                 KEYS_ROWS[i].1,
                 desc
             );
+            /* 前 6 行 core，后 10 行 non-core —— 与 `want` 的分组对齐 */
+            assert_eq!(
+                KEYS_ROWS[i].3,
+                i < KEYS_CORE_ROWS,
+                "第 {i} 行的 core 标记与排放位置不一致"
+            );
         }
         /* 键帽不许重复（同一颗键写两遍 = 面板自相矛盾） */
         let mut seen = std::collections::HashSet::new();
-        for (keys, _, _) in KEYS_ROWS {
+        for (keys, _, _, _) in KEYS_ROWS {
             assert!(
                 seen.insert(keys.join("+")),
                 "面板里同一个键帽出现了两次：{}",
                 keys.join("+")
             );
         }
-        /* AM-0013：这两行撤掉之后**不许再回来**（再回来 = 又和控件气泡重复） */
+        /* AM-0013：这几行撤掉之后**不许再回来**（再回来 = 又和控件气泡重复） */
         for gone in ["Ctrl+C", "Esc", "Ctrl+S", "Ctrl+Z"] {
             assert!(
-                !KEYS_ROWS.iter().any(|(keys, _, _)| keys.join("+") == gone),
+                !KEYS_ROWS.iter().any(|(keys, _, _, _)| keys.join("+") == gone),
                 "「{gone}」已由控件悬停气泡承载（`bar_label`），面板不许再列一遍"
             );
         }
-        /* 面板高度跟着行数走（15 行） */
-        assert_eq!(keys_panel_h(15), 24 + 24 * 15);
-        assert_eq!(keys_panel_h(KEYS_ROWS.len()), 24 + 24 * 15);
+        /* 面板高度跟着行数走（16 行 = 展开态；折叠态见下一条） */
+        let full = KEYS_PANEL_PAD * 2 + KEYS_PANEL_ROW_H * 16 + KEYS_PANEL_FOOT_H;
+        assert_eq!(keys_panel_h(16), full);
+        assert_eq!(keys_panel_h(KEYS_ROWS.len()), full);
+        assert_eq!(keys_panel_h(15), KEYS_PANEL_PAD * 2 + KEYS_PANEL_ROW_H * 15 + KEYS_PANEL_FOOT_H);
     }
 
     /* ================================================================================
@@ -37414,7 +38379,7 @@ mod am0016_save_shelf {
     fn keys_panel_f1_row_describes_the_save_panel_not_restart() {
         let f1: Vec<_> = KEYS_ROWS
             .iter()
-            .filter(|(keys, _, _)| keys.contains(&"F1"))
+            .filter(|(keys, _, _, _)| keys.contains(&"F1"))
             .collect();
         assert_eq!(f1.len(), 1, "F1 只能占一行");
         assert!(
