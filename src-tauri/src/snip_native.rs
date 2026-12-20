@@ -4985,10 +4985,14 @@ fn image_place(w: i32, h: i32, cx: i32, cy: i32, area: [i32; 4]) -> [i32; 4] {
 
 /// 每个源像素在 96dpi 下的放大边长（基准值；实物 = `loupe_sc(LOUPE_CELL, k)`）
 const LOUPE_CELL: i32 = 14;
-/// 取样窗口的**源像素个数**：13×9（奇数 × 奇数 → 中心格严格居中）。
-/// 96dpi 网格 182×126；125% 下 cell 18 → 234×162。
+/// 取样窗口的**源像素个数**：宽向 13 列是**下限**（真正常用的是 `loupe_sw_for`
+/// 按最宽内容行算出来的奇数，见 `loupe_geo`）、高向固定 9 行；奇数 × 奇数 →
+/// 中心格严格居中。96dpi 基准网格 182×126（内容行不宽时就是它）。
 const LOUPE_SW: i32 = 13;
 const LOUPE_SH: i32 = 9;
+/// 宽向列数的自适应**上限**（奇数）：内容行再长也不会把网格拉到离谱。
+/// 真被它夹住也不裁字（`pw` 仍按 `need_w` 兜底），只是左右边距等比变大。
+const LOUPE_SW_MAX: i32 = 41;
 /// 面板内距（放大镜不能顶到圆角上）。0.8.1 第二次极简：6 → **10**（留白）
 const LOUPE_PAD: i32 = 10;
 /// 放大镜下方：坐标 + 色块/色值。0.8.1：56 → **66**（坐标行与色块行之间留 10px 缝）
@@ -5059,7 +5063,8 @@ struct LoupeGeo {
     pad: i32,
     /// 每个源像素的放大边长（`LOUPE_CELL * k`，取整 ≥ 1；96dpi = 14）
     cell: i32,
-    /// 取样窗口的源像素个数（`LOUPE_SW` × `LOUPE_SH`，奇数 × 奇数）
+    /// 取样窗口的源像素个数（宽 `sw` 由 `loupe_sw_for` 按内容宽自适应，≥ 13 且奇数；
+    /// 高 `sh` 恒 9）
     sw: i32,
     sh: i32,
     /// 取样网格显示区（`sw*cell` × `sh*cell`；96dpi 182×126）
@@ -5087,8 +5092,10 @@ fn loupe_geo(dpi: u32, need_w: i32) -> LoupeGeo {
     let k = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
     let pad = loupe_sc(LOUPE_PAD, k);
     let cell = loupe_sc(LOUPE_CELL, k);
-    /* 源像素个数不动（13×9，奇数 → 光标那一像素正落在网格中心） */
-    let (sw, sh) = (LOUPE_SW, LOUPE_SH);
+    /* c20：高向行数不动（9 行 → 面板不变高）；**宽向列数按 `need_w` 长**（奇数），
+       网格于是把面板内宽撑满，零头交给 `gx_off()` 左右对分。 */
+    let sh = LOUPE_SH;
+    let sw = loupe_sw_for(cell, need_w);
     let gw = sw * cell;
     let gh = sh * cell;
     let info_h = loupe_sc(LOUPE_INFO_H, k);
@@ -5111,6 +5118,48 @@ fn loupe_geo(dpi: u32, need_w: i32) -> LoupeGeo {
         row_h: loupe_sc(LOUPE_ROW_H, k),
         block: loupe_sc(LOUPE_BLOCK, k),
         gap: loupe_sc(LOUPE_GAP, k),
+    }
+}
+
+/// 宽向源像素**列数**（自适应；**奇数** → 光标那一像素永远落在中心格 `sw/2`）。
+///
+/// c20（owner 2026-12-21 截图：「取色区再宽一点，右边间距和左边一样才是」）：
+/// 旧版宽向写死 13 列 —— 125% 下网格只有 234px，而面板被最宽内容行（提示串 272px）
+/// + 内距撑到 298px，于是左边 13px、右边 51px（空白全堆在右边，整块看着偏左）。
+/// 现在列数跟着"要装的内容宽"长：`need_w / cell` 向下取整后**取奇**、下限 13 列，
+/// 使 `sw * cell` 尽量贴着 `max(基准网格宽, need_w)`；剩下的零头（不到 2 格宽）
+/// 由 `gx_off()` 左右对分 → 两侧边距近乎相等（最多差 1px 的整数除法余数）。
+///
+/// 为什么必须奇数：`sw` 奇数 → 中心格左右各 `sw/2` 列，取样语义不变（中间那一格
+/// 就是光标下的源像素）。高度行数 `sh` 不跟着动（面板不会变高）。
+fn loupe_sw_for(cell: i32, need_w: i32) -> i32 {
+    if cell <= 0 {
+        return LOUPE_SW;
+    }
+    /* 一个格宽都塞不下的内容宽（need_w 很小）：退回基准 13 列 */
+    let fit = (need_w / cell).max(LOUPE_SW);
+    /* 取奇：偶数就退一列（宁可少一列，也不把 `sw` 变偶 → 中心格才不会偏半格） */
+    let odd = if fit % 2 == 1 { fit } else { fit - 1 };
+    odd.clamp(LOUPE_SW, LOUPE_SW_MAX)
+}
+
+/// 把一个宽 `content_w` 的内容块在宽 `pw` 的面板里**水平居中**时，相对面板左边的偏移：
+/// `(pw - content_w) / 2`（下限 0：内容比面板宽时宁可靠左，也不画到面板外）。
+///
+/// **全文件只留这一条居中公式**：取色网格（`LoupeGeo::gx_off`）与「色块 + 色值」
+/// 整体都用它 → 两者的中心都是 `px + pw/2`，不会各算一套各偏一点。
+/// 奇数差值的 1px 零头落在右侧（左紧右松 1px），内容永不越出 `pw - 2*pad` 的内容区。
+fn loupe_center_x(pw: i32, content_w: i32) -> i32 {
+    ((pw - content_w) / 2).max(0)
+}
+
+impl LoupeGeo {
+    /// 取色网格在面板里的**水平偏移**（相对面板左边 `px`）= `(pw - gw) / 2`。
+    ///
+    /// 面板由网格定宽时（`pw == gw + 2*pad`，如 96dpi 且内容行不宽）正好退化成 `pad`
+    /// —— 与 c20 之前的 `px + pad` 逐像素相同；面板被文字行撑宽时网格居中。
+    fn gx_off(&self) -> i32 {
+        loupe_center_x(self.pw, self.gw)
     }
 }
 
@@ -14662,7 +14711,10 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
 
         /* AM-0004：圆角 10 → 12 */
         self.bar_plate(px, py, pw, ph, 12);
-        let gx = px + g.pad;
+        /* c20：网格**水平居中**（不再贴左 `px + pad`）—— 面板被最宽文字行撑宽时，
+           那点零头左右对分；面板由网格定宽时 `gx_off() == pad`，逐像素同旧版。
+           圆角裁切 / 十字线 / 中心环 / 取色区描边全部只读这一个 `gx`，不各自算。 */
+        let gx = px + g.gx_off();
         let gy = py + g.pad;
         let cell = g.cell.max(1);
         /* 取色区外形：四角圆角（约 1/3 格：96dpi 4px / 125% 6px），放大像素只落在圆角内 */
@@ -14732,21 +14784,15 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
         } else {
             fmt_rgb(cr, cg, cb)
         };
-        /* 色块：在色块那一行里垂直居中（96dpi：数值行 22 高、色块 22 → 正好齐） */
-        let bx0 = gx;
+        /* 色块：在色块那一行里垂直居中（96dpi：数值行 22 高、色块 22 → 正好齐）。
+           横向位置要等色值宽量出来（色块 + 色值作为一个整体居中），见下面 ②。 */
         let by0 = iy + g.row_y + (g.row_h - g.block).max(0) / 2;
-        self.pfill(
-            bx0,
-            by0,
-            bx0 + g.block,
-            by0 + g.block,
-            ((cr as u32) << 16) | ((cg as u32) << 8) | cb as u32,
-        );
-        /* 边框用图标墨色：色块可能是纯黑，深色面板上用 `edge_out` 会整块看不见 */
-        self.pframe(bx0, by0, bx0 + g.block, by0 + g.block, 1, self.pal.icon);
 
         let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
-        /* 文字右界 = 面板右边减内距（`pw` 已按最宽内容行兜底 → 这一条就是"不裁字"） */
+        /* c20：三行信息**水平居中** —— 可用区仍是面板内宽（左右各 `pad`，中心恒为
+           `px + pw/2`，与取色网格同一个中心）。`pw` 已按最宽内容行兜底 → 居中不可能
+           裁字：最宽那行恰好占满 `pw - 2*pad`，其余行左右各一半余量。 */
+        let left = px + g.pad;
         let right = px + pw - g.pad;
         unsafe {
             let f_small = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
@@ -14759,19 +14805,40 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
             SetTextColor(self.mem, rgb(self.pal.text2));
             let u: Vec<u16> = coord.encode_utf16().collect();
             let mut rc = RectPos {
-                left: gx,
+                left,
                 top: iy + g.coord_y,
                 right,
                 bottom: iy + g.coord_y + g.coord_h,
             };
-            DrawTextW(self.mem, u.as_ptr(), u.len() as i32, &mut rc, DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(
+                self.mem,
+                u.as_ptr(),
+                u.len() as i32,
+                &mut rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
 
-            /* ② 色块 + 色值：色值是整块面板的"读数"，粗体 + 图标墨色（最高对比） */
+            /* ② 色块 + 色值：色值是整块面板的"读数"，粗体 + 图标墨色（最高对比）。
+               c20：**两者当一个整体**水平居中 —— 先用落笔那支字体（`f_val`）量出色值宽，
+               整体宽 = 色块 + 间距 + 色值，`bx0` 由 `loupe_center_x` 反推；
+               量宽必须在 `SelectObject(f_val)` 之后（量宽与落笔同一把尺子）。
+               色块本身边长 / 垂直位置 / 边框 / 色值字体一个字都没动。 */
             SelectObject(self.mem, f_val);
             SetTextColor(self.mem, rgb(self.pal.icon));
             let u2: Vec<u16> = value.encode_utf16().collect();
+            let value_w = self.text_metrics(&u2).0;
+            let bx0 = px + loupe_center_x(pw, g.block + g.gap + value_w);
+            self.pfill(
+                bx0,
+                by0,
+                bx0 + g.block,
+                by0 + g.block,
+                ((cr as u32) << 16) | ((cg as u32) << 8) | cb as u32,
+            );
+            /* 边框用图标墨色：色块可能是纯黑，深色面板上用 `edge_out` 会整块看不见 */
+            self.pframe(bx0, by0, bx0 + g.block, by0 + g.block, 1, self.pal.icon);
             let mut rc2 = RectPos {
-                left: gx + g.block + g.gap,
+                left: bx0 + g.block + g.gap,
                 top: iy + g.row_y,
                 right,
                 bottom: iy + g.row_y + g.row_h,
@@ -14798,12 +14865,18 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
                是最招人骂的那一类（坑 #46）。 */
             let u3: Vec<u16> = LOUPE_HINT.encode_utf16().collect();
             let mut rc3 = RectPos {
-                left: gx,
+                left,
                 top: hy,
                 right,
                 bottom: hy + g.hint_h,
             };
-            DrawTextW(self.mem, u3.as_ptr(), u3.len() as i32, &mut rc3, DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(
+                self.mem,
+                u3.as_ptr(),
+                u3.len() as i32,
+                &mut rc3,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
             SelectObject(self.mem, oldf);
             DeleteObject(f_val);
             DeleteObject(f_small);
@@ -27618,6 +27691,97 @@ mod pick_tests {
             round_inset(19, 0, 20, 4),
             "上下圆角对称（同一条曲线）"
         );
+    }
+
+    /// **c20（owner 2026-12-21）**：面板里的内容 **水平居中**，且取色网格**撑满内宽**。
+    ///
+    /// 背景：owner 实机截图 —— 网格 234px、面板 298px、内距 13px ⇒ 左 13 / 右 51
+    /// （空白全堆在右边，owner：「取色区再宽一点，右边间距和左边一样才是」）。
+    /// 三条断言把这件事钉住：
+    /// ① 网格左右边距相等（整数除法的 1px 零头只允许差 1）且都不小于内距；
+    /// ② 网格宽 = 列数 × 单格、列数恒奇（中心格 `sw/2` 严格居中）；
+    /// ③ `loupe_center_x` 是全文件唯一那条居中公式（色块 + 色值整体走它）。
+    #[test]
+    fn loupe_content_is_horizontally_centered() {
+        /* 125% 实机口径：cell 18、need_w 272 → 15 列 × 18 = 270、面板 298、左右各 14 */
+        let g = loupe_geo(120, 272);
+        assert_eq!(
+            (g.sw, g.cell, g.gw, g.pw, g.gx_off()),
+            (15, 18, 270, 298, 14),
+            "125%：宽向列数自适应 → 15×18=270、面板 298、网格左偏 14"
+        );
+        assert_eq!(
+            g.pw - g.gw - g.gx_off(),
+            14,
+            "右侧留白必须 == 左侧（旧版是 51 vs 13 → 看起来整块偏左）"
+        );
+        assert_eq!(g.gx_off(), g.pad + 1, "只比内距多 1px 的零头");
+
+        /* 三档 dpi × 多档内容宽：左右对称、不越出内距、不裁字、列数恒奇、中心格居中 */
+        for dpi in [96u32, 120, 144] {
+            for need in [0, 120, 200, 272, 300, 420] {
+                let g = loupe_geo(dpi, need);
+                let off = g.gx_off();
+                let (l, r) = (off, g.pw - g.gw - off);
+                assert!(
+                    l >= g.pad && r >= g.pad,
+                    "dpi={dpi} need={need}：左右边距 {l}/{r} 比内距 {} 还小",
+                    g.pad
+                );
+                assert!(
+                    (l - r).abs() <= 1,
+                    "dpi={dpi} need={need}：左右不对称 {l} vs {r}"
+                );
+                assert_eq!(
+                    g.sw % 2,
+                    1,
+                    "dpi={dpi} need={need}：列数必须奇数（中心格才严格居中）"
+                );
+                assert_eq!(
+                    (g.gw, g.gh),
+                    (g.sw * g.cell, g.sh * g.cell),
+                    "dpi={dpi} need={need}：网格 = 源像素数 × 单格"
+                );
+                assert!(
+                    g.pw - g.pad * 2 >= need,
+                    "dpi={dpi} need={need}：可用宽 < 最宽内容行 → 会裁字"
+                );
+                let c = loupe_center_cell(&g);
+                assert_eq!(
+                    c[0],
+                    g.gw - c[2],
+                    "dpi={dpi} need={need}：中心格左右等距"
+                );
+            }
+        }
+        /* 内容不宽时（need_w = 0）：面板由基准 13 列网格定宽 → 偏移正好 = 内距（同旧版） */
+        for dpi in [96u32, 120] {
+            let g = loupe_geo(dpi, 0);
+            assert_eq!(
+                (g.sw, g.gx_off()),
+                (LOUPE_SW, g.pad),
+                "dpi={dpi}：退化回 `px + pad`，逐像素不变"
+            );
+            assert_eq!(g.pw, g.gw + g.pad * 2, "dpi={dpi}：面板由网格定宽");
+        }
+
+        /* 色块 + 色值整体：左缘 = `(pw - (block + gap + value_w)) / 2`，走同一个公式 */
+        assert_eq!(loupe_center_x(298, 270), 14, "网格与内容块同一条居中公式");
+        assert_eq!(loupe_center_x(298, 272), 13, "最宽那行恰好贴住内距（不裁字）");
+        assert_eq!(loupe_center_x(298, 100), 99, "窄内容居中，两侧各 99");
+        assert_eq!(
+            loupe_center_x(200, 260),
+            0,
+            "内容比面板宽时不给负偏移（会画到面板外）"
+        );
+        for (pw, content) in [(298, 252), (240, 210), (326, 300)] {
+            let x = loupe_center_x(pw, content);
+            assert_eq!(
+                pw - content - x,
+                x,
+                "内容块左右边距相等：pw={pw} content={content}"
+            );
+        }
     }
 
     /// 底部提示那句：T1 的「并退出」与 Shift 说明都还在（**字面一个字没删**）。

@@ -899,6 +899,13 @@ export function Board() {
   const [editId, setEditId] = useState<number | null>(null);
   /** 编辑中的 textarea：点便签外面时要拿它的当前值去提交 */
   const taRef = useRef<HTMLTextAreaElement | null>(null);
+  /** 文字落点模式（owner：像 PS 文字工具那样「点工具 → 在画板任意位置点一下 → 就在那儿开始打字」）。
+   *  true 时画布左键按下不再拖图/框选/画标注，而是**在点击点新建一张便签并立刻进入编辑**，
+   *  落一张后自动退出（下次再放要重新点工具 / 按 T）。
+   *  入口：顶栏「文字」按钮（toggle）/ `T` 键 / 右键菜单「添加文字便签」；退出：Esc / 右键 / 落点一次。 */
+  const [noteTool, setNoteTool] = useState(false);
+  /** 刚在画布上落下一张便签的时刻：用来吞掉紧跟着合成的 dblclick（连点两下不该顺便 fit 整块板） */
+  const notePlaceAt = useRef(0);
   /* 选中集合（0.4.17）：key 和 `pos` 一致 —— 图片 id 正数、便签 `-nid` 负数。
      打组只是把这个集合"黏"下来：点组里任一员时，整组成员自动进选区。 */
   const [sel, setSel] = useState<Set<number>>(new Set());
@@ -1450,6 +1457,34 @@ export function Board() {
       if (!(t instanceof Element)) return;
       if (t.closest(`[data-note="${editId}"]`)) return;
       if (t.closest(".board-notebar, .board-fontpop")) return;
+      /* AM081-542：便签是**圆角矩形** —— 圆角切掉的 4 个角像素在 DOM 上命中的是
+         root / 父容器（`closest("[data-note]")` 拿不到），只认 DOM 命中就会把
+         「点在编辑中便签的圆角边沿」（含落点模式同一像素快速双击的第二击）
+         误判成"点外面"→ 立刻 blur → 空签被当成空文本删掉。
+         这里补一层**几何命中**：点击坐标落在编辑中便签的直角包围盒内（±2px 容差，
+         圆角只是视觉裁切，命中盒按直角算）就算点在便签上。
+         · DOM 本来命中的就是 textarea / input（在框内正常打字/选字）→ 上面已 return，
+           这里不 preventDefault，光标定位与拖选完全不受影响；
+         · DOM 命中外部容器但几何在框内（= 圆角边沿）→ preventDefault + stopPropagation：
+           别让这次按下把焦点从 textarea 挪走，也别让它冒泡成画布空白点击/清选区。 */
+      const noteEl =
+        taRef.current?.closest<HTMLElement>("[data-note]") ??
+        canvasRef.current?.querySelector<HTMLElement>(`[data-note="${editId}"]`) ??
+        null;
+      if (noteEl && !t.closest("textarea, input")) {
+        const r = noteEl.getBoundingClientRect();
+        const slack = 2;
+        if (
+          e.clientX >= r.left - slack &&
+          e.clientX <= r.right + slack &&
+          e.clientY >= r.top - slack &&
+          e.clientY <= r.bottom + slack
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+      }
       /* blur 走的是 textarea 自己的 onBlur → commitNote：空文本照旧删便签，
          有字就存盘，不用在这里重写一遍提交逻辑。 */
       taRef.current?.blur();
@@ -2306,16 +2341,6 @@ export function Board() {
     },
     [boot?.board, selectLink, pushStep]
   );
-
-  /** 在**视口正中**放一张空便签（`T` / 顶栏「文字」/ 右键菜单）。
-   *  语义与改造前逐字一致，只是"算中心点"这一步留在外面了。 */
-  const addNote = useCallback(async () => {
-    const root = rootRef.current;
-    const W = root?.clientWidth ?? 1200;
-    const H = root?.clientHeight ?? 800;
-    const v = vp.current;
-    await addNoteAt((W / 2 - v.x) / v.k, (H / 2 - v.y) / v.k);
-  }, [addNoteAt]);
 
   /** 结束编辑：有字就存，**一个字都没有就删**（空便签留在板上没有意义） */
   const commitNote = useCallback(
@@ -3877,7 +3902,11 @@ export function Board() {
   };
 
   const onDown = (e: React.MouseEvent) => {
-    if (e.button === 2) return; // 右键交给菜单
+    if (e.button === 2) {
+      /* 右键：退出落点模式，菜单照常由 onContextMenu 弹出（这一次按下不落字） */
+      if (noteTool) setNoteTool(false);
+      return; // 右键交给菜单
+    }
     const t = e.target as HTMLElement;
     /* **拖窗口的把手不参与画布平移**：顶栏是 `data-tauri-drag-region`，按下去由 Tauri
        内置的 drag-region 处理（`start_dragging`，Windows 上走标题栏 caption 循环）整个挪窗口。
@@ -3894,6 +3923,28 @@ export function Board() {
     /* 正在编辑的便签：这次按下归 textarea（选字 / 摆光标），**不要**起拖动。
        否则往便签里点一下，整张条就被挪走了。 */
     if (t.closest("textarea")) return;
+    /* ---------------- 文字落点模式（owner：PS 文字工具语义） ----------------
+       必须在 Shift 拖窗 / 标注 / 关联线 / 旋转 / 拖图 / 框选**之前**截走：
+       armed 时左键在画布任意位置（空白 / 图 / 便签 / 标注 / 手柄上都算）按下 = 就在这个点
+       落一张空便签并进入编辑，同时自动退出 armed（一次落一张）。
+       位置语义与"拉线落空白"完全一致：`addNoteAt` 收的是中心点，所以传 `点击点 + 半宽高`
+       → 最终 `x = round(点击点.x)`、`y = round(点击点.y)`（便签左上角 ≈ 点击点）。
+       浮动 UI（右键菜单 / 字体弹层 / 工具条 / 输入框）不属于画布：不拦、不落字，
+       它们自己的点击（含 stopPropagation 的）保持原样；armed 继续开着。 */
+    if (
+      noteTool &&
+      e.button === 0 &&
+      !t.closest(
+        ".ctx-menu, .board-notebar, .board-fontpop, .board-anntools, .board-ann-palette, input"
+      )
+    ) {
+      e.preventDefault();
+      const p = annPoint(e);
+      notePlaceAt.current = Date.now();
+      setNoteTool(false);
+      void addNoteAt(p.x + NOTE_W / 2, p.y + NOTE_H / 2);
+      return;
+    }
     /* AM-0022：Ctrl/⌘ **或 Shift** + 单击 = 加选 / 减选（`withGroup` 口径：点组成员 = 整组进出）。
        不动节点、不写库、不起任何拖动手势。**必须声明在下面 Shift 分支之前**：Shift 的
        `onUp` 闭包在 pointerup 时才跑，而 Shift 分支自己会 `return` —— 把 `const` 放在
@@ -5053,6 +5104,12 @@ export function Board() {
         return;
       }
       if (e.key === "Escape") {
+        /* 落点模式最先退：它是最外层的一次性手势，退掉之后下面各层（菜单/标注/选区/关板）
+           按原顺序继续接力。 */
+        if (noteTool) {
+          setNoteTool(false);
+          return;
+        }
         if (menu) {
           setMenu(null);
           return;
@@ -5095,10 +5152,11 @@ export function Board() {
         e.preventDefault();
         setLayersOpen((v) => !v);
       }
-      /* T = 在视口正中放一张文字便签（和顶栏那枚「文字」按钮同一条路） */
+      /* T = 开合文字落点模式（和顶栏那枚「文字」按钮同一条路）：armed 之后再在画布点才落字；
+         编辑态（editId 在）不抢 —— 那时 T 属于输入本身。 */
       if ((e.key === "t" || e.key === "T") && !mod && !e.altKey) {
         e.preventDefault();
-        void addNote();
+        if (!e.repeat && editId == null) setNoteTool((v) => !v);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -5110,7 +5168,8 @@ export function Board() {
     active,
     items,
     paste,
-    addNote,
+    noteTool,
+    editId,
     doGroup,
     doUngroup,
     annOpen,
@@ -5229,7 +5288,8 @@ export function Board() {
           label: t("board.menu_add_note"),
           icon: "file",
           shortcut: "T",
-          action: () => void addNote(),
+          /* 和顶栏「文字」同一语义：进入落点模式（不直接放视口中心），下一次画布点击才落字 */
+          action: () => setNoteTool(true),
         },
         {
           label: t("board.menu_tidy"),
@@ -5324,7 +5384,6 @@ export function Board() {
     fit,
     reset100,
     paste,
-    addNote,
     tidy,
     delNote,
     sel,
@@ -5559,16 +5618,23 @@ export function Board() {
   return (
     <div
       ref={rootRef}
-      className={`board-root ${annOpen && annTool !== "select" ? "annotating" : ""} ${
+      className={`board-root ${noteTool ? "note-arm" : ""} ${annOpen && annTool !== "select" ? "annotating" : ""} ${
         maxed ? "is-maxed" : ""
       }`}
       onMouseDown={onDown}
       onDoubleClick={(e) => {
         const t = e.target as HTMLElement;
+        /* 刚落下一张文字便签时紧跟着合成的双击（连点两下）：不是「双击空白 = fit」 */
+        if (Date.now() - notePlaceAt.current < 600) {
+          notePlaceAt.current = 0;
+          return;
+        }
         /* 双击顶栏是「最大化/还原窗口」（Tauri 内置的 drag-region 行为），
            不该顺带把画布 fit 一遍 —— 和 onMouseDown 用同一条排除规则。
            标注工具条也一样：连点两下工具按钮不该把整块板重缩一遍。 */
         if (t.closest("[data-tauri-drag-region]") || t.closest(".board-anntools")) return;
+        /* 便签/输入框上的双击归它们自己（编辑 / 选字）；落点后第二下若正好点在便签上也不该 fit */
+        if (t.closest("[data-note], textarea, input")) return;
         const cell = t.closest<HTMLElement>("[data-img]");
         if (cell) {
           const id = Number(cell.dataset.img);
@@ -6660,7 +6726,12 @@ export function Board() {
           >
             <ClipboardPaste size={13} strokeWidth={1.8} />
           </button>
-          <button title={t("board.add_note_tip")} onClick={() => void addNote()}>
+          <button
+            title={t("board.add_note_tip")}
+            className={noteTool ? "on" : ""}
+            aria-pressed={noteTool}
+            onClick={() => setNoteTool((v) => !v)}
+          >
             <Type size={13} strokeWidth={1.8} />
           </button>
           <button title={t("board.tidy_tip")} onClick={tidy}>

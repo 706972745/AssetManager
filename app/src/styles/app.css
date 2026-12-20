@@ -10223,6 +10223,28 @@ body.am-dragging * {
 .board-root.annotating {
   cursor: crosshair;
 }
+/* 文字落点模式（owner：PS 文字工具语义）：画布区（含图片 / 便签 / 标注层 / 手柄）
+   一律 I 字光标 ——"点哪儿就在哪儿起字"。只作用在 `.board-canvas` 子树；
+   顶栏 / 工具条 / 图层面板都不在里面，保持各自的箭头 / 手型。
+   中键平移中（`.panning`）让位给 grabbing，拖起来手感不变。 */
+.board-root.note-arm:not(.panning) {
+  cursor: text;
+}
+.board-root.note-arm:not(.panning) .board-canvas,
+.board-root.note-arm:not(.panning) .board-canvas * {
+  cursor: text;
+}
+/* 画布之外的面板 / 条不属于落点区：别继承 root 的 text 光标（AM081-542 OBS-c21-1）。
+   它们本来就从 `.board-root` 继承 default，按钮 / 图层行 / 缩放条各自有 pointer / default 规则。 */
+.board-root.note-arm .board-top,
+.board-root.note-arm .board-title,
+.board-root.note-arm .board-zoombar,
+.board-root.note-arm .board-layers,
+.board-root.note-arm .board-notebar,
+.board-root.note-arm .board-fontpop,
+.board-root.note-arm .board-anntools {
+  cursor: default;
+}
 
 /* ===== 关于 · 照 FontManager 逐项对齐（2026-11-26） =====
    只覆盖与 FM 生效值不一致的几处（FM src/app.css:2056–2245 / 8403–8564）：
