@@ -37,6 +37,9 @@
 use std::collections::HashMap;
 
 use rusqlite::Connection;
+use serde::Deserialize;
+
+use crate::model::{Asset, AssetQuery};
 
 use crate::db::Res;
 use crate::ids;
@@ -114,6 +117,9 @@ pub struct ShelfPage {
     pub total: i64,
     /// `shelves.live_cnt`（缓存值，`None` = 脏）
     pub live: Option<i64>,
+    /// 筛选/排序查询（`resolve_query`）的下一页游标：与主列表同口径 `(排序键, 全局 id)`；
+    /// `name_asc` 的第一维是"已取条数"。默认路径（seq / 规则默认）恒为 `None`。
+    pub next_query_cursor: Option<(i64, i64)>,
 }
 
 /// 计数明细（施工图 §4.2.2 / `ShelfResolver` 的 `recount` 返回值）。
@@ -291,6 +297,7 @@ pub fn resolve_page_in(
             /* 判据只有一份（`ShelfRow::shown_count()`，AM081-510）：有成员但从没对账
                （`cnt_at == 0`）时 `live_cnt` 是建库时的旧 0 → `None`（头部显示 `计数 …`）。 */
             live: row.shown_count(),
+            next_query_cursor: None,
         });
     }
 
@@ -358,6 +365,7 @@ pub fn resolve_page_in(
         total: row.item_cnt,
         // 同上面那条早返回：唯一判据在 `shown_count()` 里（AM081-510）
         live: row.shown_count(),
+        next_query_cursor: None,
     })
 }
 
@@ -443,6 +451,7 @@ pub fn resolve_rule_page(
         total,
         // 规则只命中 `missing = 0` 的素材：全部命中都是活的（没有缺卡）
         live: Some(total),
+        next_query_cursor: None,
     })
 }
 
@@ -526,6 +535,317 @@ fn rel_dir(root: &str, dir_path: &str) -> String {
         }
     }
     d.to_string()
+}
+
+
+/* ============================================================================
+   AM-0031 · 分类视图内的筛选 / 排序（成员型：分组 / 快照 / 标签；规则型：自动标签）
+   ============================================================================ */
+
+/// 分类视图内的筛选 / 排序条件：与主列表 `AssetQuery` 的筛选子集**同口径**。
+///
+/// 为什么不直接复用 `AssetQuery`：分类视图没有目录（`dirId`）、没有内置自动标签
+/// （`autoTag`），前端也不该给分类查询送 `ids` / `libs`。这里只留四个筛选项 + 排序，
+/// 由 `to_query` 翻成 `AssetQuery` 再走 `App::list_gids` / `App::list_rule`。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ShelfFilter {
+    /// 类型筛选（`KINDS_OF` 映射后的 kind 整数）；空 = 不筛
+    pub kinds: Option<Vec<i32>>,
+    /// 搜索词（文件名 / 备注，与主列表同一个 FTS / instr 口径）
+    pub text: Option<String>,
+    /// 色桶名（red / orange / …）；空 = 不筛
+    pub color: Option<String>,
+    /// 评分下限（1–5）；None / 0 = 不筛
+    pub min_rating: Option<i32>,
+    /// `seq`（成员顺序，默认）| `mtime_desc` | `name_asc` | `size_desc` | `rating_desc`
+    pub sort: Option<String>,
+}
+
+impl ShelfFilter {
+    pub fn sort_key(&self) -> &str {
+        self.sort.as_deref().unwrap_or("seq")
+    }
+
+    fn has_conditions(&self) -> bool {
+        self.kinds.as_ref().map(|v| !v.is_empty()).unwrap_or(false)
+            || self
+                .text
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+            || self
+                .color
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+            || self.min_rating.map(|n| n > 0).unwrap_or(false)
+    }
+
+    /// 是否要求「成员顺序」（seq；默认）
+    pub fn wants_member_seq(&self) -> bool {
+        matches!(self.sort_key(), "seq" | "" | "default")
+    }
+
+    /// 成员型分类是否走"默认 seq 顺序 + 缺失占位原位"的老路（AM-0030 行为逐项不变）
+    pub fn is_member_default(&self) -> bool {
+        !self.has_conditions() && self.wants_member_seq()
+    }
+
+    fn to_query(&self, sort: &str, cursor: Option<(i64, i64)>, limit: usize) -> AssetQuery {
+        AssetQuery {
+            kinds: self.kinds.clone().filter(|v| !v.is_empty()),
+            text: self.text.clone(),
+            color: self.color.clone(),
+            min_rating: self.min_rating,
+            sort: Some(sort.to_string()),
+            cursor,
+            limit: Some(limit as i64),
+            ..Default::default()
+        }
+    }
+}
+
+/// 未知 / `seq` / 空写法一律落回 `mtime_desc`（列表默认排序，与 `db::list_assets` 一致）
+fn normalize_sort(s: &str) -> &'static str {
+    match s {
+        "name_asc" => "name_asc",
+        "size_desc" => "size_desc",
+        "rating_desc" => "rating_desc",
+        _ => "mtime_desc",
+    }
+}
+
+/// 某分类的全部成员 gid（按 `seq` 顺序；走 `idx_shelf_items_seq` 覆盖索引）。
+///
+/// 只在"带筛选或非默认排序"的查询路径上调用：成员集合要当 id 限制交给各库 SQL，
+/// 跨文件 JOIN 做不到（施工图 §5.5.3）。默认 seq 分页不读它（`resolve_page` 按页取）。
+fn all_member_gids(c: &Connection, shelf_id: i64) -> Res<Vec<i64>> {
+    let mut st = c
+        .prepare_cached(
+            "SELECT asset_gid FROM shelf_items WHERE shelf_id = ?1 ORDER BY seq",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = st.query([shelf_id]).map_err(|e| e.to_string())?;
+    let mut out: Vec<i64> = Vec::new();
+    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+        out.push(r.get(0).map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+/// `Asset` → 分类页里的 `ShelfItem`（筛选路径恒为活素材；`seq = gid` 作跨页稳定去重键）。
+fn asset_to_item(a: &Asset, root: &str) -> ShelfItem {
+    let dir_path = a
+        .path
+        .strip_suffix(&a.name)
+        .map(|s| s.trim_end_matches(['\\', '/']))
+        .unwrap_or("")
+        .to_string();
+    ShelfItem {
+        gid: Some(a.id),
+        seq: a.id,
+        added_at: a.added_at,
+        state: ItemState::Live,
+        name: a.name.clone(),
+        ext: a.ext.clone(),
+        size: a.size,
+        rel_dir: rel_dir(root, &dir_path),
+        dir_path,
+        w: a.width.map(|v| v as i32),
+        h: a.height.map(|v| v as i32),
+        mtime: a.mtime,
+        hash: None,
+    }
+}
+
+/// 下一页游标（与前端主列表 `loadPage` 的游标构造同口径）：
+/// - `name_asc`：`(已取条数, 最后一行 gid)`；
+/// - `size_desc` / `rating_desc` / `mtime_desc`：`(排序键值, 最后一行 gid)`；
+/// - 本页不满 `limit` → 没有下一页。
+fn next_query_cursor(
+    rows: &[Asset],
+    sort: &str,
+    cursor: Option<(i64, i64)>,
+    limit: usize,
+) -> Option<(i64, i64)> {
+    if rows.len() < limit {
+        return None;
+    }
+    let last = rows.last()?;
+    Some(match sort {
+        "name_asc" => (
+            cursor.map(|c| c.0.max(0)).unwrap_or(0) + rows.len() as i64,
+            last.id,
+        ),
+        "size_desc" => (last.size, last.id),
+        "rating_desc" => (last.rating as i64, last.id),
+        _ => (last.mtime, last.id),
+    })
+}
+
+fn query_page_of(assets: Vec<Asset>, libs: &[crate::Lib], next: Option<(i64, i64)>, total: i64) -> ShelfPage {
+    let items = assets
+        .iter()
+        .map(|a| {
+            let root = libs
+                .iter()
+                .find(|l| l.id == crate::ids::lib_of(a.id))
+                .map(|l| l.root.as_str())
+                .unwrap_or("");
+            asset_to_item(a, root)
+        })
+        .collect();
+    ShelfPage {
+        items,
+        next_cursor: None,
+        next_rule_cursor: None,
+        total,
+        // 筛选 / 排序路径只返回活素材（`missing = 0`）：没有缺失占位，`live = total`
+        live: Some(total),
+        next_query_cursor: next,
+    }
+}
+
+/// 某分类的全部成员 `(seq, gid)`，按 `seq` 升序（走 `idx_shelf_items_seq` 覆盖索引）。
+fn all_member_rows(c: &Connection, shelf_id: i64) -> Res<Vec<(i64, i64)>> {
+    let mut st = c
+        .prepare_cached("SELECT seq, asset_gid FROM shelf_items WHERE shelf_id = ?1 ORDER BY seq")
+        .map_err(|e| e.to_string())?;
+    let mut rows = st.query([shelf_id]).map_err(|e| e.to_string())?;
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+        out.push((
+            r.get(0).map_err(|e| e.to_string())?,
+            r.get(1).map_err(|e| e.to_string())?,
+        ));
+    }
+    Ok(out)
+}
+
+/// 成员型分类「成员顺序 + 筛选」（排序仍是 `seq`，只叠筛选条件）：
+/// 筛选只扫**成员集合**（每库把成员灌进 `am_ids` 临时表 → `db::filter_ids_temp`），
+/// 命中集按 `shelf_items.seq` 排序 + keyset 分页（游标第一维是上一页最后一条的 seq）。
+///
+/// 为什么不能直接走 `list_gids(sort=mtime_desc)`：那样顶栏写着「成员顺序」、
+/// 结果却按修改时间排 —— 口径不一致（AM-0031 自查）。这一路径只在有筛选条件时走，
+/// 无筛选默认仍由 `resolve_page` 负责（带缺失占位）。
+fn member_filtered_seq(
+    c: &Connection,
+    app: &App,
+    shelf_id: i64,
+    filter: &ShelfFilter,
+    after_seq: Option<i64>,
+    limit: usize,
+) -> Res<ShelfPage> {
+    let members = all_member_rows(c, shelf_id)?;
+    let mut q = filter.to_query("mtime_desc", None, limit);
+    q.sort = None; // 只筛不排（排由 seq 决定）
+    let gids: Vec<i64> = members.iter().map(|(_, g)| *g).collect();
+    let mut matched: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for (lib_id, locals) in crate::ids::group_by_lib(&gids) {
+        let Some(lib) = app.libs.iter().find(|l| l.id == lib_id) else {
+            continue;
+        };
+        if locals.is_empty() {
+            continue;
+        }
+        crate::paging::fill_temp_ids(&lib.conn, &locals)?;
+        for local in crate::db::filter_ids_temp(&lib.conn, &q)? {
+            matched.insert(crate::ids::gid(lib_id, local));
+        }
+    }
+    let total = members
+        .iter()
+        .filter(|(_, g)| matched.contains(g))
+        .count() as i64;
+    let floor = after_seq.unwrap_or(i64::MIN);
+    let picked: Vec<(i64, i64)> = members
+        .iter()
+        .copied()
+        .filter(|(seq, g)| *seq > floor && matched.contains(g))
+        .take(limit)
+        .collect();
+    let page_gids: Vec<i64> = picked.iter().map(|(_, g)| *g).collect();
+    let assets = app.assets_by_ids(&page_gids)?;
+    let by_id: HashMap<i64, &Asset> = assets.iter().map(|a| (a.id, a)).collect();
+    let mut items: Vec<ShelfItem> = Vec::with_capacity(picked.len());
+    for (seq, g) in &picked {
+        if let Some(a) = by_id.get(g) {
+            let root = app
+                .libs
+                .iter()
+                .find(|l| l.id == crate::ids::lib_of(*g))
+                .map(|l| l.root.as_str())
+                .unwrap_or("");
+            let mut it = asset_to_item(a, root);
+            /* 渲染顺序与前端去重键都用成员 seq（不是 gid） */
+            it.seq = *seq;
+            items.push(it);
+        }
+    }
+    let next = if picked.len() == limit {
+        picked.last().map(|(seq, g)| (*seq, *g))
+    } else {
+        None
+    };
+    Ok(ShelfPage {
+        items,
+        next_cursor: None,
+        next_rule_cursor: None,
+        total,
+        live: Some(total),
+        next_query_cursor: next,
+    })
+}
+
+/// 分类内带筛选 / 排序的一页（`am_shelf_query`，AM-0031）。
+///
+/// 成员型（分组 / 快照 / 标签）：
+/// - 条件为空且排序为 `seq` → 直接复用 `resolve_page`（seq 顺序 + 缺失占位原位）；
+/// - 否则把全部成员 gid 交给 `App::list_gids`：与主列表**同一套**筛选 / 排序 /
+///   跨库合并 keyset 分页（`list_merged`），只返回活素材（占位不参与筛选/排序），
+///   `total` 是筛选后的命中总数。
+///
+/// 规则型（`kind='rule'`）：规则条件由 `push_rule_conditions` 生成，叠加在同一套
+/// 筛选/排序上（`App::list_rule`）；`seq` 对规则无意义，按 `mtime_desc` 处理。
+pub fn resolve_query(
+    c: &Connection,
+    app: &App,
+    shelf_id: i64,
+    filter: &ShelfFilter,
+    cursor: Option<(i64, i64)>,
+    limit: usize,
+) -> Res<ShelfPage> {
+    let row = ShelfStore::get(c, shelf_id)?.ok_or_else(|| format!("没有这个分类（#{shelf_id}）"))?;
+    // 与 `list_merged` 的上限（1000）对齐：`rows.len() == limit` 才可能给出下一页游标
+    let limit = paging::clamp_limit(limit).min(1000);
+    if row.kind == ShelfKind::Rule {
+        let rule = row
+            .rule_json
+            .as_deref()
+            .and_then(crate::reg::parse_rule)
+            .ok_or_else(|| format!("「{}」的规则读不出来", row.name))?;
+        let sort = normalize_sort(filter.sort_key());
+        let q = filter.to_query(sort, cursor, limit);
+        let assets = app.list_rule(&rule, &q)?;
+        let total = app.count_rule_q(&rule, &q)?;
+        let next = next_query_cursor(&assets, sort, cursor, limit);
+        return Ok(query_page_of(assets, &app.libs, next, total));
+    }
+    if filter.is_member_default() {
+        return resolve_page(c, app, shelf_id, cursor.map(|(k, _)| k), limit);
+    }
+    if filter.wants_member_seq() {
+        return member_filtered_seq(c, app, shelf_id, filter, cursor.map(|(k, _)| k), limit);
+    }
+    let gids = all_member_gids(c, shelf_id)?;
+    let sort = normalize_sort(filter.sort_key());
+    let q = filter.to_query(sort, cursor, limit);
+    let assets = app.list_gids(&gids, &q)?;
+    let total = app.count_gids(&gids, &q)?;
+    let next = next_query_cursor(&assets, sort, cursor, limit);
+    Ok(query_page_of(assets, &app.libs, next, total))
 }
 
 #[cfg(test)]
@@ -867,5 +1187,321 @@ mod tests {
         assert_eq!(rel_dir("d:\\素材", "D:\\素材\\2024"), "2024", "大小写不敏感");
         assert_eq!(rel_dir("D:\\素材", "E:\\别的"), "E:\\别的", "跨盘原样返回");
         assert_eq!(rel_dir("", "D:\\素材"), "D:\\素材");
+    }
+
+    /* ============================================================================
+       AM-0031 · 分类视图内的筛选 / 排序（resolve_query）
+       ============================================================================ */
+
+    fn app_with_files(tag: &str, files: &[(&str, usize)]) -> (std::path::PathBuf, crate::App) {
+        let d = tmp_dir(tag);
+        let lib = d.join("lib-a");
+        std::fs::create_dir_all(&lib).unwrap();
+        for (name, size) in files {
+            std::fs::write(lib.join(name), vec![b'x'; *size]).unwrap();
+        }
+        let mut app = crate::App::open(&d).unwrap();
+        app.scan(&lib.to_string_lossy(), |_| {}).unwrap();
+        (d, app)
+    }
+
+    fn all_gids(app: &crate::App) -> Vec<i64> {
+        let q = crate::model::AssetQuery {
+            recursive: true,
+            limit: Some(1000),
+            ..Default::default()
+        };
+        app.list(&q).unwrap().into_iter().map(|a| a.id).collect()
+    }
+
+    fn names_of(page: &ShelfPage) -> Vec<String> {
+        page.items.iter().map(|i| i.name.clone()).collect()
+    }
+
+    #[test]
+    fn am0031_member_filter_sort_paging_and_default_seq() {
+        let files = [
+            ("img1.png", 100usize),
+            ("img2.png", 300),
+            ("vid1.mp4", 200),
+            ("img3.jpg", 50),
+        ];
+        let (d, mut app) = app_with_files("sf-filter", &files);
+        let gids = all_gids(&app);
+        assert_eq!(gids.len(), 4);
+        let sid =
+            ShelfStore::create(app.shelf_db(), ShelfKind::Group, "G", &ShelfOpts::default())
+                .unwrap();
+        ShelfStore::add_items(app.shelf_db(), sid, &gids).unwrap();
+        let all = app
+            .list(&crate::model::AssetQuery {
+                recursive: true,
+                limit: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+        let by_name = |n: &str| all.iter().find(|a| a.name == n).unwrap().id;
+        app.set_rating(&[by_name("img1.png")], 3).unwrap();
+        app.set_rating(&[by_name("img3.jpg")], 5).unwrap();
+        /* 评分写库后重读一份（`all` 是打分前的快照，rating 还是 0） */
+        let rated = app
+            .list(&crate::model::AssetQuery {
+                recursive: true,
+                limit: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let run = |filter: ShelfFilter, cursor: Option<(i64, i64)>, limit: usize| {
+            resolve_query(app.shelf_db(), &app, sid, &filter, cursor, limit).unwrap()
+        };
+
+        /* ① 类型筛选 + 名称排序 */
+        let p = run(
+            ShelfFilter {
+                kinds: Some(vec![crate::model::KIND_IMAGE]),
+                sort: Some("name_asc".into()),
+                ..Default::default()
+            },
+            None,
+            50,
+        );
+        assert_eq!(names_of(&p), vec!["img1.png", "img2.png", "img3.jpg"]);
+        assert_eq!(p.total, 3, "total 是筛选后命中总数");
+        assert_eq!(p.live, Some(3), "筛选路径只列活素材");
+        assert!(p.items.iter().all(|i| i.state == ItemState::Live));
+        assert!(p.next_query_cursor.is_none());
+
+        /* ② 搜索（短词 instr 口径）+ 非默认路径 */
+        let p = run(
+            ShelfFilter {
+                text: Some("img2".into()),
+                ..Default::default()
+            },
+            None,
+            50,
+        );
+        assert_eq!(names_of(&p), vec!["img2.png"]);
+        assert_eq!(p.total, 1);
+
+        /* ③ 评分下限 + 评分排序 */
+        let p = run(
+            ShelfFilter {
+                min_rating: Some(4),
+                sort: Some("rating_desc".into()),
+                ..Default::default()
+            },
+            None,
+            50,
+        );
+        assert_eq!(names_of(&p), vec!["img3.jpg"]);
+
+        /* ④ 大小降序 */
+        let p = run(
+            ShelfFilter {
+                sort: Some("size_desc".into()),
+                ..Default::default()
+            },
+            None,
+            50,
+        );
+        assert_eq!(
+            names_of(&p),
+            vec!["img2.png", "vid1.mp4", "img1.png", "img3.jpg"]
+        );
+
+        /* ⑤ keyset 翻页（rating_desc，每页 2 条）：不重不漏、评分非增、有下一页游标 */
+        let f = ShelfFilter {
+            sort: Some("rating_desc".into()),
+            ..Default::default()
+        };
+        let p1 = run(f.clone(), None, 2);
+        assert_eq!(p1.items.len(), 2);
+        let cur = p1.next_query_cursor.expect("第一页满 2 条必须给出下一页游标");
+        let p2 = run(f.clone(), Some(cur), 2);
+        assert_eq!(p2.items.len(), 2);
+        /* 与主列表同一口径：整页取满（2 条）就先给游标；多翻一页拿空页才算到底 */
+        let mut names: Vec<String> = names_of(&p1);
+        names.extend(names_of(&p2));
+        if let Some(c2) = p2.next_query_cursor {
+            let p3 = run(f, Some(c2), 2);
+            assert!(p3.items.is_empty(), "翻到底后多取一页必须是空页");
+            assert!(p3.next_query_cursor.is_none());
+        }
+        let mut uniq = names.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 4, "翻页不许重复 / 漏项：{names:?}");
+        let ratings: Vec<i32> = p1
+            .items
+            .iter()
+            .chain(p2.items.iter())
+            .map(|it| {
+                rated
+                    .iter()
+                    .find(|a| a.id == it.gid.unwrap())
+                    .map(|a| a.rating)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(ratings, vec![5, 3, 0, 0], "rating_desc：5 星 → 3 星 → 0 星");
+        assert_eq!(p1.total, 4, "每页 total 都是筛选后总数");
+
+        /* ⑥ 默认条件（无筛选 + seq）→ 仍走 resolve_page：seq 顺序 + 活素材 */
+        let p = run(ShelfFilter::default(), None, 50);
+        let expect: Vec<String> = gids
+            .iter()
+            .map(|g| all.iter().find(|a| a.id == *g).unwrap().name.clone())
+            .collect();
+        assert_eq!(names_of(&p), expect, "默认必须是成员 seq 顺序");
+        assert_eq!(p.total, 4);
+        assert!(p.next_query_cursor.is_none());
+
+        /* ⑧ 成员顺序 + 筛选：结果仍按成员 seq 排（不能偷偷退回 mtime 顺序） */
+        let p = run(
+            ShelfFilter {
+                kinds: Some(vec![crate::model::KIND_IMAGE]),
+                ..Default::default()
+            },
+            None,
+            50,
+        );
+        let expect_seq: Vec<String> = gids
+            .iter()
+            .filter_map(|g| {
+                let a = all.iter().find(|a| a.id == *g).unwrap();
+                if a.kind == crate::model::KIND_IMAGE {
+                    Some(a.name.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(names_of(&p), expect_seq, "成员顺序 + 筛选必须保持 seq 顺序");
+        assert_eq!(p.total, 3);
+        /* 同条件分页（limit=2）：第一页取 seq 前两条，第二页续上，不重不漏 */
+        let f_seq = ShelfFilter {
+            kinds: Some(vec![crate::model::KIND_IMAGE]),
+            ..Default::default()
+        };
+        let s1 = run(f_seq.clone(), None, 2);
+        assert_eq!(names_of(&s1), expect_seq[..2].to_vec());
+        let sc = s1.next_query_cursor.expect("seq 筛选第一页满 2 条要有下一页游标");
+        let s2 = run(f_seq, Some(sc), 2);
+        assert_eq!(names_of(&s2), expect_seq[2..].to_vec());
+        assert!(s2.next_query_cursor.is_none(), "只剩 1 条 → 没有下一页");
+
+        /* ⑦ 未知排序名落回 mtime_desc（不报错） */
+        let p = run(
+            ShelfFilter {
+                sort: Some("no_such_sort".into()),
+                ..Default::default()
+            },
+            None,
+            50,
+        );
+        assert_eq!(p.items.len(), 4);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn am0031_member_over_200_uses_temp_table_pushdown() {
+        /* 205 个成员 → `list_gids` 走 `am_ids` 临时表 push-down（paging 200 分界），
+           名称升序翻页 5 次（50/页）必须 205 条、有序、无重复。 */
+        let names: Vec<String> = (0..205).map(|i| format!("f{:03}.png", i)).collect();
+        let files: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 8usize)).collect();
+        let (d, app) = app_with_files("sf-large", &files);
+        let gids = all_gids(&app);
+        assert_eq!(gids.len(), 205);
+        let sid =
+            ShelfStore::create(app.shelf_db(), ShelfKind::Tag, "大标签", &ShelfOpts::default())
+                .unwrap();
+        ShelfStore::add_items(app.shelf_db(), sid, &gids).unwrap();
+        let f = ShelfFilter {
+            kinds: Some(vec![crate::model::KIND_IMAGE]),
+            sort: Some("name_asc".into()),
+            ..Default::default()
+        };
+        let mut got: Vec<String> = Vec::new();
+        let mut cursor: Option<(i64, i64)> = None;
+        let mut pages = 0;
+        loop {
+            let p = resolve_query(app.shelf_db(), &app, sid, &f, cursor, 50).unwrap();
+            pages += 1;
+            assert_eq!(p.total, 205);
+            got.extend(names_of(&p));
+            match p.next_query_cursor {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+            assert!(pages < 10, "翻页停不下来");
+        }
+        assert_eq!(pages, 5, "205 / 50 → 5 页");
+        assert_eq!(got.len(), 205, "大成员集 push-down 翻页不丢项");
+        let expect: Vec<String> = names;
+        assert_eq!(got, expect, "name_asc 全量有序");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn am0031_rule_shelf_filter_and_sort() {
+        let files = [
+            ("img1.png", 100usize),
+            ("img2.png", 300),
+            ("vid1.mp4", 200),
+            ("img3.jpg", 50),
+        ];
+        let (d, app) = app_with_files("sf-rule", &files);
+        let rule = crate::reg::AutoRule {
+            ext: vec!["png".into()],
+            ..Default::default()
+        };
+        let sid = ShelfStore::create(
+            app.shelf_db(),
+            ShelfKind::Rule,
+            "PNG 规则",
+            &ShelfOpts {
+                rule: Some(rule),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        /* 规则 ext=png 命中 img1 / img2；再叠加类型（图片）+ 搜索 img + 大小降序 */
+        let p = resolve_query(
+            app.shelf_db(),
+            &app,
+            sid,
+            &ShelfFilter {
+                kinds: Some(vec![crate::model::KIND_IMAGE]),
+                text: Some("img".into()),
+                sort: Some("size_desc".into()),
+                ..Default::default()
+            },
+            None,
+            50,
+        )
+        .unwrap();
+        assert_eq!(names_of(&p), vec!["img2.png", "img1.png"]);
+        assert_eq!(p.total, 2);
+        assert_eq!(p.live, Some(2));
+
+        /* 搜索过滤掉全部命中 → 空页 + total 0（不是把规则命中全倒出来） */
+        let p = resolve_query(
+            app.shelf_db(),
+            &app,
+            sid,
+            &ShelfFilter {
+                text: Some("vid1".into()),
+                ..Default::default()
+            },
+            None,
+            50,
+        )
+        .unwrap();
+        assert!(p.items.is_empty());
+        assert_eq!(p.total, 0);
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

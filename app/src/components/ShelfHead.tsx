@@ -38,6 +38,8 @@ export interface ShelfHeadProps {
   live: number | null;
   hideMissing: boolean;
   onToggleHideMissing: () => void;
+  /** 是否显示「隐藏缺失项」开关：筛选/排序态只列活素材、没有占位卡，传 false 隐藏（AM-0031） */
+  showHideMissing?: boolean;
   /** 关闭 / 返回浏览（父级清掉分类筛选） */
   onBack?: () => void;
   /** 拉页失败时的错误文案（贴在头部下方一条） */
@@ -51,6 +53,7 @@ export function ShelfHead({
   live,
   hideMissing,
   onToggleHideMissing,
+  showHideMissing = true,
   onBack,
   error,
 }: ShelfHeadProps) {
@@ -80,10 +83,12 @@ export function ShelfHead({
             </>
           )}
         </div>
-        <label className="shelf-hide-toggle">
-          <input type="checkbox" checked={hideMissing} onChange={onToggleHideMissing} />
-          <span>{t("shelf.view.hide_missing")}</span>
-        </label>
+        {showHideMissing && (
+          <label className="shelf-hide-toggle">
+            <input type="checkbox" checked={hideMissing} onChange={onToggleHideMissing} />
+            <span>{t("shelf.view.hide_missing")}</span>
+          </label>
+        )}
       </div>
       {error && <div className="shelf-view-error">{error}</div>}
     </>

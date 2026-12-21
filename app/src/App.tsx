@@ -42,6 +42,7 @@ import {
   type AutoRule,
   type ShelfItem,
   type ShelfKind,
+  type ShelfPage,
   type ShelfRow,
   type ShelfTagTree,
   type ScanProgress,
@@ -431,6 +432,9 @@ export default function App() {
   /** 命令面板（T27）：Ctrl/⌘ + K 唤起 */
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [sort, setSort] = useState<SortKey>("mtime_desc");
+  /* 分类视图（分组 / 快照 / 标签）自己的排序：默认 `seq` = 成员顺序（沿用 0.8 shelf 设计）；
+     与资源库的 `sort` 分开，退出分类视图互不污染（AM-0031）。 */
+  const [shelfSort, setShelfSort] = useState<SortKey>("seq");
   const [kindKey, setKindKey] = useState("all");
   const [text, setText] = useState("");
   const [debounced, setDebounced] = useState("");
@@ -619,6 +623,8 @@ export default function App() {
   const lastPick = useRef<number | null>(null);
   const shelfCursorRef = useRef<number | null>(null);
   const shelfRuleCursorRef = useRef<string | null>(null);
+  /** 筛选/排序查询（`am_shelf_query`）的游标 `[排序键, gid]`（AM-0031） */
+  const shelfQueryCursorRef = useRef<[number, number] | null>(null);
   const shelfSeqSeen = useRef<Set<number>>(new Set());
   const itemsRef = useRef<Asset[]>([]);
   itemsRef.current = items;
@@ -902,6 +908,19 @@ export default function App() {
             : "tag"
           : null;
   const shelfMode = shelfQueryActive && shelfId !== null && shelfKind !== null;
+  /* AM-0031：分类视图内的筛选 / 排序状态。成员型默认 `seq`（成员顺序）；
+     规则型没有 seq → 视作 `mtime_desc`。任一筛选或非默认排序生效时走 `am_shelf_query`
+     （与主列表同一套筛选 / 排序 / 跨库分页，只列活素材），否则仍走原 seq / 规则默认路径
+     （保留缺失占位原位显示与 0.8 默认行为）。 */
+  const shelfRuleKind = shelfKind === "rule";
+  const shelfSortEff: SortKey = shelfRuleKind && shelfSort === "seq" ? "mtime_desc" : shelfSort;
+  const shelfFiltering =
+    kindKey !== "all" ||
+    colorFilter !== null ||
+    ratingFilter !== null ||
+    debounced !== "" ||
+    (shelfRuleKind ? shelfSortEff !== "mtime_desc" : shelfSort !== "seq");
+  const shelfQueryMode = shelfMode && shelfFiltering;
 
   const buildQuery = useCallback(
     (c: [number, number] | null): Query => ({
@@ -934,6 +953,7 @@ export default function App() {
           shelfSeqSeen.current = new Set();
           shelfCursorRef.current = null;
           shelfRuleCursorRef.current = null;
+          shelfQueryCursorRef.current = null;
           setShelfRaw([]);
           setShelfMeta({ loaded: false, total: 0, live: null, error: null });
         }
@@ -950,8 +970,20 @@ export default function App() {
         setLoading(true);
         try {
           const PAGE = 200;
-          const page =
-            shelfKind === "rule"
+          const page: ShelfPage = shelfQueryMode
+            ? await source.shelfQuery(
+                shelfId,
+                {
+                  kinds: KINDS_OF[kindKey] ?? null,
+                  text: debounced,
+                  color: colorFilter,
+                  minRating: ratingFilter,
+                  sort: shelfSortEff,
+                },
+                reset ? null : shelfQueryCursorRef.current,
+                PAGE
+              )
+            : shelfKind === "rule"
               ? await source.shelfRulePage(
                   shelfId,
                   reset ? null : shelfRuleCursorRef.current,
@@ -993,13 +1025,23 @@ export default function App() {
             live: page.live,
             error: null,
           });
-          const more = shelfKind === "rule" ? page.nextRuleCursor ?? null : page.nextCursor;
-          if (shelfKind === "rule") {
+          const more = shelfQueryMode
+            ? (page.nextQueryCursor ?? null)
+            : shelfKind === "rule"
+              ? (page.nextRuleCursor ?? null)
+              : page.nextCursor;
+          if (shelfQueryMode) {
+            shelfQueryCursorRef.current = page.nextQueryCursor ?? null;
+            shelfCursorRef.current = null;
+            shelfRuleCursorRef.current = null;
+          } else if (shelfKind === "rule") {
             shelfRuleCursorRef.current = more as string | null;
             shelfCursorRef.current = null;
+            shelfQueryCursorRef.current = null;
           } else {
             shelfCursorRef.current = more as number | null;
             shelfRuleCursorRef.current = null;
+            shelfQueryCursorRef.current = null;
           }
           setDone(more == null);
           /* 详情面板常驻：与主列表一致，第一页回来默认盯住第一张 */
@@ -1082,7 +1124,7 @@ export default function App() {
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [buildQuery, cursor, dir, sort, toast, tagFilter, tagFilterIsAuto, collFilter, colorFilter, ratingFilter, snapFilter, debounced, shelfQueryActive, shelfMode, shelfId, shelfKind]
+    [buildQuery, cursor, dir, sort, toast, tagFilter, tagFilterIsAuto, collFilter, colorFilter, ratingFilter, snapFilter, debounced, shelfQueryActive, shelfMode, shelfId, shelfKind, kindKey, shelfSort, shelfSortEff, shelfQueryMode]
   );
 
   // 查询条件变化 → 重新拉第一页
@@ -1091,7 +1133,7 @@ export default function App() {
     setDone(false);
     void loadPage(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dir?.id, kindKey, debounced, sort, refreshKey, tagFilter, colorFilter, ratingFilter, collFilter, snapFilter, shelfEpoch, tagShelfId]);
+  }, [dir?.id, kindKey, debounced, sort, refreshKey, tagFilter, colorFilter, ratingFilter, collFilter, snapFilter, shelfEpoch, tagShelfId, shelfSort, shelfQueryMode]);
 
   /* 库根清单（来源提示 / 判断分组所属库是否还在）。
      跟 refreshKey 走：加库、移除库、重扫之后都要重新认一遍。 */
@@ -5393,28 +5435,28 @@ export default function App() {
         label: t("app.cmd.sort_mtime"),
         icon: "sort",
         keywords: t("app.cmd.kw_sort_mtime"),
-        run: () => setSort("mtime_desc"),
+        run: () => (shelfQueryActive ? setShelfSort("mtime_desc") : setSort("mtime_desc")),
       },
       {
         id: "sort-name",
         label: t("app.cmd.sort_name"),
         icon: "sort",
         keywords: t("app.cmd.kw_sort_name"),
-        run: () => setSort("name_asc"),
+        run: () => (shelfQueryActive ? setShelfSort("name_asc") : setSort("name_asc")),
       },
       {
         id: "sort-size",
         label: t("app.cmd.sort_size"),
         icon: "sort",
         keywords: t("app.cmd.kw_sort_size"),
-        run: () => setSort("size_desc"),
+        run: () => (shelfQueryActive ? setShelfSort("size_desc") : setSort("size_desc")),
       },
       {
         id: "sort-rating",
         label: t("app.cmd.sort_rating"),
         icon: "star",
         keywords: t("app.cmd.kw_sort_rating"),
-        run: () => setSort("rating_desc"),
+        run: () => (shelfQueryActive ? setShelfSort("rating_desc") : setSort("rating_desc")),
       },
       {
         id: "kind-all",
@@ -5627,7 +5669,7 @@ export default function App() {
     );
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dir?.id, selected?.id, selectedIds, items, selPaths, view, sort, kindKey, prefs.size, locale]);
+  }, [dir?.id, selected?.id, selectedIds, items, selPaths, view, sort, kindKey, prefs.size, locale, shelfQueryActive]);
 
   /* ---- 五个「重」子组件的回调：全部经 `useEvent` 固定引用 ----
      这五个（Tree / TagDock / CollDock / SnapshotDock / TopBar）都挂了 `memo`，
@@ -5672,6 +5714,15 @@ export default function App() {
   });
   /** 只清关键词（搜索框 ×、空态「清空搜索」） */
   const clearSearchText = useEvent(() => setText(""));
+  /** 分类视图内「清空筛选」（AM-0031）：只清类型 / 颜色 / 评分 / 关键词，**保留当前分类** */
+  const clearShelfFilters = useEvent(() => {
+    setKindKey("all");
+    setColorFilter(null);
+    setRatingFilter(null);
+    setText("");
+  });
+  /** 顶栏排序在分类视图里改的是 `shelfSort`（稳定引用，别让 TopBar 的 memo 失效） */
+  const shelfPickSort = useEvent((sk: SortKey) => setShelfSort(sk));
 
   const pickDir = useEvent((n: DirNode) => {
     /* 点目录 = 切换视图：离开标签 / 分组 / 快照，否则两个筛选叠在一起会莫名其妙 0 结果。
@@ -5775,8 +5826,9 @@ export default function App() {
 
   const pickColor = useEvent((c: string | null) => {
     setColorFilter(c);
-    /* 颜色与标签/评分/分组/快照互斥（§4.5）。以前还会和快照叠着，结果为空时看不出原因。 */
-    if (c) clearExclusive("color");
+    /* 颜色与标签/评分/分组/快照互斥（§4.5）。以前还会和快照叠着，结果为空时看不出原因。
+       AM-0031：分类视图内颜色是**叠加筛选** —— 不清分类，否则点个颜色就被踢出分组/快照。 */
+    if (c && !shelfQueryActive) clearExclusive("color");
   });
   const pickTagTop = useEvent((n: string | null) => {
     setTagFilter(n);
@@ -5799,7 +5851,8 @@ export default function App() {
   });
   const pickRating = useEvent((n: number | null) => {
     setRatingFilter(n);
-    if (n !== null) clearExclusive("rating");
+    /* AM-0031：分类视图内评分与颜色同理 —— 叠加在分类上，不清掉当前分类 */
+    if (n !== null && !shelfQueryActive) clearExclusive("rating");
   });
 
   /* 三块侧栏面板是**作为 ReactNode 传进 Tree 的**：不包 `useMemo` 的话，
@@ -6148,8 +6201,9 @@ export default function App() {
             onText={setText}
             kindKey={kindKey}
             onKind={setKindKey}
-            sort={sort}
-            onSort={setSort}
+            sort={shelfQueryActive ? shelfSortEff : sort}
+            onSort={shelfQueryActive ? shelfPickSort : setSort}
+            allowMemberOrder={shelfQueryActive && shelfKind !== "rule"}
             sizeIndex={sizeIndex}
             onSize={setSizeIndex}
             view={view}
@@ -6275,6 +6329,7 @@ export default function App() {
                 total={shelfMeta.total}
                 live={shelfMeta.live}
                 hideMissing={shelfHideMissing}
+                showHideMissing={!shelfQueryMode}
                 onToggleHideMissing={() => {
                   const next = !shelfHideMissing;
                   setShelfHideMissing(next);
@@ -6293,7 +6348,7 @@ export default function App() {
               view={view}
               sizeIndex={sizeIndex}
               selectedIds={selectedIds}
-              resetKey={`${dir?.id ?? "none"}|${kindKey}|${debounced}|${sort}|${refreshKey}|${tagFilter ?? ""}|${colorFilter ?? ""}|${ratingFilter ?? ""}|${collFilter ?? ""}|${snapFilter ?? ""}|${shelfId ?? ""}|${shelfEpoch}`}
+              resetKey={`${dir?.id ?? "none"}|${kindKey}|${debounced}|${sort}|${refreshKey}|${tagFilter ?? ""}|${colorFilter ?? ""}|${ratingFilter ?? ""}|${collFilter ?? ""}|${snapFilter ?? ""}|${shelfId ?? ""}|${shelfEpoch}|${shelfSort}`}
               onPick={pickOne}
               onPickMany={pickMany}
               onOpen={(a) => openLightbox(a)}
@@ -6305,13 +6360,29 @@ export default function App() {
               onImport={shelfQueryActive ? undefined : () => void importInto(null)}
               /* 空态要分清"这里本来没有"和"筛不到"（§4.1）：
                  后者不递「导入文件…」，改成「清空筛选 / 清空搜索」。分类视图用按 kind 的空态。 */
-              emptyFiltered={shelfQueryActive ? false : hasFilter}
+              /* AM-0031：分类视图筛选态命中 0 条 → 与资源库同一套「按当前筛选没有结果」+
+                 清空入口（清空筛选只清类型 / 颜色 / 评分 / 关键词，不清掉当前分类）。 */
+              emptyFiltered={shelfQueryActive ? shelfQueryMode : hasFilter}
               onClearFilters={
-                shelfQueryActive ? undefined : hasStructuralFilter ? clearAllFilters : undefined
+                shelfQueryActive
+                  ? shelfQueryMode && (kindKey !== "all" || colorFilter !== null || ratingFilter !== null)
+                    ? clearShelfFilters
+                    : undefined
+                  : hasStructuralFilter
+                    ? clearAllFilters
+                    : undefined
               }
-              onClearSearch={shelfQueryActive ? undefined : debounced ? clearSearchText : undefined}
-              emptyTitle={shelfQueryActive ? t(shelfEmptyTitle) : undefined}
-              emptyHint={shelfQueryActive ? t(shelfEmptyHint) : undefined}
+              onClearSearch={
+                shelfQueryActive
+                  ? shelfQueryMode && debounced
+                    ? clearSearchText
+                    : undefined
+                  : debounced
+                    ? clearSearchText
+                    : undefined
+              }
+              emptyTitle={shelfQueryActive && !shelfQueryMode ? t(shelfEmptyTitle) : undefined}
+              emptyHint={shelfQueryActive && !shelfQueryMode ? t(shelfEmptyHint) : undefined}
               onRemoveShelfItem={
                 shelfQueryActive && shelfKind !== "rule"
                   ? (it) => void removeShelfPlaceholder(it)

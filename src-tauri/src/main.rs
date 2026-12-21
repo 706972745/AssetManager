@@ -6771,6 +6771,10 @@ struct ShelfPageOut {
     next_rule_cursor: Option<String>,
     total: i64,
     live: Option<i64>,
+    /// 筛选 / 排序查询（`am_shelf_query`）的下一页游标：`[排序键, gid]`
+    /// （`name_asc` 第一维为已取条数）。默认 seq / 规则默认分页不输出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_query_cursor: Option<(i64, i64)>,
 }
 
 impl From<am_core::shelf_resolve::ShelfPage> for ShelfPageOut {
@@ -6799,6 +6803,7 @@ impl From<am_core::shelf_resolve::ShelfPage> for ShelfPageOut {
             next_rule_cursor: p.next_rule_cursor,
             total: p.total,
             live: p.live,
+            next_query_cursor: p.next_query_cursor,
         }
     }
 }
@@ -7196,6 +7201,27 @@ fn am_shelf_rule_page(
         limit,
     )
     .map(ShelfPageOut::from)
+}
+
+/// 分类视图内带筛选 / 排序的一页（AM-0031）。
+///
+/// 成员型（分组 / 快照 / 标签）与规则型（自动标签）都走 `shelf_resolve::resolve_query`：
+/// 条件全空且成员顺序 → 复用老路（seq 顺序 + 缺失占位原位）；否则与主列表同一套
+/// 筛选 / 排序 / 跨库合并分页（`App::list_gids` / `App::list_rule`）。
+/// 游标 `[排序键, gid]` 由上一次响应的 `nextQueryCursor` 原样回传。
+#[tauri::command]
+fn am_shelf_query(
+    id: i64,
+    filter: am_core::shelf_resolve::ShelfFilter,
+    cursor: Option<(i64, i64)>,
+    limit: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<ShelfPageOut, String> {
+    let limit = limit.unwrap_or(200).clamp(1, 2000) as usize;
+    let a = lock(&state);
+    let app: &App = &a;
+    am_core::shelf_resolve::resolve_query(app.shelf_db(), app, id, &filter, cursor, limit)
+        .map(ShelfPageOut::from)
 }
 
 #[tauri::command]
@@ -11008,6 +11034,52 @@ async fn am_snip_finish(
             });
             Ok(None)
         }
+        /* AM-0032（owner 2026-12-21）：Shift+中键 = 贴图 + 加入 F1 面板勾选的分组 / 快照，
+           文件**留在截图文件夹**（不调 `trash_png`，不进软件回收站）。
+           与 `peek` 的差异只在两处：① 不把图从 screenshots 挪进回收站；② 入库后走
+           `snip_auto_add_to_picked_shelves`（与 Ctrl+S 保存同一条挂载路径：只增成员、
+           不动文件；勾选是 F1 面板的会话勾选，没勾就只是"留在截图文件夹的贴图"）。
+           顺序照 Save 臂：写盘 → 关覆盖层 → 入库 → `shot://saved`（主窗刷新 + 回执）→
+           挂分类 → 贴图窗（用留在截图文件夹的原路径，不复制第二份）。 */
+        snip_native::ACTION_PEEK_SHELF => {
+            let dir = shot_dir();
+            std::fs::create_dir_all(&dir).map_err(|e| format!("建不了截图目录：{e}"))?;
+            let raw = shot_target(&dir, &today_day());
+            std::fs::write(&raw, &bytes).map_err(|e| format!("写贴图失败：{e}"))?;
+            let t_write = perf_now_ms();
+            let saved = raw.to_string_lossy().to_string();
+            let t_dims = perf_now_ms();
+            /* 先关覆盖层再开贴图（两个都是置顶窗，顺序反了贴图会被压在截图底下） */
+            close_snip();
+            if let Some(d) = LOG_DIR.get() {
+                log_runtime(d, &format!("snip peek_shelf -> {saved}（留在截图文件夹，不进回收站）"));
+            }
+            remember_shot_dir(&app);
+            let _ = app.emit("shot://saved", saved.clone());
+            snip_auto_add_to_picked_shelves(&app, &saved, "peek_shelf");
+            let Some(item) = item_of_file(&raw) else {
+                return Err("贴图生成失败".into());
+            };
+            let (label, reuse) = take_peek_label(&app);
+            let rec = PeekRecall {
+                label,
+                kind: "file".into(),
+                path: saved.clone(),
+                long_edge: PEEK_LONG_EDGE,
+                /* 与选区同尺寸、同位置（与 `peek` 臂同一口径） */
+                place: place_rect,
+                ..Default::default()
+            };
+            peeks().lock().unwrap_or_else(|e| e.into_inner()).push(rec.clone());
+            save_peeks_soon();
+            perf_mark(&rec.label, "snip_in", t_snip_in);
+            perf_mark(&rec.label, "snip_bytes", t_bytes);
+            perf_mark(&rec.label, "snip_write", t_write);
+            perf_mark(&rec.label, "snip_dims", t_dims);
+            perf_tick(&rec.label, "snip_rec");
+            spawn_peek(&app, item, rec, false, reuse).await?;
+            Ok(None)
+        }
         _ => {
             let dir = shot_dir();
             std::fs::create_dir_all(&dir).map_err(|e| {
@@ -11062,7 +11134,7 @@ async fn am_snip_finish(
                `action == "saveas"` 走的是同一个 `_` 臂，所以这里**必须**显式判 `save`
                （AC-10：只有 save 自动加入）。 */
             if action == "save" {
-                snip_auto_add_to_picked_shelves(&app, &saved);
+                snip_auto_add_to_picked_shelves(&app, &saved, "save");
             }
             Ok(Some(saved))
         }
@@ -11083,9 +11155,11 @@ fn snip_save_targets(rows: &[(i64, ShelfKind)], picks: &[i64]) -> Vec<i64> {
 }
 
 /// AM-0016：`action == "save"` 之后，把刚存下的这张图挂进**覆盖层里勾好的**分组 / 快照。
+/// AM-0032：`Shift + 中键`（`ACTION_PEEK_SHELF`）也复用这一段（`src = "peek_shelf"`），
+/// 于是"留在截图文件夹 + 加入 F1 已选分组/快照"与 Ctrl+S 的挂载语义**同一份实现**。
 ///
 /// 语义全在这一段里（ready.md AC-9 / AC-10 / AC-11 / 硬约束 6）：
-/// · **只在 `save`** 调（`copy` / `pin` / `board` / `saveas` 一律不进来）；
+/// · `src` 只进日志前缀（`snip {src} shelf` / `snip peek_shelf shelf`），语义逐字相同；
 /// · 只**增成员**：不搬文件、**不进回收站**（`trash_png` 只属于 `pin` 那条老路）；
 /// · 会话勾选是**进程内存**里的状态（`snip_native::session_save_picks`）—— 没勾过就是
 ///   空表，于是"未选时的行为与现状逐项一致"；
@@ -11097,7 +11171,7 @@ fn snip_save_targets(rows: &[(i64, ShelfKind)], picks: &[i64]) -> Vec<i64> {
 ///
 /// 锁的纪律：持 `AppState` 锁只做内存与 SQLite，**日志与 emit 全在放锁之后**
 /// （与 `am_shelf_items_remove` / `remember_shot_dir` 同一条规矩）。
-fn snip_auto_add_to_picked_shelves(app: &AppHandle, saved: &str) {
+fn snip_auto_add_to_picked_shelves(app: &AppHandle, saved: &str, src: &str) {
     let picks = snip_native::session_save_picks();
     if picks.is_empty() {
         return; /* 默认态（一个分组/快照都没勾）：与改动前逐项一致 */
@@ -11114,25 +11188,25 @@ fn snip_auto_add_to_picked_shelves(app: &AppHandle, saved: &str) {
         let gid = match app_ref.lib_for_path(saved) {
             None => {
                 logs.push(format!(
-                    "snip save shelf：目录还没进素材库，跳过加成员 {saved}"
+                    "snip {src} shelf：目录还没进素材库，跳过加成员 {saved}"
                 ));
                 None
             }
             Some(lib_id) => match app_ref.conn_for_path(saved) {
                 Err(e) => {
-                    logs.push(format!("snip save shelf：拿不到库连接（{e}），跳过加成员"));
+                    logs.push(format!("snip {src} shelf：拿不到库连接（{e}），跳过加成员"));
                     None
                 }
                 Ok(c) => match db::asset_id_by_path(c, saved) {
                     Ok(Some(local)) => Some(am_core::gid(lib_id, local)),
                     Ok(None) => {
                         logs.push(format!(
-                            "snip save shelf：索引里还没有这张图，跳过加成员 {saved}"
+                            "snip {src} shelf：索引里还没有这张图，跳过加成员 {saved}"
                         ));
                         None
                     }
                     Err(e) => {
-                        logs.push(format!("snip save shelf：查 asset id 失败（{e}）"));
+                        logs.push(format!("snip {src} shelf：查 asset id 失败（{e}）"));
                         None
                     }
                 },
@@ -11144,7 +11218,7 @@ fn snip_auto_add_to_picked_shelves(app: &AppHandle, saved: &str) {
                 Ok(v) => v,
                 Err(e) => {
                     logs.push(format!(
-                        "snip save shelf：读 shelves 失败（{e}），本次不加成员"
+                        "snip {src} shelf：读 shelves 失败（{e}），本次不加成员"
                     ));
                     Vec::new()
                 }
@@ -11159,7 +11233,7 @@ fn snip_auto_add_to_picked_shelves(app: &AppHandle, saved: &str) {
                 match ShelfStore::add_filtered(conn, app_ref, id, &[g]) {
                     Ok(rep) => {
                         logs.push(format!(
-                            "snip save shelf add id={id} name={name} inserted={} existed={} dropped={}",
+                            "snip {src} shelf add id={id} name={name} inserted={} existed={} dropped={}",
                             rep.inserted, rep.existed, rep.dropped
                         ));
                         /* 只有**真插进去了**才值得叫醒界面；本来就有的成员不必刷 */
@@ -11169,7 +11243,7 @@ fn snip_auto_add_to_picked_shelves(app: &AppHandle, saved: &str) {
                     }
                     /* AC-11：某一条失败**不许影响**其它条（已经写进去的成功项留在库里） */
                     Err(e) => logs.push(format!(
-                        "snip save shelf add SKIP id={id} name={name}：{e}"
+                        "snip {src} shelf add SKIP id={id} name={name}：{e}"
                     )),
                 }
             }
@@ -11179,7 +11253,7 @@ fn snip_auto_add_to_picked_shelves(app: &AppHandle, saved: &str) {
                     .iter()
                     .any(|(i, k)| i == id && matches!(k, ShelfKind::Group | ShelfKind::Snap))
                 {
-                    logs.push(format!("snip save shelf skip stale pick id={id}"));
+                    logs.push(format!("snip {src} shelf skip stale pick id={id}"));
                 }
             }
         }
@@ -12910,6 +12984,7 @@ fn main() {
             am_shelf_tag_tree,
             am_shelf_items_page,
             am_shelf_rule_page,
+            am_shelf_query,
             am_shelf_items_add,
             am_shelf_items_add_from_shelf,
             am_shelf_items_add_from_rule,
@@ -13111,6 +13186,58 @@ mod tests {
             super::snip_save_targets(&rows, &[]),
             Vec::<i64>::new(),
             "未勾选（默认态）= 什么都不加，与现状逐项一致"
+        );
+    }
+
+    /* ---------------- AM-0032：Shift+中键 peek_shelf 接线锁 ---------------- */
+
+    /// 分派层（`am_snip_finish` 的 `match action`）跑不起真 AppHandle，只能读源码钉住：
+    /// 1. `ACTION_PEEK_SHELF` 臂必须排在兜底 `_ =>`（= 保存到截图库）**之前** ——
+    ///    排到后面用户 Shift+中键会静默变成"保存但不贴图、也不归档"；
+    /// 2. 臂里**不许出现 `trash_png`**（本需求的核心：不放进回收站，留在截图文件夹）；
+    /// 3. 臂里必须调用 `snip_auto_add_to_picked_shelves`（加入 F1 面板已选分组/快照）。
+    #[test]
+    fn snip_peek_shelf_arm_keeps_file_and_adds_to_picked_shelves() {
+        let src = include_str!("main.rs");
+        let fin = src.find("async fn am_snip_finish(").expect("找不到 am_snip_finish");
+        let start = src[fin..]
+            .find("snip_native::ACTION_PEEK_SHELF => {")
+            .map(|i| fin + i)
+            .expect("am_snip_finish 里没有 ACTION_PEEK_SHELF 分支");
+        let rest = &src[start..];
+        let arm_end = rest
+            .find("        _ => {")
+            .map(|i| start + i)
+            .expect("ACTION_PEEK_SHELF 后面找不到兜底 `_ =>` 臂");
+        let arm = &src[start..arm_end];
+        assert!(
+            !arm.contains("trash_png"),
+            "Shift+中键（peek_shelf）不许把图收进回收站：{arm}"
+        );
+        assert!(
+            arm.contains("snip_auto_add_to_picked_shelves"),
+            "Shift+中键必须加入 F1 已选分组 / 快照：{arm}"
+        );
+        assert!(
+            arm.contains("shot_target") && arm.contains("std::fs::write"),
+            "Shift+中键必须落一张真图到截图文件夹：{arm}"
+        );
+        assert!(
+            arm.contains("spawn_peek"),
+            "Shift+中键要贴图（spawn_peek）：{arm}"
+        );
+        /* 普通 `peek` 臂仍保留 `trash_png`（AM-0028 老行为不许被顺手改掉） */
+        let pk = src[fin..]
+            .find("        \"peek\" => {")
+            .map(|i| fin + i)
+            .expect("找不到 peek 分支");
+        let pk_end = src[pk..]
+            .find("        /* AM-0003")
+            .map(|i| pk + i)
+            .expect("peek 分支后面找不到 ACTION_TO_BOARD 注释锚点");
+        assert!(
+            src[pk..pk_end].contains("trash_png"),
+            "普通中键 peek 仍应收进回收站（老行为不回归）"
         );
     }
 

@@ -103,6 +103,8 @@ const GROUPS: Group[] = [  {
       { keys: ["Ctrl", "S"], label: "shortcuts.r.annSave", hint: "shortcuts.h.annSave" },
       { keys: ["Ctrl", "Shift", "S"], label: "shortcuts.r.annSaveAs", hint: "shortcuts.h.annSaveAs" },
       { keys: [{ tk: "shortcuts.kbdMiddleClick" }], label: "shortcuts.r.annPeek", hint: "shortcuts.h.annPeek" },
+      /* AM-0032：Shift+中键 = 贴图并加入 F1 面板已选分组 / 快照（留在截图文件夹，不进回收站） */
+      { keys: ["Shift", { tk: "shortcuts.kbdMiddleClick" }], label: "shortcuts.r.annPinShelf", hint: "shortcuts.h.annPinShelf" },
       { keys: ["Enter"], label: "shortcuts.r.annStay", hint: "shortcuts.h.annStay" },
       { keys: ["V"], label: "shortcuts.r.annSelect" },
       { keys: ["R", "E", "L", "A"], label: "shortcuts.r.annShapes" },

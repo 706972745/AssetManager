@@ -739,6 +739,61 @@ export const mockSource: Source = {
       live: sh.ruleCnt ?? total,
     };
   },
+  async shelfQuery(id, filter, cursor, limit) {
+    /* 浏览器假数据版（L-04）：按主列表同口径过滤 / 排序后按偏移切片（游标第一维当偏移）。
+       真机走 `am_shelf_query`（跨库 + keyset），这里只保证点 UI 有东西看。 */
+    const rows = mockShelfItems.get(id) ?? [];
+    const pageLimit = Math.max(1, Math.min(2000, limit ?? 200));
+    const byGid = new Map<number, Asset>();
+    for (const a of assets) byGid.set(mockGid(1, a.id), a);
+    const hit = rows
+      .filter((r) => r.state === "live" && r.gid != null)
+      .map((r) => ({ r, a: byGid.get(r.gid!) }))
+      .filter((x) => !!x.a)
+      .map((x) => x.a as Asset)
+      .filter((a) => !filter.kinds || filter.kinds.includes(a.kind))
+      .filter((a) => !filter.color || (a as unknown as { color?: string }).color === filter.color)
+      .filter((a) => !filter.minRating || a.rating >= filter.minRating)
+      .filter(
+        (a) => !filter.text || a.name.toLowerCase().includes(filter.text.trim().toLowerCase()),
+      );
+    const sort = filter.sort;
+    hit.sort((x, y) => {
+      if (sort === "name_asc") return x.name.localeCompare(y.name) || x.id - y.id;
+      if (sort === "size_desc") return y.size - x.size || y.id - x.id;
+      if (sort === "rating_desc") return y.rating - x.rating || y.id - x.id;
+      return y.mtime - x.mtime || y.id - x.id;
+    });
+    const total = hit.length;
+    const from = cursor ? Math.max(0, cursor[0] || 0) : 0;
+    const slice = hit.slice(from, from + pageLimit);
+    const last = slice[slice.length - 1];
+    return {
+      items: slice.map((a) => ({
+        gid: mockGid(1, a.id),
+        seq: mockGid(1, a.id),
+        addedAt: a.addedAt ?? 0,
+        state: "live" as const,
+        name: a.name,
+        ext: a.ext,
+        size: a.size,
+        dirPath: a.path.slice(0, Math.max(0, a.path.lastIndexOf("\\"))),
+        relDir: "",
+        w: a.width ?? null,
+        h: a.height ?? null,
+        mtime: a.mtime,
+        hash: null,
+      })),
+      nextCursor: null,
+      nextRuleCursor: null,
+      total,
+      live: total,
+      nextQueryCursor:
+        slice.length === pageLimit && last
+          ? ([from + slice.length, last.id] as [number, number])
+          : null,
+    };
+  },
   async shelfItemsAdd(id, gids) {
     return addMembers(id, gids);
   },

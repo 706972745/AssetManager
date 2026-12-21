@@ -178,6 +178,13 @@ export const tauriSource: Source = {
       cursor: cursor ?? null,
       limit: limit ?? 200,
     }),
+  shelfQuery: (id, filter, cursor, limit) =>
+    invoke!<ShelfPage>("am_shelf_query", {
+      id,
+      filter,
+      cursor: cursor ?? null,
+      limit: limit ?? 200,
+    }),
   shelfItemsAdd: (id, gids) => invoke!<ShelfAddReport>("am_shelf_items_add", { id, gids }),
   shelfItemsAddFromShelf: (dst, src, cap) =>
     invoke!<ShelfAddReport>("am_shelf_items_add_from_shelf", {

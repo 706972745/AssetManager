@@ -66,7 +66,8 @@ export interface DirNode {
  */
 export type DirDeleteOutcome = { kind: "deleted" | "gone"; name: string };
 
-export type SortKey = "mtime_desc" | "name_asc" | "size_desc" | "rating_desc";
+/** 排序键：`seq` = 分类视图的「成员顺序」（shelf_items.seq；主列表不产生该值） */
+export type SortKey = "seq" | "mtime_desc" | "name_asc" | "size_desc" | "rating_desc";
 
 export interface Query {
   dirId: number | null;
@@ -567,10 +568,24 @@ export interface ShelfPage {
   nextCursor: number | null;
   /** 规则型（`kind='rule'`）的下一页游标（不透明字符串）；成员型不返回该字段 */
   nextRuleCursor?: string | null;
-  /** `item_cnt`（含占位） */
+  /** `item_cnt`（含占位）；筛选/排序查询（`am_shelf_query`）时为筛选后命中总数 */
   total: number;
-  /** `live_cnt`（null = 脏） */
+  /** `live_cnt`（null = 脏）；筛选/排序查询恒为 `total`（无缺失占位） */
   live: number | null;
+  /** 筛选/排序查询的下一页游标：`[排序键, gid]`（`name_asc` 第一维为已取条数） */
+  nextQueryCursor?: [number, number] | null;
+}
+
+/**
+ * 分类视图内的筛选 / 排序条件（后端 `ShelfFilter`，AM-0031）。
+ * 与主列表 `Query` 的筛选子集同口径；`sort === "seq"` = 成员顺序（默认）。
+ */
+export interface ShelfFilter {
+  kinds: number[] | null;
+  text: string;
+  color: string | null;
+  minRating: number | null;
+  sort: SortKey;
 }
 
 /** 分类计数明细（后端 `ShelfStats`） */
@@ -994,6 +1009,17 @@ export interface Source {
   shelfItemsPage(id: number, cursor?: number | null, limit?: number | null): Promise<ShelfPage>;
   /** 规则型（`kind='rule'`）一页命中（跨库合并；游标是不透明字符串，只回传上次的 nextRuleCursor） */
   shelfRulePage(id: number, cursor?: string | null, limit?: number | null): Promise<ShelfPage>;
+  /**
+   * 分类视图内带筛选 / 排序的一页（AM-0031）：成员型与规则型都走这条。
+   * 条件全空且 `sort === "seq"` 时后端仍走默认路径（seq + 占位）；否则与主列表同一套
+   * 筛选 / 排序 / 跨库分页，只返回活素材，游标回传上次的 `nextQueryCursor`。
+   */
+  shelfQuery(
+    id: number,
+    filter: ShelfFilter,
+    cursor?: [number, number] | null,
+    limit?: number | null,
+  ): Promise<ShelfPage>;
   /** 加成员（带存在性过滤，跨库不再静默丢弃） */
   shelfItemsAdd(id: number, gids: number[]): Promise<ShelfAddReport>;
   /** 把另一个分类的成员整批加进来（对应旧「按标签批量加」） */

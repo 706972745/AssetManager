@@ -372,6 +372,15 @@ pub struct App {
     pub journal: undo::Journal,
 }
 
+/// 跨库合并分页的成员限制来源（`App::list_merged` 用，AM-0031）。
+enum ListRestrict<'a> {
+    /// 成员型分类（分组 / 快照 / 标签）：每库只取这些库内 id
+    /// （`< 200` 内联 `IN`，`>= 200` 走连接内 `am_ids` 临时表）
+    Gids(&'a HashMap<i64, Vec<i64>>),
+    /// 规则型分类：每库 SQL 叠加 `push_rule_conditions`
+    Rule(&'a crate::reg::AutoRule),
+}
+
 /// 0.8 分类数据的访问适配（**纯加法**：旧方法一个都没动）。
 ///
 /// 为什么需要这几个方法：新的 `shelf*` 模块一律「连接由调用方借出」——
@@ -1217,9 +1226,9 @@ impl App {
         let mut q = q.clone();
         /* 0.8：**这一层不再认识"标签 / 分组 / 快照"**。那三样现在都是 `index.db` 里的
            `shelves`（同一个模型、同一个解析函数），点开分类要么走
-           `am_shelf_items_page`（分页 + 占位），要么先把 gid 取出来再用 `q.ids`
-           交到这里 —— 一条路，不是三条。所以这里不会再"按库把标签名换成 tag_id"，
-           也不可能出现"同名标签跨库合并"那种分支。
+           `am_shelf_items_page`（分页 + 占位），要么先由 `shelf_resolve::resolve_query`
+           把成员 gid 取出来再交到 `App::list_gids` —— 一条路，不是三条。所以这里不会再
+           "按库把标签名换成 tag_id"，也不可能出现"同名标签跨库合并"那种分支。
 
            仍然保留两个"后端填的"字段：
            - `ids`：这一页只许出现这些库内 id（跨库成员集合按库拆出来的）；
@@ -1264,10 +1273,34 @@ impl App {
             return Ok(rows);
         }
 
-        /* 跨库合并分页（N ≤ 3）。
-           做法：每个库各取一页（同一套排序、同一个游标），再在内存里归并取前 limit 条。
-           正确性靠一条性质：**整张表排好序的前 K 条，一定落在各库各自的前 K 条里**。
-           游标的处理是这里唯一需要动脑的地方 —— 见下面三段注释。 */
+        /* 合并分页的扫描范围：
+           - 给了 `libs` → 严格按它过滤（跨库成员集合的归属库）；
+           - 否则只查**当前库**（0.4.5 owner："普通浏览全部都要隔离"）；
+           - 没有当前库（启动瞬间还没对齐）才退回全部库，避免列表空白。 */
+        let targets: Vec<&Lib> = match &allowed_libs {
+            Some(ids) => self.libs.iter().filter(|l| ids.contains(&l.id)).collect(),
+            None => match self.current {
+                Some(id) => self.libs.iter().filter(|l| l.id == id).collect(),
+                None => self.libs.iter().collect(),
+            },
+        };
+        self.list_merged(&q, &targets, None)
+    }
+
+    /// 跨库合并分页（N ≤ 3）：主列表 / 成员型分类 / 规则型分类共用的**唯一**一份实现。
+    ///
+    /// 做法：每个库各取一页（同一套排序、同一个游标），再在内存里归并取前 limit 条。
+    /// 正确性靠一条性质：**整张表排好序的前 K 条，一定落在各库各自的前 K 条里**。
+    /// 游标的处理是这里唯一需要动脑的地方 —— 见下面三段注释。
+    ///
+    /// `restrict` 决定成员限制来源（普通列表 = None）。三路的游标调整 / 排序比较逐字一致，
+    /// 分类视图的筛选排序因此与主列表不可能分叉（AM-0031）。
+    fn list_merged(
+        &self,
+        q: &model::AssetQuery,
+        targets: &[&Lib],
+        restrict: Option<ListRestrict<'_>>,
+    ) -> Result<Vec<model::Asset>, String> {
         let limit = q.limit.unwrap_or(200).clamp(1, 1000);
         let sort = q.sort.clone().unwrap_or_else(|| "mtime_desc".into());
         let cursor = q.cursor;
@@ -1288,18 +1321,7 @@ impl App {
         };
 
         let mut all: Vec<model::Asset> = Vec::new();
-        /* 合并分页的扫描范围：
-           - 给了 `libs` → 严格按它过滤（跨库成员集合的归属库）；
-           - 否则只查**当前库**（0.4.5 owner："普通浏览全部都要隔离"）；
-           - 没有当前库（启动瞬间还没对齐）才退回全部库，避免列表空白。 */
-        let targets: Vec<&Lib> = match &allowed_libs {
-            Some(ids) => self.libs.iter().filter(|l| ids.contains(&l.id)).collect(),
-            None => match self.current {
-                Some(id) => self.libs.iter().filter(|l| l.id == id).collect(),
-                None => self.libs.iter().collect(),
-            },
-        };
-        for l in &targets {
+        for l in targets {
             let mut q2 = q.clone();
             q2.dir_id = None;
             q2.limit = Some(limit);
@@ -1333,7 +1355,29 @@ impl App {
                     q2.cursor = Some((ck, adj));
                 }
             }
-            let rows = db::list_assets(&l.conn, &q2)?;
+            let rows = match &restrict {
+                None => db::list_assets(&l.conn, &q2)?,
+                Some(ListRestrict::Rule(rule)) => {
+                    q2.ids = None;
+                    db::list_assets_rule(&l.conn, &q2, rule)?
+                }
+                Some(ListRestrict::Gids(map)) => {
+                    q2.ids = None;
+                    let Some(locals) = map.get(&l.id) else {
+                        continue;
+                    };
+                    if locals.is_empty() {
+                        continue;
+                    }
+                    if locals.len() >= paging::INLINE_IN_LIMIT {
+                        paging::fill_temp_ids(&l.conn, locals)?;
+                        db::list_assets_temp(&l.conn, &q2, None)?
+                    } else {
+                        q2.ids = Some(locals.clone());
+                        db::list_assets(&l.conn, &q2)?
+                    }
+                }
+            };
             for mut a in rows {
                 a.id = gid(l.id, a.id);
                 a.dir_id = gid(l.id, a.dir_id);
@@ -1343,6 +1387,93 @@ impl App {
         all.sort_by(|a, b| cmp_assets(a, b, &sort));
         all.truncate(limit as usize);
         Ok(all)
+    }
+
+    /// 成员型分类（分组 / 快照 / 标签）内按筛选与排序取一页（AM-0031）。
+    ///
+    /// 为什么不让命令层拼：成员集合在 `index.db`、素材在各 `lib.db`，跨文件 JOIN 做不到；
+    /// 把 gid 拆库后每库一条 SQL 是 `shelf_resolve` 早就定下的路。这里只负责把成员 gid
+    /// 当成 id 限制交给 `list_merged` —— 筛选 / 排序 / 跨库游标与主列表**同一套**。
+    pub fn list_gids(
+        &self,
+        gids: &[i64],
+        q: &model::AssetQuery,
+    ) -> Result<Vec<model::Asset>, String> {
+        let mut q = q.clone();
+        q.dir_id = None;
+        q.auto_tag = None;
+        q.ids = None;
+        q.libs = None;
+        let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (lib_id, locals) in ids::group_by_lib(gids) {
+            map.insert(lib_id, locals);
+        }
+        let targets: Vec<&Lib> = self.libs.iter().filter(|l| map.contains_key(&l.id)).collect();
+        self.list_merged(&q, &targets, Some(ListRestrict::Gids(&map)))
+    }
+
+    /// 成员型分类筛选后的命中总数（与 `list_gids` 同一 WHERE 口径，不带游标/排序）。
+    pub fn count_gids(&self, gids: &[i64], q: &model::AssetQuery) -> Result<i64, String> {
+        let mut q = q.clone();
+        q.dir_id = None;
+        q.auto_tag = None;
+        q.ids = None;
+        q.libs = None;
+        q.cursor = None;
+        q.name_cursor = None;
+        let mut n = 0i64;
+        for (lib_id, locals) in ids::group_by_lib(gids) {
+            let Some(l) = self.libs.iter().find(|l| l.id == lib_id) else {
+                continue;
+            };
+            if locals.is_empty() {
+                continue;
+            }
+            if locals.len() >= paging::INLINE_IN_LIMIT {
+                paging::fill_temp_ids(&l.conn, &locals)?;
+                n += db::count_assets_ex(&l.conn, &q, None, true)?;
+            } else {
+                q.ids = Some(locals);
+                n += db::count_assets_ex(&l.conn, &q, None, false)?;
+            }
+        }
+        Ok(n)
+    }
+
+    /// 规则型分类（kind='rule'）内按筛选与排序取一页（AM-0031）。
+    /// 规则条件只由 `push_rule_conditions` 生成，叠加在 `list_merged` 的同一套筛选/排序上。
+    pub fn list_rule(
+        &self,
+        rule: &crate::reg::AutoRule,
+        q: &model::AssetQuery,
+    ) -> Result<Vec<model::Asset>, String> {
+        let mut q = q.clone();
+        q.dir_id = None;
+        q.auto_tag = None;
+        q.ids = None;
+        q.libs = None;
+        let targets: Vec<&Lib> = self.libs.iter().collect();
+        self.list_merged(&q, &targets, Some(ListRestrict::Rule(rule)))
+    }
+
+    /// 规则型分类筛选后的命中总数（与 `list_rule` 同一 WHERE 口径）。
+    pub fn count_rule_q(
+        &self,
+        rule: &crate::reg::AutoRule,
+        q: &model::AssetQuery,
+    ) -> Result<i64, String> {
+        let mut q = q.clone();
+        q.dir_id = None;
+        q.auto_tag = None;
+        q.ids = None;
+        q.libs = None;
+        q.cursor = None;
+        q.name_cursor = None;
+        let mut n = 0i64;
+        for l in &self.libs {
+            n += db::count_assets_ex(&l.conn, &q, Some(rule), false)?;
+        }
+        Ok(n)
     }
 
     pub fn tree(&self, parent: Option<i64>) -> Result<Vec<model::DirNode>, String> {

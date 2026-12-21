@@ -948,9 +948,24 @@ fn row_to_asset(r: &rusqlite::Row) -> rusqlite::Result<Asset> {
     })
 }
 
-pub fn list_assets(c: &Connection, q: &AssetQuery) -> Res<Vec<Asset>> {
-    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
-    let sort = q.sort.as_deref().unwrap_or("mtime_desc");
+/// `AssetQuery` 的 WHERE 片段 + 绑定参数（列表 / 计数 / 规则叠加 / 临时表 id 集合共用）。
+///
+/// 抽出来只为一件事：**筛选口径只有一份**。`list_assets` / `list_assets_rule` /
+/// `list_assets_temp` / `count_assets_ex` 都走 `build_filter`，分类视图里的筛选
+/// 与主列表不可能筛出不同的行。`empty = true` = 必然空结果（`#` 前缀搜索 /
+/// 非法自动标签 / 空规则）。
+struct FilterParts {
+    where_sql: String,
+    args: Vec<Box<dyn rusqlite::ToSql>>,
+    empty: bool,
+}
+
+fn build_filter(
+    c: &Connection,
+    q: &AssetQuery,
+    rule: Option<&crate::reg::AutoRule>,
+    temp_ids: bool,
+) -> Res<FilterParts> {
     let kinds: Option<Vec<i32>> = q.kinds.clone().filter(|v| !v.is_empty());
     let text = q.text.clone().unwrap_or_default();
     let text = text.trim();
@@ -991,10 +1006,27 @@ pub fn list_assets(c: &Connection, q: &AssetQuery) -> Res<Vec<Asset>> {
         }
     }
 
+    /* 规则型分类（kind='rule'）的条件：只从 `push_rule_conditions` 来（LIKE 转义 /
+       COALESCE / needDims 都在里面）。空规则 = 0 条，不是"匹配全库"。 */
+    if let Some(r) = rule {
+        if r.is_empty() {
+            return Ok(FilterParts {
+                where_sql,
+                args,
+                empty: true,
+            });
+        }
+        push_rule_conditions(&mut where_sql, &mut args, r);
+    }
+
     /* 分组 / 指定 id 集合（0.2.x）：由 `App::list` 把全局 id 拆成各库的库内 id 再传下来。
        **空集合必须是空结果**（`AND 0`）—— 退化成"不筛"就会把整个库列出来，
-       用户点一个空分组却看到全部素材，是最容易误判成"分组没生效"的那种 bug。 */
-    if let Some(ids) = q.ids.as_ref() {
+       用户点一个空分组却看到全部素材，是最容易误判成"分组没生效"的那种 bug。
+       `temp_ids = true` 时忽略 `q.ids`，只用连接上已灌好的 `am_ids` 临时表
+       （>= 200 个成员走 push-down，SQL 文本恒定；见 `paging` 的 200 分界）。 */
+    if temp_ids {
+        where_sql.push_str(" AND a.id IN (SELECT id FROM am_ids) ");
+    } else if let Some(ids) = q.ids.as_ref() {
         if ids.is_empty() {
             where_sql.push_str(" AND 0 ");
         } else {
@@ -1015,7 +1047,11 @@ pub fn list_assets(c: &Connection, q: &AssetQuery) -> Res<Vec<Asset>> {
     let needle = if text.starts_with('#') {
         // `#` 前缀曾经是"只搜标签"：标签不在本库里了，这里给**空结果**而不是
         // 退回成"搜文件名" —— 用户敲 `#` 就是明确要找标签，混淆比空更糟。
-        return Ok(Vec::new());
+        return Ok(FilterParts {
+            where_sql,
+            args,
+            empty: true,
+        });
     } else {
         text
     };
@@ -1056,9 +1092,62 @@ pub fn list_assets(c: &Connection, q: &AssetQuery) -> Res<Vec<Asset>> {
        一律给**空结果**：用户明确按一条不存在的自动标签筛，给全库比给空更糟。 */
     if let Some(tag) = q.auto_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         match crate::autotag::parse_filter(tag) {
-            None => return Ok(Vec::new()),
+            None => {
+                return Ok(FilterParts {
+                    where_sql,
+                    args,
+                    empty: true,
+                })
+            }
             Some(f) => push_auto_filter(&mut where_sql, &mut args, &f),
         }
+    }
+
+    Ok(FilterParts {
+        where_sql,
+        args,
+        empty: false,
+    })
+}
+
+pub fn list_assets(c: &Connection, q: &AssetQuery) -> Res<Vec<Asset>> {
+    list_assets_ex(c, q, None, false)
+}
+
+/// 规则型分类内的筛选/排序列表（`push_rule_conditions` 叠加在主列表同一套筛选上）。
+pub fn list_assets_rule(
+    c: &Connection,
+    q: &AssetQuery,
+    rule: &crate::reg::AutoRule,
+) -> Res<Vec<Asset>> {
+    list_assets_ex(c, q, Some(rule), false)
+}
+
+/// 成员集合走连接内 `am_ids` 临时表的列表（调用方先用 `paging::fill_temp_ids` 灌好）。
+pub fn list_assets_temp(
+    c: &Connection,
+    q: &AssetQuery,
+    rule: Option<&crate::reg::AutoRule>,
+) -> Res<Vec<Asset>> {
+    list_assets_ex(c, q, rule, true)
+}
+
+fn list_assets_ex(
+    c: &Connection,
+    q: &AssetQuery,
+    rule: Option<&crate::reg::AutoRule>,
+    temp_ids: bool,
+) -> Res<Vec<Asset>> {
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    let sort = q.sort.as_deref().unwrap_or("mtime_desc");
+
+    let FilterParts {
+        mut where_sql,
+        mut args,
+        empty,
+    } = build_filter(c, q, rule, temp_ids)?;
+    if empty {
+        return Ok(Vec::new());
     }
 
     let order = match sort {
@@ -1096,52 +1185,52 @@ pub fn list_assets(c: &Connection, q: &AssetQuery) -> Res<Vec<Asset>> {
     }
     if !cursor_from_name {
         if let Some((k, id)) = q.cursor {
-        match sort {
-            "size_desc" => {
-                page_sql.push_str(" AND (a.size, a.id) < (?, ?) ");
-                args.push(Box::new(k));
-                args.push(Box::new(id));
-            }
-            "rating_desc" => {
-                page_sql.push_str(" AND (a.rating, a.id) < (?, ?) ");
-                args.push(Box::new(k));
-                args.push(Box::new(id));
-            }
-            "name_asc" => {
-                /* name 没法塞进 `(i64,i64)` 的游标，所以有两种来源：
-                   · 单库分页：前端只送 (已取条数, 最后一行 id)，这里用 id 反查名字；
-                   · 跨库合并：上层已经把名字查好了（`name_cursor`），直接用它 ——
-                     而且它会故意把 id 调到 i64::MAX / -1，用来"含/不含同名的行"。 */
-                let explicit = q.name_cursor.clone();
-                let last_name: Option<String> = match &explicit {
-                    Some((n, _)) => Some(n.clone()),
-                    None => c
-                        .query_row("SELECT name FROM assets WHERE id = ?1", [id], |r| r.get(0))
-                        .optional()
-                        .map_err(e2s)?,
-                };
-                match last_name {
-                    // 两边都显式写 COLLATE NOCASE：SQLite 的规则是「有显式排序规则的赢」，
-                    // 和 ORDER BY a.name COLLATE NOCASE 完全对齐，翻页才不会错位。
-                    Some(name) => {
-                        page_sql.push_str(
-                            " AND (a.name COLLATE NOCASE > ? COLLATE NOCASE \
-                              OR (a.name COLLATE NOCASE = ? COLLATE NOCASE AND a.id > ?)) ",
-                        );
-                        args.push(Box::new(name.clone()));
-                        args.push(Box::new(name));
-                        args.push(Box::new(id));
+            match sort {
+                "size_desc" => {
+                    page_sql.push_str(" AND (a.size, a.id) < (?, ?) ");
+                    args.push(Box::new(k));
+                    args.push(Box::new(id));
+                }
+                "rating_desc" => {
+                    page_sql.push_str(" AND (a.rating, a.id) < (?, ?) ");
+                    args.push(Box::new(k));
+                    args.push(Box::new(id));
+                }
+                "name_asc" => {
+                    /* name 没法塞进 `(i64,i64)` 的游标，所以有两种来源：
+                       · 单库分页：前端只送 (已取条数, 最后一行 id)，这里用 id 反查名字；
+                       · 跨库合并：上层已经把名字查好了（`name_cursor`），直接用它 ——
+                         而且它会故意把 id 调到 i64::MAX / -1，用来"含/不含同名的行"。 */
+                    let explicit = q.name_cursor.clone();
+                    let last_name: Option<String> = match &explicit {
+                        Some((n, _)) => Some(n.clone()),
+                        None => c
+                            .query_row("SELECT name FROM assets WHERE id = ?1", [id], |r| r.get(0))
+                            .optional()
+                            .map_err(e2s)?,
+                    };
+                    match last_name {
+                        // 两边都显式写 COLLATE NOCASE：SQLite 的规则是「有显式排序规则的赢」，
+                        // 和 ORDER BY a.name COLLATE NOCASE 完全对齐，翻页才不会错位。
+                        Some(name) => {
+                            page_sql.push_str(
+                                " AND (a.name COLLATE NOCASE > ? COLLATE NOCASE \
+                                  OR (a.name COLLATE NOCASE = ? COLLATE NOCASE AND a.id > ?)) ",
+                            );
+                            args.push(Box::new(name.clone()));
+                            args.push(Box::new(name));
+                            args.push(Box::new(id));
+                        }
+                        None => offset = Some(k.max(0)),
                     }
-                    None => offset = Some(k.max(0)),
+                }
+                _ => {
+                    page_sql.push_str(" AND (a.mtime, a.id) < (?, ?) ");
+                    args.push(Box::new(k));
+                    args.push(Box::new(id));
                 }
             }
-            _ => {
-                page_sql.push_str(" AND (a.mtime, a.id) < (?, ?) ");
-                args.push(Box::new(k));
-                args.push(Box::new(id));
-            }
         }
-    }
     }
 
     let offset_sql = offset.map(|o| format!(" OFFSET {} ", o)).unwrap_or_default();
@@ -1172,6 +1261,54 @@ pub fn list_assets(c: &Connection, q: &AssetQuery) -> Res<Vec<Asset>> {
                 bad += 1;
             }
         }
+    }
+    Ok(out)
+}
+
+/// 与 `list_assets_ex` 同一套筛选口径的行数（分类视图筛选态头部计数 / 规则计数用）。
+/// 不看游标与排序（只数满足 WHERE 的行）。
+pub fn count_assets_ex(
+    c: &Connection,
+    q: &AssetQuery,
+    rule: Option<&crate::reg::AutoRule>,
+    temp_ids: bool,
+) -> Res<i64> {
+    let FilterParts {
+        where_sql,
+        args,
+        empty,
+    } = build_filter(c, q, rule, temp_ids)?;
+    if empty {
+        return Ok(0);
+    }
+    let sql = format!(
+        "SELECT COUNT(*) FROM assets a JOIN dirs d ON d.id = a.dir_id WHERE {where_sql}"
+    );
+    let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+    c.query_row(&sql, refs.as_slice(), |r| r.get(0)).map_err(e2s)
+}
+
+/// 只取满足筛选条件的库内素材 id（调用方先用 `paging::fill_temp_ids` 灌好成员集合）。
+///
+/// 分类视图「成员顺序 + 筛选」路径用（AM-0031）：筛选只扫**成员集合**里的行
+/// （`am_ids` 临时表），返回匹配的库内 id；最终顺序仍由 `shelf_items.seq` 决定。
+pub fn filter_ids_temp(c: &Connection, q: &AssetQuery) -> Res<Vec<i64>> {
+    let FilterParts {
+        where_sql,
+        args,
+        empty,
+    } = build_filter(c, q, None, true)?;
+    if empty {
+        return Ok(Vec::new());
+    }
+    let sql =
+        format!("SELECT a.id FROM assets a JOIN dirs d ON d.id = a.dir_id WHERE {where_sql}");
+    let mut st = c.prepare(&sql).map_err(e2s)?;
+    let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+    let mut rows = st.query(refs.as_slice()).map_err(e2s)?;
+    let mut out: Vec<i64> = Vec::new();
+    while let Some(r) = rows.next().map_err(e2s)? {
+        out.push(r.get(0).map_err(e2s)?);
     }
     Ok(out)
 }

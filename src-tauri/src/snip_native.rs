@@ -857,6 +857,36 @@ const SUB_W: i32 = 200;
 /// 于是"两边字符串不一致"在**编译期**就不成立（D-2 从纪律变成机制，不引依赖）。
 pub const ACTION_TO_BOARD: &str = "board";
 
+/// `Shift + 中键`：贴图 + 自动加入 F1 面板勾选的分组 / 快照，文件留在截图文件夹
+/// （**不进回收站**）。与 `peek` 的差异全在 `main.rs` 的 `am_snip_finish` 分支里（AM-0032）。
+pub const ACTION_PEEK_SHELF: &str = "peek_shelf";
+
+/// 中键该交付成什么动作：Shift 按着 → `peek_shelf`，否则老行为 `peek`。
+///
+/// 纯函数（单测直接锁两态）：`WM_MBUTTONDOWN` 与长截图 `long_middle_pin` 共用这一份判断，
+/// 不许一处写 Shift 另一处忘了。
+pub fn middle_pin_action(shift: bool) -> &'static str {
+    if shift {
+        ACTION_PEEK_SHELF
+    } else {
+        "peek"
+    }
+}
+
+#[cfg(test)]
+mod middle_pin_action_tests {
+    use super::*;
+
+    #[test]
+    fn middle_pin_action_switches_on_shift() {
+        assert_eq!(middle_pin_action(false), "peek", "不按 Shift：老行为中键贴图不变");
+        assert_eq!(middle_pin_action(true), ACTION_PEEK_SHELF);
+        assert_eq!(ACTION_PEEK_SHELF, "peek_shelf");
+        assert_ne!(ACTION_PEEK_SHELF, "peek");
+        assert_ne!(ACTION_PEEK_SHELF, ACTION_TO_BOARD);
+    }
+}
+
 /// 一行菜单项的 y 偏移（相对菜单左上角）。**与旧公式逐字相同**：
 /// 旧版是 `y + 5 + i * (MENU_ITEM_H + MENU_GAP)`，一行不改地搬过来 ——
 /// 前 3 行的位置因此与改动前逐像素相等（单测钉死这条）。
@@ -6099,7 +6129,7 @@ enum TextDbl {
 /// ---- 0.8.1 减法极简（owner：「截图界面的文字排版太密集难看，参考主界面」）----
 /// 表从「15 行全画」改成「**核心 6 行常驻 + 其余 10 行折叠**」（第四列 `core`）。
 /// 表共 16 行 = 原 15 行 + 新增的 `?` 行（核心 6 = 原表 5 条高频 + `?`）。
-/// · 折叠态（默认）只画前 `KEYS_CORE_ROWS` 行；按 `?`（或 `/`）展开全部 16 行，再按收起；
+/// · 折叠态（默认）只画前 `KEYS_CORE_ROWS` 行；按 `?`（或 `/`）展开全部 17 行，再按收起；
 /// · **核心行必须排在最前面**（`KeysRow` 第 4 列只是标记，真正让"切一段"成立的是
 ///   前缀不变式 —— 单测 `keys_core_rows_are_a_prefix_within_six` 钉住）；
 /// · 这次是**减法**：一行信息都没删，只是默认不画（展开后与原 15 行逐字一致）。
@@ -6110,7 +6140,7 @@ type KeysRow = (&'static [&'static str], &'static str, &'static str, bool);
 /// 折叠态显示的高频行数（= 表里 `core == true` 的条数，单测钉住两者恒等）
 const KEYS_CORE_ROWS: usize = 6;
 
-const KEYS_ROWS: [KeysRow; 16] = [
+const KEYS_ROWS: [KeysRow; 17] = [
     /* ---------- 前 6 行 = 默认（折叠态）就看得见的高频键 ---------- */
     /* AM-0016：F1 换成「保存到分组 / 快照」多选面板（Shift+F1 同效）——
        **不再**是"重新截图"（那块能力挪进面板里的按钮，见 `draw_save_panel`）。 */
@@ -6139,9 +6169,11 @@ const KEYS_ROWS: [KeysRow; 16] = [
        （`bar_label("pin")` = 「贴图 中键」）。 */
     (&["O"], "显示 / 隐藏鼠标指针", "默认隐藏", false),
     (&["W", "A", "S", "D"], "指针移动 1 像素", "有选区时", false),
+    /* AM-0032：截图时 Shift+中键 = 贴图并加入 F1 面板勾选的分组 / 快照（留在截图文件夹，不进回收站） */
+    (&["Shift", "中键"], "贴图并加入已选分组 / 快照", "留在截图文件夹，不进回收站", false),
 ];
 
-/// 折叠态（`expanded = false`）给前 `KEYS_CORE_ROWS` 行，展开态给全部 16 行。
+/// 折叠态（`expanded = false`）给前 `KEYS_CORE_ROWS` 行，展开态给全部 17 行。
 ///
 /// **唯一取行口的入口**：`draw_keys` 与单测都走它 —— "折叠态画几行"与
 /// "面板高度按几行算"因此不可能各说各话。
@@ -17345,7 +17377,9 @@ impl Ctx {
     /// 所以长图优先、落点用取样矩形左上角 + 长图自身尺寸这些口径一个字都不用重写。
     #[cfg(not(test))]
     fn long_middle_pin(&mut self) {
-        deliver_to(self, "peek");
+        /* AM-0032：长截图里 Shift+中键同样交付 `peek_shelf`（普通中键仍是 `peek`） */
+        let shift = unsafe { GetKeyState(0x10) < 0 };
+        deliver_to(self, middle_pin_action(shift));
         unsafe { PostQuitMessage(0) };
     }
 
@@ -20255,7 +20289,10 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
             0
         }
         WM_MBUTTONDOWN => {
-            deliver("peek");
+            /* AM-0032：Shift+中键 = 贴图 + 加入 F1 已选分组 / 快照（留在截图文件夹）；
+               不按 Shift 仍是原来的中键贴图（写截图目录后进回收站）。 */
+            let shift = GetKeyState(0x10) < 0;
+            deliver(middle_pin_action(shift));
             0
         }
         WM_KEYDOWN => {
@@ -24216,7 +24253,11 @@ mod bar_preview {
         /* ② 两态取行：折叠 6 行、展开 16 行（全部） */
         assert_eq!(keys_rows_for(false).len(), KEYS_CORE_ROWS);
         assert_eq!(keys_rows_for(true).len(), KEYS_ROWS.len());
-        assert_eq!(keys_rows_for(true).len(), 16, "原 15 行 + `?` 自己那一行，一条都不许少");
+        assert_eq!(
+            keys_rows_for(true).len(),
+            17,
+            "原 15 行 + `?` 自己那一行 + AM-0032 Shift+中键，一条都不许少"
+        );
         /* ③ 核心 6 行就是 owner 点名的那几颗高频键 */
         let core = keys_rows_for(false);
         for cap in ["F1", "右键", "Tab", ",", "Ctrl", "?"] {
@@ -33938,7 +33979,7 @@ mod am0007_qa_tests {
         /* T1 加 `C`（复制色值并退出）、T2 加 `O`（显示/隐藏指针）→ 12 条变 14 条；
            0.7.0 加 `, .` / `Tab` / `WASD` → 17 条；AM-0013 撤掉 Ctrl+C 与 Esc 两行 → 15 条；
            0.8.1 加 `?`（展开 / 收起面板）一行 + **重排成「核心 6 行在前」** → 16 条 */
-        let want: [(&str, &str); 16] = [
+        let want: [(&str, &str); 17] = [
             /* ---- 前 6 行：折叠态（默认）就看得到 ---- */
             /* AM-0016：F1 从「重新截图」改成「保存到分组 / 快照（多选）」 */
             ("F1", "保存到分组"),
@@ -33958,11 +33999,13 @@ mod am0007_qa_tests {
             ("C", "复制色值并退出"),
             ("O", "隐藏鼠标指针"),
             ("W+A+S+D", "指针移动"),
+            /* AM-0032：Shift+中键 = 贴图并加入 F1 面板已选分组 / 快照 */
+            ("Shift+中键", "加入已选分组"),
         ];
         assert_eq!(
             KEYS_ROWS.len(),
-            16,
-            "面板行数必须是 16（原 15 行 + `?` 自己那一行；AM-0013 撤的 Ctrl+C / Esc 不回来）"
+            17,
+            "面板行数必须是 17（原 15 行 + `?` 那一行 + AM-0032 Shift+中键；AM-0013 撤的 Ctrl+C / Esc 不回来）"
         );
         assert_eq!(
             KEYS_CORE_ROWS, 6,
@@ -34000,9 +34043,9 @@ mod am0007_qa_tests {
                 "「{gone}」已由控件悬停气泡承载（`bar_label`），面板不许再列一遍"
             );
         }
-        /* 面板高度跟着行数走（16 行 = 展开态；折叠态见下一条） */
-        let full = KEYS_PANEL_PAD * 2 + KEYS_PANEL_ROW_H * 16 + KEYS_PANEL_FOOT_H;
-        assert_eq!(keys_panel_h(16), full);
+        /* 面板高度跟着行数走（17 行 = 展开态；折叠态见下一条） */
+        let full = KEYS_PANEL_PAD * 2 + KEYS_PANEL_ROW_H * 17 + KEYS_PANEL_FOOT_H;
+        assert_eq!(keys_panel_h(17), full);
         assert_eq!(keys_panel_h(KEYS_ROWS.len()), full);
         assert_eq!(keys_panel_h(15), KEYS_PANEL_PAD * 2 + KEYS_PANEL_ROW_H * 15 + KEYS_PANEL_FOOT_H);
     }

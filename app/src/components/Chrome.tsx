@@ -110,6 +110,8 @@ export function TitleBar({
 
 /** 排序项 → 文案 key（`t` 只能在渲染期取，所以这里只存 key） */
 const SORT_LABEL_KEY: Record<SortKey, TKey> = {
+  /* `seq` 只出现在分类视图（分组 / 快照 / 标签）：成员顺序 = `shelf_items.seq`（AM-0031） */
+  seq: "topbar.sort_member",
   mtime_desc: "topbar.sort_mtime_desc",
   name_asc: "topbar.sort_name",
   size_desc: "topbar.sort_size",
@@ -183,6 +185,7 @@ function TopBarImpl({
   onDir,
   autoTags,
   showBuiltinAutoTags = true,
+  allowMemberOrder = false,
   ruleTags,
   rating,
   onRating,
@@ -228,6 +231,8 @@ function TopBarImpl({
    *  是**元数据筛选器**，不属于「自动标签」层 —— 它们照旧读 `autoTags`，开关关掉也保持可用。
    *  所以**绝不能**靠清空 `autoTags` 来实现这个开关（那会把三个筛选器一起打死）。 */
   showBuiltinAutoTags?: boolean;
+  /** 分类视图（分组 / 快照 / 标签，非规则型）：排序菜单多一项「成员顺序」`seq`（AM-0031） */
+  allowMemberOrder?: boolean;
   /** 用户自建的规则 shelf（`kind='rule'`）：只在「标签」子菜单里跟着列出来
    *  （和内置自动标签是两套东西，不能混在一个数组里 —— 它们点开的路径不同）。 */
   ruleTags?: TagCount[];
@@ -331,7 +336,9 @@ function TopBarImpl({
     trashMode && sort === "mtime_desc" ? t("topbar.sort_deleted") : t(SORT_LABEL_KEY[sort]);
   const sortKeys: SortKey[] = trashMode
     ? ["mtime_desc", "name_asc", "size_desc"]
-    : (Object.keys(SORT_LABEL_KEY) as SortKey[]);
+    : allowMemberOrder
+      ? ["seq", "mtime_desc", "name_asc", "size_desc", "rating_desc"]
+      : ["mtime_desc", "name_asc", "size_desc", "rating_desc"];
 
   /** 颜色名（`COLOR_LABEL` 里没有的键原样显示，别让筛选按钮出现空白） */
   const colorLabel = (c: string) =>
