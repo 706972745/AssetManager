@@ -733,8 +733,8 @@ const BAR: [BarKind; 16] = [
     BarKind::Act("cancel"),
     BarKind::Act("pin"),
     BarKind::Act("save"),
-    /* 复制格：左 26px = 复制到剪贴板，右 14px = 展开输出菜单（悬停时才出现 ▾）。
-       实拍里这一格没有 ▾，所以常态**不画**，只在悬停时画 —— 见 `draw_bar`。 */
+    /* 复制格：左段「图标 + 复制」= 复制到剪贴板，右段 28px = ▾ 展开输出菜单
+       （AM-0013 起 ▾ 与分隔竖线**常态可见**；AM-081 起左段带「复制」文字）。 */
     BarKind::Act("copy"),
     BarKind::Act("more"),
 ];
@@ -1796,36 +1796,35 @@ impl Palette {
     }
 }
 
-/* ---------------- 工具栏尺寸（Snipaste 2.11.3 实拍逐格量出来的） ----------------
+/* ---------------- 工具栏尺寸（AM-081 · 参考图：白底卡片 + 图标在左文字在右） ----------------
 
-   量法：`.workbuddy/s-bar.png` 是 125% DPI 下的全屏截图（2560×1600 物理像素），
-   把工具栏区域按像素扫出来，逐个图标求连通域中心，得到：
-   · 条内高 **40**（物理像素），内容顶端 / 底端各 0 —— 格子撑满整条高度；
-   · 单格宽 **40**（13 个格子），分隔槽 **5**（里面画 1px 竖线）；
-   · 总宽 = 13×40 + 2×5 = **530**（实拍 1020..1549 = 530，逐像素吻合）；
-   · 第一个格子的左边界就是内容左边界（**没有左右内距**）——
-     实拍里蓝色选中格的左边界紧贴描边内侧，留内距会差出 10px。
+   上一版是 Snipaste 实拍量出来的「实心方格条」（高 40 / 格宽 40 / 半径 3 / 无内距）。
+   owner 给的参考图把它换成**白底圆角卡片**（48 高，圆角仍用原值 3 —— owner 2026-12-21
+   「圆角用原本的圆角值」，第一版做过的高/2 胶囊圆角已回退）、轻阴影 + 1px 边、
+   卡片左右各留 `BAR_PAD_X` 内距；**每格 = 图标（左）+ 中文短标签（右）**，
+   组间 1px 竖线（上下内缩），最右一格是**深色实心圆形「…」**。
 
-   **`BTN_W` 是绘制与命中共用的步长**（`bar_item_x` / `bar_hit` 都靠它算），
-   改的时候必须一起改：只改绘制不改命中，用户看到的就是"点上去没反应"，
-   而这类偏差在离屏预览里完全看不出来。
+   ⚠️ **一格一宽**：宽度 = 左内距 + 图标 20 + 缝 6 + 文字宽（`bar_text_w`）+ 右内距。
+   字高走 `font_px(BAR_TEXT_PX)`（125% 下自动放大），所以**没有**统一的
+   `BTN_W` 步长了 —— 宽度**只有一个来源** `bar_cell_w(k)`
+   （`bar_layout` / `bar_item_x` / `bar_hit` / `copy_more_hit` / `draw_bar` /
+   `draw_tip` / `menu_layout` / `more_layout` 全部读它）。只改绘制不改命中 = 点上去没反应；
+   只改命中不改绘制 = 画出来的格子和点得到的格子错位，离屏预览里都看不出来。
 
-   AM-0013：**复制格是唯一的例外** —— 它是一格两用（左复制 / 右展开输出菜单），
-   宽度 = `COPY_CELL_W`（`BTN_W × 2` = 80），其余 13 格仍是 `BTN_W`，
-   于是总宽 = 13×40 + 80 + 2×5 = **610**。宽度一律走 `bar_w(k)`，别再写死 40。 */
+   `BTN_W`（40）**保留**：它现在是**二级选项条**的格宽（`sub_item_w` 里那些 40px 格），
+   与主条无关了 —— 别把它当主条步长用（`SEP_W` 同理，留着给二级条的分隔槽）。
+
+   两个口径共用同一个算式 `bar_cell_w_px(k, text_h)`：
+   · `bar_w(k)` = 96dpi 版本（单测 / 离屏预览不建 DC 也要能算总宽）；
+   · `Ctx::bar_cell_w(k)` 取 `font_px(13)` 当字高 —— 96dpi 下 `font_px` 原值返回，
+     两者逐值相等；125% 下只有文字这一部分跟着放大，几何与命中同源。 */
 const BTN_W: i32 = 40;
-/// 分隔槽宽度：槽里画 1px 竖线，两边各留 2px —— 实拍 1300..1304
+/// 分隔槽宽度（**二级条**用；主条的分隔槽是 `BAR_SEP_W`）：槽里画 1px 竖线，两边各留 2
 const SEP_W: i32 = 5;
-/// **复制分裂格**的总宽（AM-0013 · owner 2026-12-16 09:10）。
+/// **复制分裂格右段**（展开输出菜单那一块）的宽度（AM-0013：14 → 28）。
 ///
-/// 原来这一格和别的格一样宽（40）：左 26 复制 + 右 14 ▾，窄到用户以为"只能点一下"，
-/// 而且 ▾ 有时只在悬停时才画（见 `draw_bar`），更难发现"还能展开更多输出"。
-/// 加一倍到 80（左 52 / 右 28）之后 ▾ 与分隔竖线**常态可见**。
-///
-/// 绘制与命中共用这一份：`bar_w` 返回它，`copy_more_hit` 用它算右段起点，
-/// `draw_bar` / `draw_tip` 用它算两段的中心。
-const COPY_CELL_W: i32 = BTN_W * 2;
-/// 复制格**右段**（展开输出菜单那一块）的宽度（AM-0013：14 → 28）。
+/// 整格宽 = 左段（图标 + 「复制」+ 左右内距）+ 1px 分隔线 + 它 —— 见 `bar_cell_w_px`。
+/// 绘制与命中共用这一份：`bar_cell_w_px` 用它算总宽，`copy_more_hit` 用它算右段起点。
 const COPY_MORE_W: i32 = 28;
 /// 箭头二级条上**样式下拉格**的宽度（R10）：图标 20 + 缝 4 + ▾ 10 + 右内距 12。
 ///
@@ -1833,16 +1832,47 @@ const COPY_MORE_W: i32 = 28;
 /// 线框 / 开口这两个靠细节区分的样式在小图标里就糊成一团。绘制与命中都读它
 /// （`sub_item_w` 是唯一来源，`subbar_items` 再据此排版）。
 const ARROW_CELL_W: i32 = 46;
-/// 条内高（内容高度；1px 描边画在这块矩形**外面**，见 `snip_plate`）
-const BAR_H: i32 = 40;
-/// Snipaste 的卡片圆角很小（实拍约 3px），不是本软件主界面的 8/12
+/// 主条 / 二级条高。旧版 40（Snipaste 方格条）；参考图是更舒展的卡片 → 48 高。
+/// 二级条沿用 `SUB_H`(40)。
+const BAR_H: i32 = 48;
+/// 卡片圆角：**owner 2026-12-21 拍板回退到原值 3**（AM-081 第一版曾按参考图做过
+/// 高/2 的胶囊圆角，owner 反馈"圆角用原本的圆角值"）—— 与 `BTN_RADIUS` / `SUB_RADIUS`
+/// 同一档小圆角，不再是胶囊。
 const BAR_RADIUS: i32 = 3;
-/// 格的圆角：选中格是**直角满格**（实拍里蓝块是方的），悬停底才用 3
+/// 二级条格的圆角（`draw_subbar` 的 hover 底用它；主条的格内 pill 用 `BAR_CELL_RADIUS`）
 const BTN_RADIUS: i32 = 3;
+/// 主条格内 hover / 选中 / 按下底的圆角：**与 `BTN_RADIUS` 同档（3）**
+/// （owner 2026-12-21：圆角回退原值；药丸的尺寸照旧，只是四个角变小）
+const BAR_CELL_RADIUS: i32 = 3;
+/// 卡片左右内距（第一格 / 最后一格与卡片边之间）
+const BAR_PAD_X: i32 = 6;
+/// 主条一格的左右内距（图标 / 文字与格边之间）
+const BAR_CELL_PAD: i32 = 10;
+/// 图标占位（`icon_px` / `act_px` / `shape_icon_px` 都按 20px 画）
+const BAR_ICON_W: i32 = 20;
+/// 图标与文字之间的缝
+const BAR_ICON_GAP: i32 = 6;
+/// 主条标签字号（px，走 `font_px` 按 DPI 缩放；`CreateFontW` 取负值）
+const BAR_TEXT_PX: i32 = 13;
+/// 标签文字宽度的安全余量：`bar_text_w` 按「全角字数 × 字高」估，
+/// GDI 实测可能再多 0–2px；少了这一档 `DT_CENTER` 的矩形会把最后一个字裁掉。
+/// 由 `bar_label_slot_width_fits_real_gdi_text` 单测钉住（真实 GDI 量出来的宽度 <= 预留宽度）。
+const BAR_TEXT_SLACK: i32 = 2;
+/// 主条分隔槽：1px 竖线 + 两侧各 6px 留白
+const BAR_SEP_W: i32 = 13;
+/// 最右「更多」圆形按钮的直径（深色实心圆 + 反色三点）
+const BAR_MORE_D: i32 = 34;
+/// 「更多」这一格的宽度（圆钮 + 两侧各 3px 缝；外沿再叠 `BAR_PAD_X` 到卡片边）
+const BAR_MORE_CELL_W: i32 = BAR_MORE_D + 6;
+/// 没有文字的兜底格宽（分隔槽 / 「…」/ 复制格以外的异常动作不会真的走到这里）
+const BAR_BTN_W: i32 = 64;
 /// 二级条与主条的间距（实拍：主条内容底 876 → 二级条内容顶 881，中间 4px 含两条描边）
 const SUB_DY: i32 = 4;
-/// 二级条内高（与主条同高）
+/// 二级条内高（与主条同高；主条 48 之后它仍是 40 高的小圆角卡）
 const SUB_H: i32 = 40;
+/// 二级条卡片的圆角（**owner 2026-12-21：与主条同回退到原值 3** —— Tip / 选中格
+/// 的实心填充也跟着用 3，方形满格不会再从圆角里戳出去）
+const SUB_RADIUS: i32 = 3;
 
 /// **画边中点把手**所需的最小边长（宽、高各自判）。
 ///
@@ -1861,19 +1891,83 @@ const SEL_HANDLE_MIN_SIDE: i32 = 24;
 
 /// 相邻两项之间的间距
 ///
-/// Snipaste 是"格子挨着格子"（实拍里 13 个格子的中心严格等距 40），
-/// 所以默认 0 —— 旧版那套"组间 10、属性内 4"的间距规则随托盘一起删掉了。
+/// 参考图的按钮之间**没有额外间隙**（留白全部由每格自己的左右内距 `BAR_CELL_PAD`
+/// 与分隔槽 `BAR_SEP_W` 撑出来），所以恒 0 —— 保留这个口子只是让布局循环不再分流。
 fn bar_gap(_prev: BarKind, _cur: BarKind) -> i32 {
     0
 }
 
-fn bar_w(k: BarKind) -> i32 {
+/// 一格的**宽度预算标签**：取这一格可能显示的最宽那个名字（空串 = 不写文字）。
+///
+/// 为什么用"最宽"而不是"当前"：马赛克格在 马赛克(3 字) / 高斯模糊(4 字) 之间切，
+/// 按当前字宽算格宽 → 切一下整条就变宽 13px、后面所有格跟着横移（按钮会在手底下跑）。
+/// 预算取最宽的 `高斯模糊`，画的时候按**真实**字宽居中（见 `bar_cell_label`）。
+fn bar_slot_label(k: BarKind) -> &'static str {
     match k {
-        BarKind::Sep => SEP_W,
-        /* AM-0013：复制分裂格是整条里唯一 2× 宽的格（左 52 复制 / 右 28 展开菜单） */
-        BarKind::Act("copy") => COPY_CELL_W,
-        _ => BTN_W,
+        BarKind::Tool(Tool::Rect) => "矩形",
+        BarKind::Tool(Tool::Arrow) => "箭头",
+        BarKind::Tool(Tool::Pen) => "铅笔",
+        BarKind::Tool(Tool::Marker) => "荧光笔",
+        BarKind::Tool(Tool::Mosaic) => "高斯模糊",
+        BarKind::Tool(Tool::Text) => "文字",
+        BarKind::Tool(Tool::Eraser) => "橡皮擦",
+        BarKind::Act("undo") => "撤销",
+        BarKind::Act("redo") => "重做",
+        BarKind::Act("cancel") => "取消",
+        BarKind::Act("pin") => "贴图",
+        BarKind::Act("save") => "保存",
+        BarKind::Act("copy") => "复制",
+        BarKind::Act("longdone") => "结束长截图",
+        _ => "",
     }
+}
+
+/// 标签文字在给定字高下的像素宽：中文全角按 1 个字高计，另留 `BAR_TEXT_SLACK`。
+///
+/// 为什么不在这里调 GDI 量：`bar_w` 是纯函数（单测 / 离屏预览不建 DC 也要算总宽），
+/// 而绘制与命中必须读**同一份**宽度。真实 GDI 宽度由 `bar_label_slot_width_fits_real_gdi_text`
+/// 单测逐条核对（必须 <= 这里预留的宽度，否则 `DT_CENTER` 会裁字）。
+fn bar_text_w(s: &str, text_h: i32) -> i32 {
+    if s.is_empty() {
+        0
+    } else {
+        s.chars().count() as i32 * text_h + BAR_TEXT_SLACK
+    }
+}
+
+/// 一格主条格子的宽度（**唯一算式**；`bar_w` 与 `Ctx::bar_cell_w` 都调它）。
+///
+/// · 分隔槽 → `BAR_SEP_W`；
+/// · 「更多」→ `BAR_MORE_CELL_W`（圆形按钮 + 两侧小缝）；
+/// · 复制分裂格 → 左段（图标 + 「复制」+ 左右内距）+ 1px 分隔线 + 右段 `COPY_MORE_W`；
+/// · 其余 → 内距 + 图标 + 缝 + 文字宽 + 内距。
+fn bar_cell_w_px(k: BarKind, text_h: i32) -> i32 {
+    match k {
+        BarKind::Sep => BAR_SEP_W,
+        BarKind::Act("more") => BAR_MORE_CELL_W,
+        BarKind::Act("copy") => {
+            BAR_CELL_PAD
+                + BAR_ICON_W
+                + BAR_ICON_GAP
+                + bar_text_w("复制", text_h)
+                + BAR_CELL_PAD
+                + 1
+                + COPY_MORE_W
+        }
+        _ => {
+            let s = bar_slot_label(k);
+            if s.is_empty() {
+                BAR_BTN_W
+            } else {
+                BAR_CELL_PAD + BAR_ICON_W + BAR_ICON_GAP + bar_text_w(s, text_h) + BAR_CELL_PAD
+            }
+        }
+    }
+}
+
+/// 96dpi 口径的格宽（单测 / 离屏预览用；`Ctx::bar_cell_w` 在 96dpi 下与它逐值相等）。
+fn bar_w(k: BarKind) -> i32 {
+    bar_cell_w_px(k, BAR_TEXT_PX)
 }
 
 /// 单个工具的名字与快捷键（悬停气泡用）
@@ -1917,8 +2011,8 @@ fn bar_label(k: BarKind) -> (&'static str, &'static str) {
             /* 长截图专用格：只出现在 `LONG_BAR`。键位写「Esc」—— 与提示条
                「Esc 结束」同一句话，两个入口一个说法。 */
             "longdone" => ("结束长截图", "Esc · 中键直接贴图"),
-            /* AM-0013：复制分裂格（80 宽）= 左 52 复制（本行就是左段气泡）/
-               右 28 展开输出菜单（`draw_tip` 在 `more_hover` 时换成「更多输出」）。
+            /* AM-0013：复制分裂格 = 左段复制（本行就是左段气泡）/ 右段 28 ▾
+               展开输出菜单（`draw_tip` 在 `more_hover` 时换成「更多输出」）。
                ▾ 与分隔竖线现在**常态可见**，所以这里不再写"点右侧 ▾"那种旧提示。 */
             "copy" => ("复制到剪贴板", "Ctrl+C"),
             _ => ("", ""),
@@ -9841,16 +9935,70 @@ impl Ctx {
         self.solidify([x - 1, y - 1, tw + 2, th + 2]);
     }
 
-    /// 工具栏位置与尺寸（宽度由 `bar_w` 累加，尺寸见 `BTN_W` 那一段注释）。
+    /// 主条一格的**标签文字**（绘制用；空串 = 这格只画图标：分隔槽 / 「更多」圆钮）。
+    ///
+    /// 形状格 / 马赛克格报**当前形态**（「椭圆」「高斯模糊」）—— 图标会随状态变，
+    /// 不写出来用户不知道当前画的是哪一个；宽度预算仍按 `bar_slot_label` 的最宽字面算。
+    fn bar_cell_label(&self, k: BarKind) -> &'static str {
+        match k {
+            BarKind::Tool(Tool::Rect) => {
+                if self.shape == Tool::Ellipse {
+                    "椭圆"
+                } else {
+                    "矩形"
+                }
+            }
+            BarKind::Tool(Tool::Mosaic) => {
+                if self.mosaic_blur {
+                    "高斯模糊"
+                } else {
+                    "马赛克"
+                }
+            }
+            _ => bar_slot_label(k),
+        }
+    }
+
+    /// 主条一格的宽度（**唯一来源**；96dpi 下与 `bar_w(k)` 逐值相等）。
+    ///
+    /// 字高走 `font_px(BAR_TEXT_PX)`：125% 下只有文字那一段放大，
+    /// 而布局（`bar_layout`）、命中（`bar_hit` / `copy_more_hit`）、
+    /// 绘制（`draw_bar`）、气泡（`draw_bar_tip`）全部读它 —— 不存在两套宽度。
+    fn bar_cell_w(&self, k: BarKind) -> i32 {
+        bar_cell_w_px(k, self.font_px(BAR_TEXT_PX).abs())
+    }
+
+    /// 一格内「图标 + 文字」的内容摆放（绘制用）：在 `[ix, ix + iw)` 里横向居中。
+    ///
+    /// 返回 `(图标中心 x, 文字槽左 x, 文字槽宽)`；`label` 为空时只摆图标（槽宽 0）。
+    /// 槽宽走 `bar_text_w`（与格宽预算同一个函数）、字号走 `font_px` ——
+    /// 画与排同一口径，125% 下不会出现"格子按 13px 算、字按 16px 画"。
+    fn bar_cell_slot(&self, ix: i32, iw: i32, label: &str) -> (i32, i32, i32) {
+        let text_h = self.font_px(BAR_TEXT_PX).abs();
+        let tw = bar_text_w(label, text_h);
+        let cw = if tw > 0 {
+            BAR_ICON_W + BAR_ICON_GAP + tw
+        } else {
+            BAR_ICON_W
+        };
+        let x0 = ix + (iw - cw) / 2;
+        if tw > 0 {
+            (x0 + BAR_ICON_W / 2, x0 + BAR_ICON_W + BAR_ICON_GAP, tw)
+        } else {
+            (x0 + BAR_ICON_W / 2, x0 + BAR_ICON_W / 2, 0)
+        }
+    }
+
+    /// 工具栏位置与尺寸（宽度由 `bar_cell_w` 累加 + 卡片左右内距，尺寸见 `BAR_H` 那一段注释）。
     fn bar_layout(&mut self) {
-        /* 实拍：**没有左右内距**（第一个格子的左边界就是内容左边界） */
-        let mut bw = 0;
+        /* 卡片左右内距（参考图：第一格 / 最后一格不贴卡片边）+ 逐格宽度 */
+        let mut bw = BAR_PAD_X * 2;
         let mut prev: Option<BarKind> = None;
         for k in self.bar_cells().iter().copied() {
             if let Some(p) = prev {
                 bw += bar_gap(p, k);
             }
-            bw += bar_w(k);
+            bw += self.bar_cell_w(k);
             prev = Some(k);
         }
         let bh = BAR_H;
@@ -9894,14 +10042,15 @@ impl Ctx {
         self.bar_cells()[i]
     }
 
-    /// 第 i 项的左上角 x（顺序累加，画与点共用同一份）
+    /// 第 i 项的左上角 x（顺序累加，画与点共用同一份）。
+    /// 起点是卡片左内距 `BAR_PAD_X`，步长是 `bar_cell_w`（**与 `bar_layout` 同一份宽度**）。
     fn bar_item_x(&self, i: usize) -> i32 {
-        let mut x = self.bar[0];
+        let mut x = self.bar[0] + BAR_PAD_X;
         for j in 0..i {
             if j > 0 {
                 x += bar_gap(self.bar_item(j - 1), self.bar_item(j));
             }
-            x += bar_w(self.bar_item(j));
+            x += self.bar_cell_w(self.bar_item(j));
         }
         x
     }
@@ -9918,7 +10067,7 @@ impl Ctx {
         }
         for i in 0..self.bar_len() {
             let ix = self.bar_item_x(i);
-            let w = bar_w(self.bar_item(i));
+            let w = self.bar_cell_w(self.bar_item(i));
             if x >= ix && x < ix + w {
                 return Some(i);
             }
@@ -9957,18 +10106,20 @@ impl Ctx {
     /// 这个点是不是落在复制格的"右段"（展开菜单的那一块）。
     ///
     /// AM-0013：右段 = 复制格**右缘往左数 `COPY_MORE_W`（28）**那一块，
-    /// 左段（`[ix, ix + COPY_CELL_W - COPY_MORE_W)` = 52px）仍然是"直接复制"。
+    /// 左段（`[ix, ix + iw - COPY_MORE_W)`）仍然是"直接复制"。
     /// 边界像素归右段（`>=`），与 `draw_bar` 画的 1px 分隔竖线同源 ——
-    /// 那条线画在 `ix + (COPY_CELL_W - COPY_MORE_W)`，也就是右段的第一个像素列。
+    /// 那条线画在 `ix + (iw - COPY_MORE_W)`，也就是右段的第一个像素列。
+    /// 整格宽走 `bar_cell_w`（AM-081 起随标签文字变宽，不再写死 80）。
     fn copy_more_hit(&self, x: i32, y: i32) -> bool {
         let Some(i) = self.bar_hit(x, y) else {
             return false;
         };
-        if !matches!(self.bar_item(i), BarKind::Act("copy")) {
+        let k = self.bar_item(i);
+        if !matches!(k, BarKind::Act("copy")) {
             return false;
         }
         let ix = self.bar_item_x(i);
-        x >= ix + COPY_CELL_W - COPY_MORE_W
+        x >= ix + self.bar_cell_w(k) - COPY_MORE_W
     }
 
     /// 切到某个工具（**只改状态，不重绘**，重绘由调用方负责）
@@ -11436,47 +11587,131 @@ impl Ctx {
         }
     }
 
+    /// 主条的**文字层**：把这一帧要画的标签一次性用 GDI 画完。
+    ///
+    /// 为什么攒起来画：像素直绘（`put`）画不了中文字形，每个格子各建一次
+    /// `CreateFontW`，16 格的条上就是 16 次字体对象来回；攒成一批只建一次。
+    /// 矩形宽 = 标签槽宽（`bar_text_w`，已留 `BAR_TEXT_SLACK`），水平居中。
+    fn draw_bar_texts(&mut self, items: &[([i32; 4], &'static str, u32)]) {
+        if items.is_empty() {
+            return;
+        }
+        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
+        unsafe {
+            let f = CreateFontW(
+                self.font_px(-BAR_TEXT_PX),
+                0,
+                0,
+                0,
+                FW_NORMAL,
+                0,
+                0,
+                0,
+                134,
+                0,
+                0,
+                5,
+                0,
+                face.as_ptr(),
+            );
+            let oldf = SelectObject(self.mem, f);
+            SetBkMode(self.mem, TRANSPARENT);
+            for (r, label, ink) in items {
+                let wide: Vec<u16> = label.encode_utf16().collect();
+                let mut rc = RectPos {
+                    left: r[0],
+                    top: r[1],
+                    right: r[0] + r[2],
+                    bottom: r[1] + r[3],
+                };
+                SetTextColor(self.mem, rgb(*ink));
+                /* DT_NOCLIP（0x0100）：槽宽只是布局预算，字形边缘的抗锯齿不许被矩形切掉；
+                   `BAR_TEXT_SLACK` 保证真实字宽 <= 槽宽，居中才不偏。 */
+                DrawTextW(
+                    self.mem,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    &mut rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | 0x0100,
+                );
+            }
+            SelectObject(self.mem, oldf);
+            DeleteObject(f);
+        }
+    }
+
     /// 主工具条。配色与层次见 `Palette` 那一段。
     ///
-    /// 三种格态（实拍 + 手感）：
-    /// · 选中 = **实心强调色直角满格 + 白图标**（Snipaste 就是这样，不是"淡底 + 彩图标"）；
-    /// · 悬停 = 圆角 3 的 hover 底；· 按下 = 再压一档的 press 底 + 图标下移 1px。
+    /// AM-081 · 参考图样式（**只改观感与排版，不动功能**）：
+    /// · 整条 = 白底**圆角卡片**（`BAR_H` = 48，圆角 3 —— owner 2026-12-21 回退原值，
+    ///   轻阴影 + 1px 边 + `pal.bg` 底）；
+    /// · 每格 = **图标（左）+ 中文短标签（右）**，内容在格内横向居中
+    ///   （`bar_cell_slot`，宽度与 `bar_cell_w` 同一个 `bar_text_w`）；
+    /// · 三态：选中 = 强调色**药丸底** + `sel_ink` 白图标白字；悬停 = `hover` 药丸；
+    ///   按下 = `press` 药丸 + 内容下移 1px；
+    /// · 分隔线 = 1px 竖线、上下各内缩 12；最右「更多」= **深色实心圆 + 反色三点**；
+    /// · 复制分裂格 = 左段「图标 + 复制」+ 1px 竖线 + 右段 ▾（两段各自 hover 底）。
     fn draw_bar(&mut self) {
         let [x, y, w, h] = self.bar;
         self.snip_plate(x, y, w, h, BAR_RADIUS);
 
+        /* 这一帧要画的文字（像素层画完、统一走 GDI；见 `draw_bar_texts`） */
+        let mut texts: Vec<([i32; 4], &'static str, u32)> = Vec::new();
+        let cy0 = y + h / 2;
         for i in 0..self.bar_len() {
             let k = self.bar_item(i);
             let ix = self.bar_item_x(i);
-            let iw = bar_w(k);
+            let iw = self.bar_cell_w(k);
             let hover = self.hover == Some(i);
             let press = self.press == Some(i);
+            /* 格内高亮底：横缩 3、纵缩 4 → 高 40、圆角 3（与 `BTN_RADIUS` 同档），不顶卡片边 */
+            let (p0x, p0y, p1x, p1y) = (ix + 3, y + 4, ix + iw - 3, y + h - 4);
             match k {
                 BarKind::Sep => {
-                    /* 实拍：1px 竖线，上下各内缩 11（条高 40 里就 18 高） */
+                    /* 1px 竖线，上下各内缩 12（48 高的条里留 24 高） */
                     let px = ix + iw / 2;
-                    self.pfill(px, y + 11, px + 1, y + h - 11, self.pal.sep);
+                    self.pfill(px, y + 12, px + 1, y + h - 12, self.pal.sep);
+                }
+                BarKind::Act("more") => {
+                    /* 最右「更多」= **深色实心圆形按钮**（参考图）：
+                       · 常态：`pal.icon` 实心圆（浅色主题下就是深灰圆）+ `pal.bg` 三点；
+                       · 悬停：外圈 `pal.hover` 光晕（与药丸同色，一眼看出可点）；
+                       · 按下：圆底换 `pal.active`、三点换 `pal.sel_ink`（与选中态同语义）。
+                       命中仍是原来的 `Act("more")` 整格（`bar_hit`），面板逻辑一字未动。 */
+                    let cx = ix + iw / 2;
+                    let rad = BAR_MORE_D as f32 / 2.0;
+                    if hover {
+                        self.pdisc_aa(cx as f32, cy0 as f32, rad + 3.0, self.pal.hover);
+                    }
+                    let disc = if press {
+                        self.pal.active
+                    } else {
+                        self.pal.icon
+                    };
+                    self.pdisc_aa(cx as f32, cy0 as f32, rad, disc);
+                    let dots = if press {
+                        self.pal.sel_ink
+                    } else {
+                        self.pal.bg
+                    };
+                    for dx in [-6i32, 0, 6] {
+                        self.pdisc_aa((cx + dx) as f32, cy0 as f32, 1.8, dots);
+                    }
                 }
                 BarKind::Tool(_) => {
                     let active = self.cell_active(k);
                     if active {
-                        self.pfill(ix, y, ix + iw, y + h, self.pal.active);
+                        self.pfill_round(p0x, p0y, p1x, p1y, BAR_CELL_RADIUS, self.pal.active);
                     } else if press {
-                        self.pfill(ix + 2, y + 2, ix + iw - 2, y + h - 2, self.pal.press);
+                        self.pfill_round(p0x, p0y, p1x, p1y, BAR_CELL_RADIUS, self.pal.press);
                     } else if hover {
-                        self.pfill_round(
-                            ix + 2,
-                            y + 2,
-                            ix + iw - 2,
-                            y + h - 2,
-                            BTN_RADIUS,
-                            self.pal.hover,
-                        );
+                        self.pfill_round(p0x, p0y, p1x, p1y, BAR_CELL_RADIUS, self.pal.hover);
                     }
                     let t = self.cell_tool(k).unwrap_or(Tool::Rect);
                     let ink = if active { self.pal.sel_ink } else { self.pal.icon };
-                    let cx = ix + iw / 2;
-                    let cy = y + h / 2 + i32::from(press);
+                    let label = self.bar_cell_label(k);
+                    let (icon_cx, text_x, text_w) = self.bar_cell_slot(ix, iw, label);
+                    let cy = cy0 + i32::from(press);
                     if matches!(k, BarKind::Tool(Tool::Rect)) {
                         /* 形状格画"矩形+椭圆"的合成图标（实拍如此） */
                         let cellbg = if active {
@@ -11488,113 +11723,120 @@ impl Ctx {
                         } else {
                             self.pal.bg
                         };
-                        self.shape_icon_px(cx as f32, cy as f32, 20.0, ink, cellbg);
+                        self.shape_icon_px(icon_cx as f32, cy as f32, 20.0, ink, cellbg);
                     } else {
-                        self.icon_px(cx, cy, t, ink);
+                        self.icon_px(icon_cx, cy, t, ink);
+                    }
+                    if !label.is_empty() {
+                        texts.push(([text_x, y + i32::from(press), text_w, h], label, ink));
                     }
                 }
                 BarKind::Act(a) => {
                     if a == "copy" {
-                        /* **复制分裂格**（AM-0013）：整格 80 = 左 52「复制到剪贴板」
-                           + 右 28「展开输出菜单」。两段是**两个入口**，所以：
-                           · 悬停底**按段画**（鼠标在哪段只亮哪段，整格一起亮会又糊回一格）；
-                           · 分隔竖线 + ▾ **常态可见**（不再只在悬停时才出现）——
-                             这是这一轮的目的：让"还能展开更多输出"一眼看得见。 */
+                        /* **复制分裂格**（AM-0013 起两段是两个入口；AM-081 起左段带「复制」文字）：
+                           整格宽 = 左段（图标 + 文字 + 内距）+ 1px 分隔线 + 右段 ▾（`COPY_MORE_W`）。
+                           · 悬停底 / 按下底**按段画**（鼠标在哪段只亮哪段）；
+                           · 分隔竖线 + ▾ **常态可见**。 */
                         let lw = iw - COPY_MORE_W;
                         if press {
-                            self.pfill_round(
-                                ix + 2,
-                                y + 2,
-                                ix + iw - 2,
-                                y + h - 2,
-                                BTN_RADIUS,
-                                self.pal.press,
-                            );
+                            self.pfill_round(p0x, p0y, p1x, p1y, BAR_CELL_RADIUS, self.pal.press);
                         } else if hover && self.more_hover {
-                            /* 右段自己的悬停底（与分隔线各留 1px 缝，不压到左段） */
+                            /* 右段自己的悬停底（与分隔线隔 1px，不压到它） */
                             self.pfill_round(
                                 ix + lw + 1,
-                                y + 2,
-                                ix + iw - 2,
-                                y + h - 2,
-                                BTN_RADIUS,
+                                p0y,
+                                ix + iw - 3,
+                                p1y,
+                                BAR_CELL_RADIUS,
                                 self.pal.hover,
                             );
                         } else if hover {
                             self.pfill_round(
-                                ix + 2,
-                                y + 2,
-                                ix + lw - 1,
-                                y + h - 2,
-                                BTN_RADIUS,
+                                p0x,
+                                p0y,
+                                ix + lw,
+                                p1y,
+                                BAR_CELL_RADIUS,
                                 self.pal.hover,
                             );
                         }
-                        /* 复制图标画在**左段中心**（`lw / 2` = 26），不是整格中心 */
-                        self.act_px(
-                            ix + lw / 2,
-                            y + h / 2 + i32::from(press),
-                            "copy",
-                            self.pal.icon,
-                        );
+                        let label = self.bar_cell_label(k);
+                        /* 左段的「图标 + 文字」在**左段**（`[ix, ix + lw)`）里居中，不是整格中心 */
+                        let (icon_cx, text_x, text_w) = self.bar_cell_slot(ix, lw, label);
+                        let cy = cy0 + i32::from(press);
+                        self.act_px(icon_cx, cy, "copy", self.pal.icon);
+                        if !label.is_empty() {
+                            texts.push((
+                                [text_x, y + i32::from(press), text_w, h],
+                                label,
+                                self.pal.icon,
+                            ));
+                        }
                         let sx = ix + lw;
-                        /* 1px 分隔竖线（右段的第一个像素列就是它） */
-                        self.pfill(sx, y + 11, sx + 1, y + h - 11, self.pal.sep);
-                        /* 中点 = `y + h/2`。**别写成 `(y + h)/2`** —— 那算的是
-                           "条顶与条高之和的一半"（绝对坐标混进高度），
-                           会把 ▾ 画到条上方一百多像素的截图内容里（QA 2026-12 抓到的真 bug：
-                           离屏预览里 ▾ 出现在 y≈143，而条在 y=250）。 */
+                        /* 1px 分隔竖线（右段的第一个像素列就是它，与 `copy_more_hit` 同列） */
+                        self.pfill(sx, y + 12, sx + 1, y + h - 12, self.pal.sep);
+                        /* ▾ 在右段正中：右段 = `[ix + lw, ix + iw)`（含分隔线那一列） */
                         self.draw_icon(
                             (sx + COPY_MORE_W / 2) as f32,
-                            (y + h / 2) as f32,
+                            cy0 as f32,
                             10.0,
                             "chevron",
                             self.pal.icon,
                         );
                     } else {
                         if press {
-                            self.pfill(ix + 2, y + 2, ix + iw - 2, y + h - 2, self.pal.press);
+                            self.pfill_round(p0x, p0y, p1x, p1y, BAR_CELL_RADIUS, self.pal.press);
                         } else if hover {
                             if a == "cancel" {
-                                /* 取消是唯一带危险色的格子：悬停 = danger 14% */
+                                /* 取消是唯一带危险色的格子：悬停 = danger 14% 药丸 */
                                 self.pfill_round_a(
-                                    ix + 2,
-                                    y + 2,
-                                    ix + iw - 2,
-                                    y + h - 2,
-                                    BTN_RADIUS,
+                                    p0x,
+                                    p0y,
+                                    p1x,
+                                    p1y,
+                                    BAR_CELL_RADIUS,
                                     self.pal.danger,
                                     0.14,
                                 );
                             } else {
                                 self.pfill_round(
-                                    ix + 2,
-                                    y + 2,
-                                    ix + iw - 2,
-                                    y + h - 2,
-                                    BTN_RADIUS,
+                                    p0x,
+                                    p0y,
+                                    p1x,
+                                    p1y,
+                                    BAR_CELL_RADIUS,
                                     self.pal.hover,
                                 );
                             }
                         }
-                        /* 没有可撤/可重做的操作时图标**置灰**（实拍 `s-right.png` 里
-                           撤销/重做就是灰的）。只改墨色，不改"能不能点"——
-                           点一下仍然是无害的空操作。 */
+                        /* 没有可撤/可重做的操作时图标与文字**一起置灰**（实拍 `s-right.png`
+                           里撤销/重做就是灰的）。只改墨色，不改"能不能点"——点一下仍然是无害空操作。 */
                         let empty = (a == "undo" && self.ops.is_empty())
                             || (a == "redo" && self.redo.is_empty());
                         let ink = if a == "cancel" && (hover || press) {
                             self.pal.danger
                         } else if empty {
                             self.pal.text3
+                        } else if a == "longdone" {
+                            /* 长截图的"结束"是那一屏的主出口 → 普通态用强调色 */
+                            self.pal.accent
                         } else {
                             self.pal.icon
                         };
-                        self.act_px(ix + iw / 2, y + h / 2 + i32::from(press), a, ink);
+                        let label = self.bar_cell_label(k);
+                        let (icon_cx, text_x, text_w) = self.bar_cell_slot(ix, iw, label);
+                        let cy = cy0 + i32::from(press);
+                        self.act_px(icon_cx, cy, a, ink);
+                        if !label.is_empty() {
+                            texts.push(([text_x, y + i32::from(press), text_w, h], label, ink));
+                        }
                     }
                 }
             }
         }
-        /* 图标是像素直绘（alpha 由 put 写满），但主条上还有分隔线等元素；一并固化更省心 */
+        /* 文字层（GDI）在像素层之后、`solidify` 之前：ClearType 写的 alpha 由 solidify 拉满 */
+        self.draw_bar_texts(&texts);
+        /* 图标是像素直绘（alpha 由 put 写满），但主条上还有分隔线 / 文字等元素；一并固化更省心 */
         self.solidify([x, y, w, h]);
     }
 
@@ -11640,7 +11882,7 @@ impl Ctx {
             return;
         }
         let [bx, by, bw, bh] = self.subbar;
-        self.snip_plate(bx, by, bw, bh, BAR_RADIUS);
+        self.snip_plate(bx, by, bw, bh, SUB_RADIUS);
         let (items, _) = self.subbar_items();
         let ink = self.pal.icon;
         /* (矩形, 文本, 粗体, 斜体, 字号px, 颜色) —— 颜色必须逐项带：
@@ -11662,7 +11904,7 @@ impl Ctx {
                        ⚠️ **预览故意画实色**（`pal.sel_ink` + `pdisc_aa`），不跟着荧光笔
                        做半透明：这一格只有 40×34，圆点最大 18px，半透明压在蓝底上
                        就是一团糊 —— "看得清"比"和画布上一致"重要。 */
-                    self.pfill(ix, iy, ix + iw, iy + ih, self.pal.active);
+                    self.pfill_round(ix, iy, ix + iw, iy + ih, SUB_RADIUS, self.pal.active);
                     let d = self.tip_diameter();
                     self.pdisc_aa(
                         (ix + iw / 2) as f32,
@@ -11696,7 +11938,7 @@ impl Ctx {
                 SubKind::Shape(t) => {
                     let on = self.shape == t;
                     if on {
-                        self.pfill(ix, iy, ix + iw, iy + ih, self.pal.active);
+                        self.pfill_round(ix, iy, ix + iw, iy + ih, SUB_RADIUS, self.pal.active);
                     } else if hover {
                         self.pfill_round(
                             ix + 2,
@@ -11847,7 +12089,7 @@ impl Ctx {
                         _ => self.text_stroke,
                     };
                     if on {
-                        self.pfill(ix, iy, ix + iw, iy + ih, self.pal.active);
+                        self.pfill_round(ix, iy, ix + iw, iy + ih, SUB_RADIUS, self.pal.active);
                     } else if hover {
                         self.pfill_round(
                             ix + 2,
@@ -12223,7 +12465,7 @@ impl Ctx {
         let mut right = self.bar[0] + self.bar[2];
         for i in 0..self.bar_len() {
             if matches!(self.bar_item(i), BarKind::Act("copy")) {
-                right = self.bar_item_x(i) + bar_w(self.bar_item(i));
+                right = self.bar_item_x(i) + self.bar_cell_w(self.bar_item(i));
             }
         }
         /* 出屏翻转：下方放不下就弹到工具栏**上方**，下限夹到 4（再夹就贴屏幕顶了）。
@@ -12336,7 +12578,7 @@ impl Ctx {
             self.more = [0; 4];
             return;
         };
-        let right = self.bar_item_x(i) + bar_w(self.bar_item(i));
+        let right = self.bar_item_x(i) + self.bar_cell_w(self.bar_item(i));
         let x = (right - w).max(4).min((self.w - w - 4).max(4));
         let anchor_bottom = if self.subbar[2] > 0 && self.subbar[0] + self.subbar[2] > x {
             self.subbar[1] + self.subbar[3]
@@ -13327,17 +13569,17 @@ impl Ctx {
             let ix = self.bar_item_x(i);
             let cx = match k {
                 /* AM-0013：复制分裂格的气泡要贴在**鼠标所在那一段**的上方
-                   （左 52 的复制 / 右 28 的更多输出），不贴在整格中心 ——
+                   （左段「图标 + 复制」/ 右段 28 的更多输出），不贴在整格中心 ——
                    否则右段的气泡会偏到左段头顶去。 */
                 BarKind::Act("copy") => {
-                    let lw = bar_w(k) - COPY_MORE_W;
+                    let lw = self.bar_cell_w(k) - COPY_MORE_W;
                     if self.more_hover {
                         ix + lw + COPY_MORE_W / 2
                     } else {
                         ix + lw / 2
                     }
                 }
-                _ => ix + bar_w(k) / 2,
+                _ => ix + self.bar_cell_w(k) / 2,
             };
             /* 二级条在下方时，气泡贴**主条上沿**，否则会被二级条顶掉 */
             self.draw_tip(k, cx, self.bar[1]);
@@ -21410,16 +21652,16 @@ mod bar_preview {
             .expect("预览要预览的那一格不在 BAR 里")
     }
 
-    /// 主条总宽 —— **与产品自己的 `bar_layout` 同一个口径**：左内距 20 + 所有项宽 + 所有间隙。
+    /// 一串格子的总宽 —— **与产品自己的 `bar_layout` 同一个口径**：
+    /// 卡片左右内距 `BAR_PAD_X` × 2 + 所有项宽（`bar_w`，96dpi）+ 所有间隙。
     ///
-    /// AM-0004 修正：以前这里写的是 `10 + Σw + tail_w`（**不含任何间隙**），
-    /// 于是预览里的卡片比实际窄 76px ——「取消」那一格被画到卡片**外面**，
-    /// 而 T02 判据"条宽实测 = 615"也因此永远判不出。
-    /// 这不是改判据，是把测试脚手架的口径对齐 `bar_layout`（产品那边一行没动）。 */
-    fn bar_total_w() -> i32 {
-        let mut bw = 0;
+    /// AM-081：主条改成一格一宽（图标 + 文字标签）之后，总宽不再是一个固定数
+    /// （`13×BTN_W + 80 + 2×SEP_W` 那套已作废）—— 但口径仍与产品 `bar_layout` 逐项同源：
+    /// 同一份 `bar_w(k)`、同一份 `BAR_PAD_X`。测试要断总宽就调它，别写死数字。
+    fn bar_cells_total_w(cells: &[BarKind]) -> i32 {
+        let mut bw = BAR_PAD_X * 2;
         let mut prev: Option<BarKind> = None;
-        for k in BAR.iter().copied() {
+        for k in cells.iter().copied() {
             if let Some(p) = prev {
                 bw += bar_gap(p, k);
             }
@@ -21427,6 +21669,36 @@ mod bar_preview {
             prev = Some(k);
         }
         bw
+    }
+
+    /// 主条总宽（= `bar_cells_total_w(&BAR)`）。
+    fn bar_total_w() -> i32 {
+        bar_cells_total_w(&BAR)
+    }
+
+    /// 把画布一块按整数倍放大后存到指定文件（交付自查用的预览裁切图）。
+    fn save_crop_zoom(
+        c: &Ctx,
+        path: &std::path::Path,
+        x0: i32,
+        y0: i32,
+        zw: i32,
+        zh: i32,
+        s: i32,
+    ) {
+        let (w, h) = (c.w, c.h);
+        let px = unsafe { std::slice::from_raw_parts(c.bits, (w * h * 4) as usize) };
+        let mut tile = vec![0u8; (zw * s * zh * s * 4) as usize];
+        for y in 0..zh * s {
+            for x in 0..zw * s {
+                let sx = (x0 + x / s).clamp(0, w - 1);
+                let sy = (y0 + y / s).clamp(0, h - 1);
+                let so = ((sy * w + sx) * 4) as usize;
+                let dof = ((y * zw * s + x) * 4) as usize;
+                tile[dof..dof + 4].copy_from_slice(&px[so..so + 4]);
+            }
+        }
+        write_bmp(path, zw * s, zh * s, &tile);
     }
 
     /// 背景左半深、右半浅 —— 面板要在这两类截图上都看得清，这是预览的主要目的
@@ -21563,19 +21835,22 @@ mod bar_preview {
                 /* 第一张：主条（**15 格平铺**）+ 选中 / 悬停 / 复制格 ▾ 三态 */
                 c.sel = Some([0, 0, 40, 40]); // 只为了让 has_sel() 成立（预览不画选区框）
                 let bw = bar_total_w();
-                c.bar = [(w - bw) / 2, 250, bw, BAR_H];
+                let main_x = (w - bw) / 2;
+                c.bar = [main_x, 250, bw, BAR_H];
                 c.tool = Tool::Pen;
-                /* 悬停落在**取消**那一格上（最右第二个，放大后能看清 danger 悬停底） */
+                /* 悬停落在**取消**那一格上（放大后能看清 danger 悬停药丸） */
                 c.hover = Some(bar_index(|k| matches!(k, BarKind::Act("cancel"))));
+                /* 按下态落在**保存**那一格上（看清 press 药丸 + 内容下移 1px） */
+                c.press = Some(bar_index(|k| matches!(k, BarKind::Act("save"))));
                 /* AM-0013：复制格的 ▾ 与分隔线现在**常态可见**，`more_hover` 只影响
                    气泡文案与右段 hover 底 —— 这里仍强制打开，好让预览里两段都验到 */
                 c.more_hover = true;
                 c.draw_bar();
                 c.draw_bar_tip();
 
-                /* 命中几何对账表：x 相对 `bar[0]`、宽、以及条总宽。
-                   只打印一次（dark 那轮），QA 拿它逐格比对（AM-0013 起：
-                   13 个普通格步长 40、复制分裂格 80、两个分隔槽 5、总宽 610）。 */
+                /* 命中几何对账表：x 相对 `bar[0]`、宽、标签、以及条总宽。
+                   只打印一次（dark 那轮），QA 拿它逐格比对（AM-081：一格一宽
+                   = 内距 + 图标 20 + 缝 6 + 文字宽 + 内距；复制分裂格另有右段 ▾）。 */
                 if tag == "dark" {
                     let mut line = String::from("bar_item_x:");
                     for i in 0..c.bar_len() {
@@ -21584,26 +21859,60 @@ mod bar_preview {
                     println!("{line}");
                     let mut wline = String::from("bar_item_w:");
                     for i in 0..c.bar_len() {
-                        wline.push_str(&format!(" {}={}", i, bar_w(c.bar_item(i))));
+                        wline.push_str(&format!(" {}={}", i, c.bar_cell_w(c.bar_item(i))));
                     }
                     println!("{wline}");
+                    let mut lline = String::from("bar_item_label:");
+                    for i in 0..c.bar_len() {
+                        lline.push_str(&format!(" {}={}", i, c.bar_cell_label(c.bar_item(i))));
+                    }
+                    println!("{lline}");
                     let seps = BAR.iter().filter(|k| matches!(k, BarKind::Sep)).count();
                     println!("bar_seps: {seps}  bar_total_w: {bw}");
                 }
+
+                /* 第二屏：**长截图条**（`LONG_BAR` = 结束长截图 ｜ 贴图 / 保存 / 复制）——
+                   同款圆角卡 + 图标文字，宽度随内容、同样居中。 */
+                c.long_on = true;
+                let lbw = bar_cells_total_w(&LONG_BAR);
+                c.bar = [(w - lbw) / 2, 372, lbw, BAR_H];
+                c.hover = None;
+                c.press = None;
+                c.more_hover = false;
+                c.draw_bar();
+                if tag == "dark" {
+                    println!("long_bar_total_w: {lbw}");
+                }
+                c.long_on = false;
 
                 let out = std::env::temp_dir().join(format!("am-bar-{tag}-v3.bmp"));
                 let px = std::slice::from_raw_parts(c.bits, (w * h * 4) as usize);
                 write_bmp(&out, w, h, px);
                 println!("preview: {}", out.display());
+                /* 交付用预览：`qa-081-out/tb-snip-preview-{tag}.bmp`（整张 1500×620，
+                   含主条 + 长截图条）+ 主条裁切 `-bar.bmp`（1:1，逐格看字与圆角）。 */
+                let qa_dir = std::path::PathBuf::from("../qa-081-out");
+                let _ = std::fs::create_dir_all(&qa_dir);
+                let qa_full = qa_dir.join(format!("tb-snip-preview-{tag}.bmp"));
+                write_bmp(&qa_full, w, h, px);
+                println!("preview: {}", qa_full.display());
+                let qa_bar = qa_dir.join(format!("tb-snip-preview-{tag}-bar.bmp"));
+                save_crop_zoom(&c, &qa_bar, main_x - 12, 242, bw + 24, BAR_H + 8, 1);
+                println!("preview: {}", qa_bar.display());
+                let qa_bar2 = qa_dir.join(format!("tb-snip-preview-{tag}-bar-2x.bmp"));
+                save_crop_zoom(&c, &qa_bar2, main_x - 12, 242, bw + 24, BAR_H + 8, 2);
+                println!("preview: {}", qa_bar2.display());
 
-                /* 放大复制分裂格（AM-0013：整格 80 = 左 52 复制 / 右 28 ▾） */
+                /* 放大复制分裂格（AM-081：整格宽 = 左段（图标+「复制」）+ 1px 竖线 + 右段 ▾） */
+                c.bar = [main_x, 250, bw, BAR_H];
+                let copy_w = bar_w(BarKind::Act("copy"));
                 let (zy, zh) = (c.bar[1] - 6, BAR_H + 12);
                 write_zoom(
                     &c,
                     &format!("am-zoom-copy-{tag}-v3.bmp"),
                     c.bar_item_x(bar_index(|k| matches!(k, BarKind::Act("copy")))) - 6,
                     zy,
-                    COPY_CELL_W + 12,
+                    copy_w + 12,
                     zh,
                     8,
                     w,
@@ -24454,12 +24763,20 @@ mod bar_preview {
                 2,
                 "分隔线必须是 2 条（实拍在'橡皮擦之后'与'重做之后'）"
             );
-            /* 布局宽度必须等于 13×40 + 复制分裂格 80 + 2×5（AM-0013：复制格 2× 宽之后
-               总宽 = 610；其余 13 格与 2 个分隔槽的几何一个像素没动） */
+            /* 布局宽度 = 胶囊左右内距 + Σ 每格宽（AM-081：一格一宽，走 `bar_w` 唯一算式；
+               旧的 `13×BTN_W + 80 + 2×SEP_W` 那套单一倍数已作废） */
             assert_eq!(
                 bar_total_w(),
-                13 * BTN_W + COPY_CELL_W + 2 * SEP_W,
-                "主条总宽必须是 13 个普通格 + 1 个复制分裂格(80) + 2 个分隔槽"
+                BAR_PAD_X * 2 + BAR.iter().map(|k| bar_w(*k)).sum::<i32>(),
+                "主条总宽必须是 左右内距 + 各格宽之和（与 `bar_layout` 同一口径）"
+            );
+            assert_eq!(BAR_PAD_X, 6, "胶囊左右内距");
+            assert_eq!(BAR_SEP_W, 13, "主条分隔槽 = 1px 竖线 + 两侧各 6");
+            assert_eq!(bar_w(BarKind::Sep), BAR_SEP_W, "分隔槽宽走 BAR_SEP_W");
+            assert_eq!(
+                bar_w(BarKind::Act("more")),
+                BAR_MORE_CELL_W,
+                "「更多」圆钮格宽走 BAR_MORE_CELL_W"
             );
 
             /* ② 主条第 i 项中心必须命回第 i 项 */
@@ -24650,9 +24967,11 @@ mod bar_preview {
     #[test]
     fn toolbar_only_appears_with_selection() {
         unsafe {
-            /* 画布要够宽：工具栏约 610px（AM-0013 复制格加宽 +40），提示面板又在右下角，
-               两者在窄画布上会重叠，数出来的像素就分不清是谁画的。 */
-            let (mut c, bmp) = mk_ctx(1700, 500, Palette::dark());
+            /* 画布要够宽：AM-081 主条是一格一宽（带中文标签），96dpi 下 1121px；
+               提示面板又在右下角 —— 画布窄了二者在"无选区"那一帧就会重叠，
+               数出来的像素分不清是谁画的（旧的 1700 宽在 1121 宽条上已经会撞到面板，
+               所以这里放到 2200：条右缘 1660 < 面板左缘 1710）。 */
+            let (mut c, bmp) = mk_ctx(2200, 500, Palette::dark());
 
             /* ① 没选区：F1 刚按下那一帧，工具栏位置必须是干净的 */
             c.sel = None;
@@ -24821,22 +25140,40 @@ mod bar_preview {
             assert_eq!(c.bar_len(), 16, "主条必须是 16 格");
             assert_eq!(
                 bw,
-                13 * BTN_W + COPY_CELL_W + 2 * SEP_W,
-                "总宽必须等于 13 个普通格 + 复制分裂格 80 + 2 槽"
+                BAR_PAD_X * 2 + BAR.iter().map(|k| bar_w(*k)).sum::<i32>(),
+                "总宽必须 = 胶囊左右内距 + 各格宽之和（AM-081：一格一宽）"
             );
+            assert_eq!(bw, 1121, "AM-081 主条总宽（96dpi：15 个带字格 + 2 槽 + 圆钮 + 内距）");
 
             let my = c.bar[1] + BAR_H / 2;
             for i in 0..c.bar_len() {
                 let k = c.bar_item(i);
                 let ix = c.bar_item_x(i);
                 let iw = bar_w(k);
-                /* AM-0013：只有复制格是 80（左 52 / 右 28），其余非分隔格仍是 40 */
+                /* AM-081：一格一宽 —— 分隔槽 / 圆钮 / 复制分裂格（左段 + 1px 线 + 右段 ▾）/
+                   带字格（内距 + 图标 + 缝 + 文字宽 + 内距） */
                 let want_w = match k {
-                    BarKind::Sep => SEP_W,
-                    BarKind::Act("copy") => COPY_CELL_W,
-                    _ => BTN_W,
+                    BarKind::Sep => BAR_SEP_W,
+                    BarKind::Act("more") => BAR_MORE_CELL_W,
+                    BarKind::Act("copy") => {
+                        BAR_CELL_PAD * 2
+                            + BAR_ICON_W
+                            + BAR_ICON_GAP
+                            + bar_text_w("复制", BAR_TEXT_PX)
+                            + 1
+                            + COPY_MORE_W
+                    }
+                    _ => {
+                        let lab = bar_slot_label(k);
+                        assert!(!lab.is_empty(), "{k:?} 这格应该有文字标签");
+                        BAR_CELL_PAD * 2
+                            + BAR_ICON_W
+                            + BAR_ICON_GAP
+                            + bar_text_w(lab, BAR_TEXT_PX)
+                    }
                 };
                 assert_eq!(iw, want_w, "第 {i} 格（{k:?}）宽度不对");
+                assert_eq!(iw, bar_w(k), "第 {i} 格（{k:?}）的 `bar_cell_w` 与 `bar_w` 分叉了");
 
                 /* 中心 + 左右最内侧一个像素：三处都必须是它自己 */
                 for x in [ix, ix + iw / 2, ix + iw - 1] {
@@ -24874,6 +25211,127 @@ mod bar_preview {
         }
     }
 
+    /// AM-081 ①：**一格一宽**之后"画多宽 / 点哪里"仍然只有一个来源。
+    ///
+    /// 钉住四件事（旧版 40px 等宽时它们是天然成立的，改成一格一宽就可能分叉）：
+    /// · `bar_item_x(i+1) - bar_item_x(i) == bar_cell_w(item_i)`（步长 = 格宽，同一份）；
+    /// · 96dpi 下 `Ctx::bar_cell_w(k)` 与纯函数 `bar_w(k)` 逐值相等（测试/预览与产品同源）；
+    /// · 每格（含分隔槽 / 复制分裂格 / 深色圆形「更多」）左缘 / 中心 / 右缘都命中自己；
+    /// · 胶囊左右内距（`BAR_PAD_X`）里不是按钮 —— 点上去什么都不该命中。
+    #[test]
+    fn bar_cell_widths_and_hit_share_one_source() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1600, 700, Palette::dark());
+            c.sel = Some([60, 60, 600, 300]);
+            for long_on in [false, true] {
+                c.long_on = long_on;
+                let cells = c.bar_cells();
+                let bw = BAR_PAD_X * 2 + cells.iter().map(|k| bar_w(*k)).sum::<i32>();
+                c.bar = [(1600 - bw) / 2, 400, bw, BAR_H];
+                let my = c.bar[1] + BAR_H / 2;
+                /* 胶囊左右内距不是按钮 */
+                assert_eq!(c.bar_hit(c.bar[0], my), None, "胶囊左内距不该命中任何格");
+                assert_eq!(
+                    c.bar_hit(c.bar[0] + BAR_PAD_X - 1, my),
+                    None,
+                    "胶囊左内距最后一个像素不该命中"
+                );
+                assert_eq!(
+                    c.bar_hit(c.bar[0] + bw - 1, my),
+                    None,
+                    "胶囊右内距不该命中任何格"
+                );
+                for i in 0..c.bar_len() {
+                    let k = c.bar_item(i);
+                    let ix = c.bar_item_x(i);
+                    let iw = c.bar_cell_w(k);
+                    assert_eq!(iw, bar_w(k), "96dpi 下 `bar_cell_w` 必须与 `bar_w` 逐值相等");
+                    assert_eq!(
+                        c.bar_item_x(i + 1) - ix,
+                        iw,
+                        "第 {i} 格（{k:?}）的步长与格宽不是同一份"
+                    );
+                    for x in [ix, ix + iw / 2, ix + iw - 1] {
+                        assert_eq!(
+                            c.bar_hit(x, my),
+                            Some(i),
+                            "第 {i} 格（{k:?}）在 x={x}（相对条 {}) 没命中自己",
+                            x - c.bar[0]
+                        );
+                    }
+                    if !matches!(k, BarKind::Sep | BarKind::Act("more")) {
+                        assert!(
+                            !c.bar_cell_label(k).is_empty(),
+                            "{k:?} 这格必须有文字标签（图标 + 文字是参考图的核心）"
+                        );
+                    }
+                }
+                /* 「更多」圆钮（`Act("more")`）中心命中自己，且不被当成复制格右段 */
+                if let Some(mi) = (0..c.bar_len())
+                    .find(|i| matches!(c.bar_item(*i), BarKind::Act("more")))
+                {
+                    let mx = c.bar_item_x(mi) + c.bar_cell_w(c.bar_item(mi)) / 2;
+                    assert_eq!(c.bar_hit(mx, my), Some(mi), "「更多」圆钮中心没命中自己");
+                    assert!(!c.copy_more_hit(mx, my), "「更多」不该被当成复制格右段");
+                }
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    /// AM-081 ②：标签槽宽（`bar_text_w` = 全角字数 × 字高 + 余量）必须**装得下真实 GDI 宽度**
+    /// —— 槽宽是估算、字形宽度是 GDI 量的；估小了 `DT_CENTER` 的矩形就会把最后一个字裁掉，
+    /// 而这种裁字在离屏预览里只是"少了一横"，很容易被当成渲染瑕疵忽略掉。
+    /// 两种字高都量：96dpi（13px）与 125% 等价（16px = `font_px(-13) × 1.25`）。
+    #[test]
+    fn bar_label_slot_width_fits_real_gdi_text() {
+        unsafe {
+            let (c, bmp) = mk_ctx(200, 100, Palette::dark());
+            let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
+            for k in BAR.iter().chain(LONG_BAR.iter()).copied() {
+                let s = bar_slot_label(k);
+                if s.is_empty() {
+                    continue;
+                }
+                let wide: Vec<u16> = s.encode_utf16().collect();
+                for px in [BAR_TEXT_PX, 16] {
+                    let f = CreateFontW(
+                        -px,
+                        0,
+                        0,
+                        0,
+                        FW_NORMAL,
+                        0,
+                        0,
+                        0,
+                        134,
+                        0,
+                        0,
+                        5,
+                        0,
+                        face.as_ptr(),
+                    );
+                    let old = SelectObject(c.mem, f);
+                    let (gw, _gh) = c.text_metrics(&wide);
+                    SelectObject(c.mem, old);
+                    DeleteObject(f);
+                    let slot = bar_text_w(s, px);
+                    assert!(
+                        gw <= slot,
+                        "标签 {s:?} 在 {px}px 下 GDI 宽 {gw} > 槽宽 {slot}（会被裁字）"
+                    );
+                    assert!(
+                        gw + 8 >= slot,
+                        "标签 {s:?} 在 {px}px 下槽宽 {slot} 比 GDI 实测 {gw} 虚胖太多"
+                    );
+                }
+            }
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
     /// ② 点主条的工具格 → `Ctx::subbar` 真的按那个工具长出来：格数、宽度、
     /// 每格中心命中都要对；再点一次同一格 = 回到选择工具、二级条消失。
     #[test]
@@ -24903,7 +25361,7 @@ mod bar_preview {
                 let i = (0..c.bar_len())
                     .find(|i| matches!(c.bar_item(*i), BarKind::Tool(tt) if tt == t))
                     .unwrap_or_else(|| panic!("主条上没有 {t:?} 这一格"));
-                let x = c.bar_item_x(i) + BTN_W / 2;
+                let x = c.bar_item_x(i) + c.bar_cell_w(c.bar_item(i)) / 2;
                 let y = c.bar[1] + BAR_H / 2;
                 let hit = c.bar_hit(x, y).expect("工具格点不到");
                 assert_eq!(hit, i);
@@ -25032,12 +25490,13 @@ mod bar_preview {
         }
     }
 
-    /// ④ 复制分裂格（AM-0013）：整格 80 = 左 52 复制 + 右 28 展开输出菜单；
+    /// ④ 复制分裂格（AM-0013 / AM-081）：左段「图标 + 复制」+ 1px 竖线 + 右段 28 ▾；
     /// 命中边界、菜单锚点、**常态可见的分隔竖线 + ▾**、以及两段各自的悬停底。
     ///
     /// 原来这条是"右段 14px、▾ 只在悬停时才画"的口径（owner 2026-12-16 反馈：
     /// 太窄 + ▾ 看不见 = 用户以为这一格只能点一下）。现在反过来钉死：
-    /// · 宽度 80 / 左 52 / 右 28 —— 常量与 `bar_w` 同源；
+    /// · AM-081：整格宽 = 左段「图标 + 复制」+ 1px 竖线 + 右段 ▾（`COPY_MORE_W` = 28）
+    ///   —— 宽度走 `bar_cell_w` / `bar_w` 同一算式（不再写死 80）；
     /// · 点左段 = 复制、点右段 = 展开菜单，边界像素归右段（与画出来的竖线同一列）；
     /// · **不悬停时**右段就已经画着 ▾、分隔竖线整条都在（"可展开"一眼可见）；
     /// · 悬停哪一段只亮哪一段（两段是两个入口）；
@@ -25059,41 +25518,54 @@ mod bar_preview {
             let ix = c.bar_item_x(i);
             let top = c.bar[1];
             let mid = top + BAR_H / 2;
+            let copy_w = bar_w(BarKind::Act("copy"));
 
-            /* ---- 几何：80 = 左 52 + 右 28（绘制、命中、气泡全读这一份） ---- */
-            assert_eq!(COPY_CELL_W, 80, "复制分裂格总宽必须是 80（BTN_W × 2）");
+            /* ---- 几何（AM-081）：复制格 = 左段「图标 + 复制」+ 1px 竖线 + 右段 ▾ 28 ----
+               绘制、命中、气泡、菜单锚点全读这一份（`bar_cell_w` / `bar_w`） */
             assert_eq!(COPY_MORE_W, 28, "右段（展开输出菜单）必须是 28");
-            assert_eq!(COPY_CELL_W - COPY_MORE_W, 52, "左段（复制）必须是 52");
-            assert_eq!(bar_w(BarKind::Act("copy")), COPY_CELL_W, "bar_w 必须走 COPY_CELL_W");
+            let left_w = BAR_CELL_PAD * 2
+                + BAR_ICON_W
+                + BAR_ICON_GAP
+                + bar_text_w("复制", BAR_TEXT_PX);
+            assert_eq!(
+                copy_w,
+                left_w + 1 + COPY_MORE_W,
+                "复制分裂格 = 左段（内距 + 图标 + 缝 + 「复制」）+ 1px 竖线 + 右段 ▾"
+            );
+            assert_eq!(
+                bar_w(BarKind::Act("copy")),
+                copy_w,
+                "bar_w 对 copy 必须走同一条算式"
+            );
             assert_eq!(
                 bar_w(BarKind::Act("save")),
-                BTN_W,
-                "其它动作格仍是 BTN_W（只有复制格变宽）"
+                BAR_CELL_PAD * 2 + BAR_ICON_W + BAR_ICON_GAP + bar_text_w("保存", BAR_TEXT_PX),
+                "其它动作格是「内距 + 图标 + 缝 + 标签 + 内距」"
             );
 
-            /* ---- 命中：右 28px 展开菜单，左 52px 直接复制 ---- */
+            /* ---- 命中：右 28px 展开菜单，左段（图标 + 复制）直接复制 ---- */
             assert!(
-                c.copy_more_hit(ix + COPY_CELL_W - COPY_MORE_W, mid),
+                c.copy_more_hit(ix + copy_w - COPY_MORE_W, mid),
                 "右段起点必须展开菜单（边界像素归右段）"
             );
             assert!(
-                c.copy_more_hit(ix + COPY_CELL_W - 1, mid),
+                c.copy_more_hit(ix + copy_w - 1, mid),
                 "右段最后一个像素也是热区"
             );
             assert!(
-                !c.copy_more_hit(ix + COPY_CELL_W - COPY_MORE_W - 1, mid),
+                !c.copy_more_hit(ix + copy_w - COPY_MORE_W - 1, mid),
                 "左段最后一像素必须还是「直接复制」，不许被 ▾ 抢走"
             );
             assert!(!c.copy_more_hit(ix + 4, mid), "左段不该是展开菜单");
             /* 复制图标画在左段中心（`lw / 2` = 26）：点图标 = 复制，不许变成"展开菜单" */
             assert!(
-                !c.copy_more_hit(ix + (COPY_CELL_W - COPY_MORE_W) / 2, mid),
+                !c.copy_more_hit(ix + (copy_w - COPY_MORE_W) / 2, mid),
                 "复制图标中心必须属于左段"
             );
-            assert!(!c.copy_more_hit(ix + COPY_CELL_W - 2, top - 1), "条外不算热区");
-            assert!(!c.copy_more_hit(ix + COPY_CELL_W - 2, top + BAR_H), "条外不算热区");
+            assert!(!c.copy_more_hit(ix + copy_w - 2, top - 1), "条外不算热区");
+            assert!(!c.copy_more_hit(ix + copy_w - 2, top + BAR_H), "条外不算热区");
             /* 右缘之外（下一格）不归它 */
-            assert!(!c.copy_more_hit(ix + COPY_CELL_W, mid), "复制格右缘外是「更多」格");
+            assert!(!c.copy_more_hit(ix + copy_w, mid), "复制格右缘外是「更多」格");
 
             /* ---- 菜单右缘仍然贴复制格右缘（`menu_layout` 的 `right` 锚点） ---- */
             c.menu_open = true;
@@ -25101,15 +25573,15 @@ mod bar_preview {
             assert!(c.menu[2] > 0, "菜单没算出来");
             assert_eq!(
                 c.menu[0] + c.menu[2],
-                ix + COPY_CELL_W,
+                ix + copy_w,
                 "输出菜单右缘必须贴复制分裂格右缘（宽了之后锚点要跟着右移）"
             );
             c.menu_open = false;
             c.menu = [0; 4];
 
             /* ---- 像素：分隔竖线 + ▾ **常态可见** ---- */
-            let lw = COPY_CELL_W - COPY_MORE_W; // 52
-            let (rx0, rx1) = (ix + lw + 2, ix + COPY_CELL_W - 2); // 右段内部（避开竖线与圆角）
+            let lw = copy_w - COPY_MORE_W; // 左段宽 = 内距 + 图标 + 缝 + 「复制」+ 内距
+            let (rx0, rx1) = (ix + lw + 2, ix + copy_w - 2); // 右段内部（避开竖线与圆角）
             let (ry0, ry1) = (top + 4, top + BAR_H - 4);
             fill_solid(&c, w, h, 0x808080);
             c.hover = None;
@@ -25137,22 +25609,22 @@ mod bar_preview {
                 "▾ 画出了复制格（y ∈ {min_y0}..={max_y0}，格子是 {top}..{}）",
                 top + BAR_H
             );
-            /* 分隔竖线：`ix + lw` 那一列，上下各内缩 11（18 行全在） */
+            /* 分隔竖线：`ix + lw` 那一列，上下各内缩 12（`BAR_H - 24` 行全在） */
             let mut seps = 0;
-            for y in top + 11..top + BAR_H - 11 {
+            for y in top + 12..top + BAR_H - 12 {
                 if bgr(&c, ix + lw, y) != cell_bg {
                     seps += 1;
                 }
             }
             assert_eq!(
                 seps,
-                BAR_H - 22,
+                BAR_H - 24,
                 "常态下分隔竖线必须整条可见（只量到 {seps}/{} 个像素）",
-                BAR_H - 22
+                BAR_H - 24
             );
             /* 竖线左边那一列仍是干净底：命中边界（`>= ix + lw`）与画出来的线同一列 */
             assert_eq!(
-                bgr(&c, ix + lw - 1, top + 12),
+                bgr(&c, ix + lw - 1, mid),
                 cell_bg,
                 "分隔线不许侵占左段"
             );
@@ -25170,25 +25642,26 @@ mod bar_preview {
             c.hover = Some(i);
             c.more_hover = false;
             c.draw_bar();
-            assert_eq!(bgr(&c, ix + 4, top + 8), hov, "悬停左段时左段要有 hover 底");
+            /* 药丸在格内缩进处（AM-081 胶囊圆角）→ 取**中间那一行**，整段都是实心 hover 底 */
+            assert_eq!(bgr(&c, ix + 5, mid), hov, "悬停左段时左段要有 hover 药丸底");
             assert_eq!(
-                bgr(&c, ix + lw + 4, top + 20),
+                bgr(&c, ix + lw + 5, mid),
                 cell_bg,
                 "悬停左段时右段不该跟着亮"
             );
             c.more_hover = true;
             c.draw_bar();
-            assert_eq!(bgr(&c, ix + lw + 4, top + 8), hov, "悬停右段时右段要自己亮");
+            assert_eq!(bgr(&c, ix + lw + 5, mid), hov, "悬停右段时右段要自己亮");
             assert_eq!(
-                bgr(&c, ix + 4, top + 8),
+                bgr(&c, ix + 5, mid),
                 cell_bg,
                 "悬停右段时左段不该亮（两段是两个入口）"
             );
             /* 悬停右段时 ▾ 仍在格子里面（悬停底不许把它盖掉）。
                ▾ 是抗锯齿画的：只量"与悬停底不同的像素"，别拿纯墨色做等值比较。 */
             let mut ink1 = 0;
-            for y in ry0..ry1 {
-                for x in rx0..rx1 {
+            for y in top + 14..top + BAR_H - 14 {
+                for x in ix + lw + 5..ix + copy_w - 6 {
                     if bgr(&c, x, y) != hov {
                         ink1 += 1;
                     }
@@ -25200,7 +25673,7 @@ mod bar_preview {
                `(y + h) / 2` 这类"取中点"写错时，▾ 会跑到条外的画面上。 */
             let above_y = (top + BAR_H) / 2; // 写错时的落点（正中偏上）
             for y in above_y - 8..above_y + 8 {
-                for x in ix..ix + COPY_CELL_W {
+                for x in ix..ix + copy_w {
                     assert_eq!(
                         bgr(&c, x, y),
                         (0x80, 0x80, 0x80),
@@ -37876,7 +38349,9 @@ mod cursor_tests {
    `bar_preview::copy_chevron_lives_inside_the_copy_cell`（复制分裂格）与
    `am0007_qa_tests::qa_keys_panel_is_pinned_to_the_twelve_documented_rows`（面板行表）。
 
-   ① 复制分裂格：80 = 左 52 + 右 28，且**只有它**不是 `BTN_W`；
+   ① 复制分裂格 = 左段（内距 + 图标 + 缝 + 「复制」+ 内距）+ 1px 竖线 + 右段 ▾（28）；
+      AM-081 起主条**一格一宽**（图标 + 中文标签），不再有 `BTN_W` 步长（`BTN_W`/`SEP_W`
+      留给二级条）；
    ② 面板撤掉的两行所承载的快捷键，**必须还挂在控件气泡里**（`bar_label`），
       否则"撤行"就变成"把提示删了"；
    ③ `window_ok` 放行本进程窗口之后，**哪些本进程类名仍必须排除**（覆盖层自身 +
@@ -37887,42 +38362,66 @@ mod cursor_tests {
 mod am0013_tests {
     use super::*;
 
-    /// ① 复制分裂格几何：80 / 52 / 28；其余 13 格仍是 40，总宽 = 610。
+    /// ① AM-081 主条几何：高位/圆角/内距 + **一格一宽**（图标 + 文字标签）
+    /// + 复制分裂格（左段「图标+复制」+ 1px 线 + 右段 ▾ 28）+ 总宽 1121 / 长条 389。
     #[test]
-    fn copy_split_cell_is_80_with_52_and_28_halves() {
-        assert_eq!(BTN_W, 40, "普通格步长没变");
-        assert_eq!(COPY_CELL_W, 80, "复制分裂格总宽 = BTN_W × 2");
-        assert_eq!(COPY_MORE_W, 28, "右段（展开输出菜单）= 28");
-        assert_eq!(COPY_CELL_W - COPY_MORE_W, 52, "左段（复制）= 52");
+    fn bar_cells_are_label_sized_and_copy_splits_left_text_right_chevron() {
+        assert_eq!(BAR_H, 48, "胶囊高 48");
+        assert_eq!(BAR_RADIUS, 3, "卡片圆角 = 原值 3（owner 2026-12-21 回退胶囊圆角）");
+        assert_eq!(BAR_CELL_RADIUS, 3, "格内 hover/选中/按下底圆角 = 原值 3（与 BTN_RADIUS 同档）");
+        assert_eq!(BAR_PAD_X, 6, "胶囊左右内距");
+        assert_eq!(BAR_MORE_D, 34, "「更多」圆钮直径");
+        assert_eq!(BAR_MORE_CELL_W, 40, "「更多」格宽 = 直径 + 两侧各 3");
+        assert_eq!(COPY_MORE_W, 28, "复制格右段（展开输出菜单）= 28");
+        assert_eq!(BAR_SEP_W, 13, "主条分隔槽 = 1px 线 + 两侧各 6");
 
-        assert_eq!(
-            bar_w(BarKind::Act("copy")),
-            COPY_CELL_W,
-            "bar_w 必须对 copy 返回 2× 宽（命中/布局/绘制都读它）"
-        );
-        for k in [
-            BarKind::Act("undo"),
-            BarKind::Act("redo"),
-            BarKind::Act("cancel"),
-            BarKind::Act("pin"),
-            BarKind::Act("save"),
-            BarKind::Act("more"),
-            BarKind::Tool(Tool::Rect),
-            BarKind::Tool(Tool::Eraser),
+        let cell = |label: &str| {
+            BAR_CELL_PAD * 2 + BAR_ICON_W + BAR_ICON_GAP + bar_text_w(label, BAR_TEXT_PX)
+        };
+        assert_eq!(bar_text_w("矩形", BAR_TEXT_PX), 28, "2 字标签 = 2×13 + 2 余量");
+        for (k, label) in [
+            (BarKind::Act("undo"), "撤销"),
+            (BarKind::Act("redo"), "重做"),
+            (BarKind::Act("cancel"), "取消"),
+            (BarKind::Act("pin"), "贴图"),
+            (BarKind::Act("save"), "保存"),
+            (BarKind::Tool(Tool::Rect), "矩形"),
+            (BarKind::Tool(Tool::Arrow), "箭头"),
+            (BarKind::Tool(Tool::Pen), "铅笔"),
+            (BarKind::Tool(Tool::Marker), "荧光笔"),
+            (BarKind::Tool(Tool::Mosaic), "高斯模糊"),
+            (BarKind::Tool(Tool::Text), "文字"),
+            (BarKind::Tool(Tool::Eraser), "橡皮擦"),
+            (BarKind::Act("longdone"), "结束长截图"),
         ] {
-            assert_eq!(bar_w(k), BTN_W, "{k:?} 仍是 BTN_W（只加宽复制格）");
+            assert_eq!(bar_w(k), cell(label), "{k:?} 的宽度必须是「内距 + 图标 + 缝 + 标签 + 内距」");
         }
-        assert_eq!(bar_w(BarKind::Sep), SEP_W);
+        assert_eq!(bar_w(BarKind::Act("more")), BAR_MORE_CELL_W, "圆钮格宽");
+        assert_eq!(bar_w(BarKind::Sep), BAR_SEP_W, "分隔槽宽");
 
-        /* 主条总宽：16 格 = 13 个普通格 + 1 个复制格 + 2 个分隔槽（`bar_gap` 恒 0） */
-        assert_eq!(BAR.len(), 16);
-        let total: i32 = BAR.iter().map(|k| bar_w(*k)).sum();
+        let copy_w = bar_w(BarKind::Act("copy"));
         assert_eq!(
-            total,
-            13 * BTN_W + COPY_CELL_W + 2 * SEP_W,
-            "总宽必须等于 13 个普通格 + 复制分裂格 80 + 2 槽"
+            copy_w,
+            cell("复制") + 1 + COPY_MORE_W,
+            "复制分裂格 = 左段（图标 + 复制）+ 1px 竖线 + 右段 ▾ 28"
         );
-        assert_eq!(total, 610, "AM-0013 之后主条总宽 = 610（旧 570 + 40）");
+        assert_eq!(cell("复制"), 74, "复制左段 = 10+20+6+28+10");
+        assert_eq!(copy_w, 103, "复制分裂格总宽 103");
+
+        /* 主条总宽：胶囊内距 ×2 + Σ 各格宽（`bar_gap` 恒 0） */
+        assert_eq!(BAR.len(), 16);
+        let total: i32 = BAR_PAD_X * 2 + BAR.iter().map(|k| bar_w(*k)).sum::<i32>();
+        assert_eq!(total, 1121, "AM-081 主条总宽 = 1121（96dpi）");
+
+        /* 长截图条同样是一格一宽：结束长截图 ｜ 贴图 / 保存 / 复制 */
+        assert_eq!(LONG_BAR.len(), 5);
+        let ltotal: i32 = BAR_PAD_X * 2 + LONG_BAR.iter().map(|k| bar_w(*k)).sum::<i32>();
+        assert_eq!(
+            ltotal,
+            cell("结束长截图") + BAR_SEP_W + cell("贴图") + cell("保存") + copy_w + BAR_PAD_X * 2,
+            "长条 = 胶囊内距 + 结束长截图 + 槽 + 贴图 + 保存 + 复制"
+        );
+        assert_eq!(ltotal, 389, "AM-081 长截图条总宽 = 389（96dpi）");
     }
 
     /// ② 面板撤掉 `Ctrl+C` / `Esc` 两行之后，**这些键位必须在控件气泡里还查得到**

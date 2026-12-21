@@ -888,6 +888,36 @@ const LINK_PALETTE: { value: string; css: string }[] = [
   { value: "#9A9A94", css: "#9A9A94" },
 ];
 
+/* ---------------- 标注工具条的三档版式（0.8.1 胶囊改版） ----------------
+   owner 给的参考图：白底圆角胶囊 + 「图标在左、短标签在右」的按钮 + 组间细竖线
+   + 最右一枚深色圆形「…」把低频工具收进弹层。**只改观感与排版，一个功能都不删**：
+   11 个工具全在（主行高频 + 「…」弹层），颜色 / 粗细 / 撤销 / 重做 / 完成原地保留。
+
+   板窗默认只有 450px 宽（`main.rs` 的 `inner_size(450, 325)`），所以工具条按板窗宽度
+   分三档 —— 三档都**不横向滚动、不溢出、不被裁**（按 CSS 数值实算的总宽）：
+   - ≥ 760px：按钮带文字标签，主行 5 个工具（最舒展，就是参考图那一版）→ 占 697px，
+     选中矩形/椭圆多出「填充」按钮时 735px（所以阈值取 760，留 25px 余量）
+   - 620–760px：文字标签收起（纯图标 30px），主行仍 5 个 → 占 457 / 490px
+   - < 620px：标签收起 + 主行只留 3 个最常用，其余 8 个全进「…」弹层 → 占 358 / 391px
+     （板窗默认 450px 就落在这一档：391 ≤ 450，两边还各留 12px 边距） */
+const ANN_TB_W_WIDE = 760;
+const ANN_TB_W_FEW = 620;
+
+/** 主行高频工具（宽窗 5 个）：选择 / 矩形 / 画笔 / 文字 / 橡皮 */
+const ANN_MAIN_TOOLS: AnnTool[] = ["select", "rect", "pen", "text", "eraser"];
+/** 极窄窗主行只留 3 个 —— 再留 5 个在 450px 里就装不下了（实测估算见回报） */
+const ANN_MAIN_TOOLS_FEW: AnnTool[] = ["select", "rect", "pen"];
+
+/** 「…」的三点图标。`ANN_ICONS` 里没有，也不去动共享的 `boardAnn.tsx`
+ *  （那份是截图工具条和灵感板共用的，这里只给板这一处用）。 */
+const ANN_MORE_ICON = (
+  <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden>
+    <circle cx="5.6" cy="12" r="1.85" />
+    <circle cx="12" cy="12" r="1.85" />
+    <circle cx="18.4" cy="12" r="1.85" />
+  </svg>
+);
+
 export function Board() {
   const t = useT();
   const boot = useMemo(bootData, []);
@@ -1010,6 +1040,36 @@ export function Board() {
   const [annFont, setAnnFont] = useState(18);
   const [annFill, setAnnFill] = useState(false);
   const [annPalette, setAnnPalette] = useState(false);
+  /* 0.8.1 胶囊工具条的两个版式开关 —— 只影响观感，不改任何工具语义。
+     `annMore`：最右「…」的弹层开着没有（低频工具都收在里面）。
+     `annWinW`：板窗宽度，只给工具条挑档位用（ANN_TB_W_WIDE / ANN_TB_W_FEW）。 */
+  const [annMore, setAnnMore] = useState(false);
+  const [annWinW, setAnnWinW] = useState(() =>
+    typeof window === "undefined" ? 1024 : window.innerWidth
+  );
+  /* 工具条关着时不挂监听（平时零开销）；顺手把弹层收起，免得下次开条时还开着 */
+  useEffect(() => {
+    if (!annOpen) {
+      setAnnMore(false);
+      return;
+    }
+    const onResize = () => setAnnWinW(window.innerWidth);
+    onResize();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [annOpen]);
+  /* 点工具条外面 = 收起「…」弹层。用捕获阶段，但**只关弹层**：
+     不 preventDefault、不 stopPropagation —— 那一下照旧落到画布上（拖图/落字都不受影响）。 */
+  useEffect(() => {
+    if (!annMore) return;
+    const onDown = (e: MouseEvent) => {
+      const tgt = e.target instanceof HTMLElement ? e.target : null;
+      if (tgt?.closest(".board-anntools")) return;
+      setAnnMore(false);
+    };
+    window.addEventListener("mousedown", onDown, true);
+    return () => window.removeEventListener("mousedown", onDown, true);
+  }, [annMore]);
   const [annLayers, setAnnLayers] = useState<AnnLayer[]>([]);
   const annLayersRef = useRef<AnnLayer[]>([]);
   /** 选中的标注层（aid）；null = 没选 */
@@ -5615,6 +5675,12 @@ export function Board() {
     };
   }, [annOpen]);
 
+  /* 标注工具条的三档版式（只读上面那个 `annWinW`）：
+     宽窗带文字标签 → 窄窗收标签 → 极窄窗再收主行工具。语义一个都不动。 */
+  const annLabels = annWinW >= ANN_TB_W_WIDE;
+  const annFew = annWinW < ANN_TB_W_FEW;
+  const annMainTools = annFew ? ANN_MAIN_TOOLS_FEW : ANN_MAIN_TOOLS;
+
   return (
     <div
       ref={rootRef}
@@ -6562,12 +6628,14 @@ export function Board() {
 
       {/* ---------------- 标注工具条 ----------------
           截图那套工具，悬浮在板底居中（不跟画布平移缩放走，所以永远点得到）。
-          样式和主界面同一套纸墨令牌；分组顺序照 owner 给的清单：
-          选择 / 矩形 / 椭圆 / 直线 / 箭头 / 画笔 / 荧光笔 / 文字 / 序号 / 马赛克 / 橡皮
-          + 颜色 + 粗细 + 撤销 / 重做 / 完成。 */}
+          0.8.1 胶囊改版（owner 参考图）：白底大圆角胶囊 + 「图标在左、短标签在右」的按钮
+          + 组间细竖线 + 最右一枚深色圆形「…」把低频工具收进弹层。**只改观感与排版**：
+          11 个工具一个不少（主行高频 ANN_MAIN_TOOLS + 弹层 ANN_TOOLS 的差集），
+          颜色 / 粗细 / 撤销 / 重做 / 完成全部原地保留，快捷键与状态语义一行没动。
+          分组顺序：主工具组 ｜ 颜色 + 粗细 ｜ 撤销 / 重做 ｜ 完成 ｜ 深色「…」。 */}
       {annOpen && (
         <div
-          className="board-anntools"
+          className={`board-anntools ${annLabels ? "" : "tight"} ${annFew ? "few" : ""}`}
           role="toolbar"
           aria-label={tr("board.ann.toolbar")}
           /* 便签的字体工具条也在底部中央：两条同时出现时往上让一格，别叠在一起 */
@@ -6578,7 +6646,9 @@ export function Board() {
             e.preventDefault();
           }}
         >
-          {ANN_TOOLS.map((tool) => (
+          {/* 主行：高频工具。图标在左、短标签在右（窄窗标签由 CSS `.tight` 收起）。
+              `title` / `aria-pressed` 原样保留 —— 按 title 找按钮的脚本不受影响。 */}
+          {annMainTools.map((tool) => (
             <button
               key={tool}
               className={`board-anntool ${annTool === tool ? "on" : ""}`}
@@ -6587,17 +6657,35 @@ export function Board() {
               onClick={() => {
                 setAnnTool(tool);
                 setAnnPalette(false);
+                setAnnMore(false);
               }}
             >
               {ANN_ICONS[tool]}
+              <span className="board-anntool-label">{tr(annToolKey(tool))}</span>
             </button>
           ))}
+
+          {/* 填充只对矩形 / 椭圆有意义：和截图一样按当前工具出现，不占常驻位置。
+              椭圆住在「…」弹层里，所以这两条都得留着 —— 从弹层选中椭圆时，
+              填充按钮照样出现在主行（永远点得到）。 */}
+          {(annTool === "rect" || annTool === "ellipse") && (
+            <button
+              className={`board-anntool board-anntool-icon ${annFill ? "on" : ""}`}
+              title={tr("board.ann.fill")}
+              aria-pressed={annFill}
+              onClick={() => setAnnFill((v) => !v)}
+            >
+              {ANN_ICONS.fill}
+            </button>
+          )}
 
           <span className="board-anntools-sep" />
 
           <div className="board-ann-anchor">
             <button
-              className={`board-anntool board-ann-colorbtn ${annPalette ? "on" : ""}`}
+              className={`board-anntool board-anntool-icon board-ann-colorbtn ${
+                annPalette ? "on" : ""
+              }`}
               title={tr("board.ann.color")}
               onClick={() => setAnnPalette((v) => !v)}
             >
@@ -6639,23 +6727,11 @@ export function Board() {
             </button>
           </div>
 
-          {/* 填充只对矩形 / 椭圆有意义：和截图一样按当前工具出现，不占常驻位置 */}
-          {(annTool === "rect" || annTool === "ellipse") && (
-            <button
-              className={`board-anntool ${annFill ? "on" : ""}`}
-              title={tr("board.ann.fill")}
-              aria-pressed={annFill}
-              onClick={() => setAnnFill((v) => !v)}
-            >
-              {ANN_ICONS.fill}
-            </button>
-          )}
-
           <span className="board-anntools-sep" />
 
           {/* AM-0023：两枚按钮改绑**板统一栈**（和 Ctrl+Z / Ctrl+Shift+Z 同一套） */}
           <button
-            className="board-anntool"
+            className="board-anntool board-anntool-icon"
             disabled={!canUndo}
             title={tr("board.ann.undo")}
             onClick={() => void undoStep()}
@@ -6663,7 +6739,7 @@ export function Board() {
             {ANN_ICONS.undo}
           </button>
           <button
-            className="board-anntool"
+            className="board-anntool board-anntool-icon"
             disabled={!canRedo}
             title={tr("board.ann.redo")}
             onClick={() => void redoStep()}
@@ -6673,17 +6749,67 @@ export function Board() {
 
           <span className="board-anntools-sep" />
 
+          {/* 完成：图标 + 文字，accent 强调（别和最右那枚深色圆抢戏） */}
           <button
             className="board-anntool board-ann-done"
             title={tr("board.ann.done")}
             onClick={() => {
               setAnnOpen(false);
               setAnnPalette(false);
+              setAnnMore(false);
             }}
           >
             {ANN_ICONS.done}
             <span className="board-ann-donetext">{tr("board.ann.done")}</span>
           </button>
+
+          {/* 最右：深色实心圆形「…」—— 低频工具（椭圆 / 直线 / 箭头 / 荧光笔 / 序号 / 马赛克 …）
+              全收在它的弹层里。`has` = 当前工具就住在弹层里（给个内圈提示），
+              `open` = 弹层开着。title / aria-label 复用 `board.ann.toolbar`
+              （「标注工具」，就是弹层里这一组工具的名字）—— 不新增 i18n key。 */}
+          <button
+            className={`board-anntool board-anntool-icon board-ann-more ${annMore ? "open" : ""} ${
+              annMainTools.includes(annTool) ? "" : "has"
+            }`}
+            title={tr("board.ann.toolbar")}
+            aria-label={tr("board.ann.toolbar")}
+            aria-haspopup="true"
+            aria-expanded={annMore}
+            onClick={() => {
+              setAnnMore((v) => !v);
+              setAnnPalette(false);
+            }}
+          >
+            {ANN_MORE_ICON}
+          </button>
+
+          {/* 「…」弹层：向上展开、右对齐工具条右端（不会跑出窗口）。
+              常挂在 DOM 里、用 `.open` 控制显隐 —— 按 title 找按钮的脚本连弹层里的
+              工具也能查到（title / aria-pressed 原样保留）。 */}
+          <div
+            className={`board-ann-more-pop ${annMore ? "open" : ""}`}
+            role="menu"
+            aria-label={tr("board.ann.toolbar")}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="board-ann-more-title">{tr("board.ann.toolbar")}</div>
+            {ANN_TOOLS.filter((tool) => !annMainTools.includes(tool)).map((tool) => (
+              <button
+                key={tool}
+                className={`board-ann-more-item ${annTool === tool ? "on" : ""}`}
+                title={tr(annToolKey(tool))}
+                aria-pressed={annTool === tool}
+                onClick={() => {
+                  setAnnTool(tool);
+                  setAnnMore(false);
+                  setAnnPalette(false);
+                }}
+              >
+                {ANN_ICONS[tool]}
+                <span className="board-ann-more-label">{tr(annToolKey(tool))}</span>
+              </button>
+            ))}
+          </div>
         </div>
       )}
 

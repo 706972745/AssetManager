@@ -41,6 +41,7 @@ import {
   type Query,
   type AutoRule,
   type ShelfItem,
+  type ShelfKind,
   type ShelfRow,
   type ShelfTagTree,
   type ScanProgress,
@@ -48,7 +49,7 @@ import {
   type SortKey,
   type TrashEntry,
 } from "./types";
-import { AssetView, THUMB_PX, type ViewMode } from "./components/Views";
+import { AssetView, THUMB_PX, type ViewAsset, type ViewMode } from "./components/Views";
 import { Detail, KINDS, TitleBar, TopBar } from "./components/Chrome";
 import { HoverHintHost } from "./components/HoverHint";
 import { TrashDetail, TrashMultiDetail, TrashView } from "./components/TrashView";
@@ -67,7 +68,7 @@ import { SnapshotDock } from "./components/SnapshotDock";
 import { SnapshotPrompt } from "./components/SnapshotPrompt";
 /* AM-0003：截图「加到灵感板」的非模态回执条（只响应 board 这一条新去向） */
 import { SnipReceipt } from "./components/SnipReceipt";
-import { ShelfView } from "./components/ShelfView";
+import { ShelfHead, loadHideMissing, saveHideMissing } from "./components/ShelfHead";
 import { PruneDialog } from "./components/PruneDialog";
 import { ResetDialog } from "./components/ResetDialog";
 import { TagEdit } from "./components/TagEdit";
@@ -120,8 +121,9 @@ function toSnapshotRow(r: ShelfRow): SnapshotRow {
 /** `ShelfItem` → 合成 `Asset`（分类视图的右键菜单 / 中键贴图用，AM081-529）。
  *
  *  分类筛选下主列表 `items` 是空的（`loadPage` 直接短路），全局右键 / 中键要认回
- *  「点的是哪张素材」只能靠 ShelfView 报上来的当前页成员。这里只填菜单/贴图真正会读
- *  的字段；`path` 的拼法跟后端 `join_dir_name` 一致（`dir_path` + `\\` + `name`）。 */
+ *  0.8 分类视图现在也把活成员放进同一份 `items`（优先用 `assetsByIds` 补全成真 `Asset`）；
+ *  这里只是补全失败时的兜底壳，填菜单/贴图真正会读的字段；`path` 的拼法跟后端
+ *  `join_dir_name` 一致（`dir_path` + `\\` + `name`）。 */
 function shelfItemAsAsset(it: ShelfItem): Asset {
   const dir = it.dirPath.replace(/[\\/]+$/, "");
   const path = dir ? `${dir}\\${it.name}` : it.name;
@@ -144,6 +146,35 @@ function shelfItemAsAsset(it: ShelfItem): Asset {
     sourceUrl: "",
     palette: "",
     color: "",
+  };
+}
+
+/** 缺失占位卡 → 合成 `Asset`（带 `ph` 标记）。
+ *
+ *  分类视图现在统一走主界面 `AssetView`：布局要按位置摆占位卡，所以占位卡也作为
+ *  一条「卡」进同一份排版数组。`id` 取负值（`seq` 在分类内唯一、正常 gid 恒正），
+ *  不会和真素材撞 key；`ph` 非空 = 占位卡（不可选 / 不可拖 / 不进灯箱 / 不查标签）。 */
+function placeholderAsAsset(it: ShelfItem): ViewAsset {
+  return {
+    id: -Math.abs(it.seq) - 1,
+    dirId: 0,
+    name: it.name,
+    ext: it.ext,
+    kind: 0,
+    size: it.size,
+    mtime: it.mtime,
+    addedAt: it.addedAt,
+    width: it.w,
+    height: it.h,
+    thumbState: 0,
+    quality: 0,
+    path: "",
+    rating: 0,
+    note: "",
+    sourceUrl: "",
+    palette: "",
+    color: "",
+    ph: it,
   };
 }
 
@@ -465,10 +496,22 @@ export default function App() {
   /** 正按哪份快照筛（null = 不筛）。快照**仍跨库**：快照本身就是跨库收集的一批，
      这点和标签/分组不同，别顺手改成"当前库内" */
   const [snapFilter, setSnapFilter] = useState<number | null>(null);
-  /** 分类视图的"重载信号"：重算完计数 / 成员在别处变了就 +1，让**已经开着的**
-   *  `ShelfView` 重新拉第一页（AM081-514/529/530）。放在筛选 state 旁边：
-   *  下面几个 effect 的依赖数组要用到它。 */
+  /* 分类视图的"重载信号"：重算完计数 / 成员在别处变了就 +1，让**已经开着的**
+     分类视图重新拉第一页（AM081-514/529/530）。放在筛选 state 旁边：
+     下面几个 effect 的依赖数组要用到它。 */
   const [shelfEpoch, setShelfEpoch] = useState(0);
+  /** 分类视图的成员原始页（含缺失占位，顺序 = 成员 seq）。活素材进 `items`（真 `Asset`），
+   *  占位卡只在渲染时按这份顺序穿插回原位（`viewItems`），不参与选择 / 批量 / 灯箱。 */
+  const [shelfRaw, setShelfRaw] = useState<ShelfItem[]>([]);
+  /** 分类视图头部计数三态：`loaded` 前不显示 0 项；`live === null` 显示「计数 …」。 */
+  const [shelfMeta, setShelfMeta] = useState<{
+    loaded: boolean;
+    total: number;
+    live: number | null;
+    error: string | null;
+  }>({ loaded: false, total: 0, live: null, error: null });
+  /** 「隐藏缺失项」：只过滤渲染、不改数据（本地偏好，key 同 0.8 分类视图）。 */
+  const [shelfHideMissing, setShelfHideMissing] = useState(loadHideMissing);
   /** 记了多少条 / 现在找得回几张（只在打开快照时拉一次，走 core 的哈希缓存） */
   const [snapStats, setSnapStats] = useState<SnapshotStats | null>(null);
   /** 库根清单：只用于两件事 —— 「来自哪个库」的来源提示、
@@ -574,6 +617,9 @@ export default function App() {
   askRef.current = dlg.ask;
   /** 上一次点击的锚点（Shift 连滑要用）：id + 当时的完整列表快照 */
   const lastPick = useRef<number | null>(null);
+  const shelfCursorRef = useRef<number | null>(null);
+  const shelfRuleCursorRef = useRef<string | null>(null);
+  const shelfSeqSeen = useRef<Set<number>>(new Set());
   const itemsRef = useRef<Asset[]>([]);
   itemsRef.current = items;
   /** 列表**怎么变的**：给下面的标签增量回填用。
@@ -831,6 +877,32 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [text]);
 
+  /* ---- 分类视图（分组 / 快照 / 标签 / 规则）上下文 ----
+     成员走 shelf 分页（`shelfItemsPage` / `shelfRulePage`），但渲染与操作复用主界面
+     `AssetView`：同一套网格/瀑布流/档位/选择/框选/右键/拖拽/灯箱/详情/批量条。 */
+  const shelfQueryActive =
+    collFilter !== null || snapFilter !== null || (tagFilter !== null && !tagFilterIsAuto);
+  /** 当前标签筛选是不是**用户规则 shelf**（kind='rule'）：成员按规则跨库现算 */
+  const tagFilterIsRule = tagFilter !== null && ruleTags.some((t) => t.name === tagFilter);
+  /** 标签筛选对应的 shelf id（渲染期同步优先读反查表，没有再退回异步 state）。
+   *  AM-0015：内置自动标签**没有** shelf id —— 它走 `AssetQuery.autoTag`，不是分类视图。 */
+  const tagShelfId =
+    tagFilter === null || tagFilterIsAuto
+      ? null
+      : tagIdRef.current.get(tagFilter) ?? tagShelfIdState;
+  const shelfId = collFilter ?? snapFilter ?? tagShelfId;
+  const shelfKind: ShelfKind | null =
+    collFilter !== null
+      ? "group"
+      : snapFilter !== null
+        ? "snap"
+        : tagFilter !== null && !tagFilterIsAuto
+          ? tagFilterIsRule
+            ? "rule"
+            : "tag"
+          : null;
+  const shelfMode = shelfQueryActive && shelfId !== null && shelfKind !== null;
+
   const buildQuery = useCallback(
     (c: [number, number] | null): Query => ({
       /* AM-0015：内置自动标签是**跨库**的，目录条件必须让位（后端也会再清一次，
@@ -851,6 +923,103 @@ export default function App() {
 
   const loadPage = useCallback(
     async (reset: boolean) => {
+      /* ---- 分类视图（分组 / 快照 / 标签 / 规则）：成员走 shelf 分页 ----
+         0.8 分组 / 快照 / 标签都是 shelf，`am_list` 不再有这三个过滤字段（AM-0015 的内置
+         自动标签除外，它仍走 `AssetQuery.autoTag`）。这里把 shelf 成员拉进同一份 `items`
+         （活素材 → 用 `assetsByIds` 补全成真正的 `Asset`，评分/注释/颜色板等字段齐了，
+         右键/详情/灯箱/批量操作才和资源库完全一致）；缺失占位另存 `shelfRaw` 保持原位。 */
+      if (shelfQueryActive) {
+        const my = ++reqRef.current;
+        if (reset) {
+          shelfSeqSeen.current = new Set();
+          shelfCursorRef.current = null;
+          shelfRuleCursorRef.current = null;
+          setShelfRaw([]);
+          setShelfMeta({ loaded: false, total: 0, live: null, error: null });
+        }
+        if (!shelfMode || shelfId === null || shelfKind === null) {
+          /* 标签 shelf id 还没解析出来（或建失败）：不发查询，等 tagShelfId 变化再触发本 effect */
+          if (reset) {
+            itemsMode.current = "reset";
+            setItems([]);
+            setDone(true);
+            setLoading(false);
+          }
+          return;
+        }
+        setLoading(true);
+        try {
+          const PAGE = 200;
+          const page =
+            shelfKind === "rule"
+              ? await source.shelfRulePage(
+                  shelfId,
+                  reset ? null : shelfRuleCursorRef.current,
+                  PAGE
+                )
+              : await source.shelfItemsPage(
+                  shelfId,
+                  reset ? null : shelfCursorRef.current,
+                  PAGE
+                );
+          if (my !== reqRef.current) return; // 丢弃过期响应
+          /* 追加时按 seq 去重（seq 是 keyset 游标，天然唯一）：同一页被重复投递也不重复卡 */
+          const freshRaw = reset
+            ? page.items
+            : page.items.filter((it) => !shelfSeqSeen.current.has(it.seq));
+          for (const it of freshRaw) shelfSeqSeen.current.add(it.seq);
+          /* 活成员 → 真 Asset：`shelfItemsPage` 的 DTO 只带展示字段，缺 rating/note/palette…，
+             走 `assetsByIds` 按 gid 批量补全（一页 1 次 IPC）；拿不到就退回合成壳。 */
+          const liveRaw = freshRaw.filter((it) => it.state === "live" && it.gid != null);
+          let byId = new Map<number, Asset>();
+          if (liveRaw.length) {
+            try {
+              const rows = await source.assetsByIds(liveRaw.map((it) => it.gid as number));
+              if (my !== reqRef.current) return;
+              byId = new Map(rows.map((a) => [a.id, a]));
+            } catch {
+              /* 补全失败不挡展示：退回 `shelfItemAsAsset` 合成壳（仍能看 / 右键） */
+            }
+          }
+          const assets = liveRaw.map(
+            (it) => byId.get(it.gid as number) ?? shelfItemAsAsset(it)
+          );
+          itemsMode.current = reset || itemsMode.current === "reset" ? "reset" : "append";
+          setItems((prev) => (reset ? assets : [...prev, ...assets]));
+          setShelfRaw((prev) => (reset ? freshRaw : [...prev, ...freshRaw]));
+          setShelfMeta({
+            loaded: true,
+            total: page.total,
+            live: page.live,
+            error: null,
+          });
+          const more = shelfKind === "rule" ? page.nextRuleCursor ?? null : page.nextCursor;
+          if (shelfKind === "rule") {
+            shelfRuleCursorRef.current = more as string | null;
+            shelfCursorRef.current = null;
+          } else {
+            shelfCursorRef.current = more as number | null;
+            shelfRuleCursorRef.current = null;
+          }
+          setDone(more == null);
+          /* 详情面板常驻：与主列表一致，第一页回来默认盯住第一张 */
+          if (reset) {
+            setSelected((cur) => {
+              const keep = cur && assets.some((r) => r.id === cur.id) ? cur : assets[0] ?? null;
+              setSelectedIds(keep ? new Set([keep.id]) : new Set());
+              lastPick.current = keep?.id ?? null;
+              return keep;
+            });
+          }
+        } catch (e) {
+          if (my === reqRef.current) {
+            setShelfMeta((m) => ({ ...m, error: String((e as Error)?.message ?? e) }));
+          }
+        } finally {
+          if (my === reqRef.current) setLoading(false);
+        }
+        return;
+      }
       /* 「没有当前目录就不查」只对**浏览目录**成立。
          标签 / 分组 / 颜色 / 评分 / 快照 这些筛选在没有目录时也要照常查
          （快照永远跨库；目录刚被移除时也可能是空的）。
@@ -867,18 +1036,6 @@ export default function App() {
         itemsMode.current = "reset";
         setItems([]);
         setDone(true);
-        return;
-      }
-      /* 0.8：分组 / 快照 / 标签现在都是 shelf，成员**由 ShelfView 走 `am_shelf_items_page`**取，
-         `am_list` 不再有 tag/collection/snapshot 过滤（后端 `AssetQuery` 已删这三个字段）。
-         三种分类筛选都短路掉，避免发出"点了标签却列出全部素材"的查询。
-         AM-0015：**内置自动标签不在此列** —— 它不是 shelf，成员由后端 SQL 现筛
-         （`AssetQuery.autoTag`），所以必须放行到下面的 `source.list`。 */
-      if ((tagFilter !== null && !tagFilterIsAuto) || collFilter !== null || snapFilter !== null) {
-        itemsMode.current = "reset";
-        setItems([]);
-        setDone(true);
-        setLoading(false);
         return;
       }
       const my = ++reqRef.current;
@@ -925,7 +1082,7 @@ export default function App() {
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [buildQuery, cursor, dir, sort, toast, tagFilter, tagFilterIsAuto, collFilter, colorFilter, ratingFilter, snapFilter, debounced]
+    [buildQuery, cursor, dir, sort, toast, tagFilter, tagFilterIsAuto, collFilter, colorFilter, ratingFilter, snapFilter, debounced, shelfQueryActive, shelfMode, shelfId, shelfKind]
   );
 
   // 查询条件变化 → 重新拉第一页
@@ -934,7 +1091,7 @@ export default function App() {
     setDone(false);
     void loadPage(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dir?.id, kindKey, debounced, sort, refreshKey, tagFilter, colorFilter, ratingFilter, collFilter, snapFilter]);
+  }, [dir?.id, kindKey, debounced, sort, refreshKey, tagFilter, colorFilter, ratingFilter, collFilter, snapFilter, shelfEpoch, tagShelfId]);
 
   /* 库根清单（来源提示 / 判断分组所属库是否还在）。
      跟 refreshKey 走：加库、移除库、重扫之后都要重新认一遍。 */
@@ -1083,24 +1240,9 @@ export default function App() {
     [items, selectedIds]
   );
 
-  /* 分类视图（ShelfView）当前页的活瓦片映射（AM081-529）：分类筛选下主列表
-     `items` 是空的，右键菜单 / 中键贴图要靠它把 `data-asset-id` 认回素材。 */
-  const shelfItemsRef = useRef<Map<number, ShelfItem>>(new Map());
-  const onShelfItems = useCallback((list: ShelfItem[]) => {
-    const m = new Map<number, ShelfItem>();
-    for (const it of list) {
-      if (it.state === "live" && it.gid != null) m.set(it.gid, it);
-    }
-    shelfItemsRef.current = m;
-  }, []);
-  /** 瓦片 id → Asset：先查主列表，查不到再退回 ShelfView 上报的活成员。 */
+  /** 瓦片 id → Asset：分类视图的活成员现在也在 `items` 里（真 `Asset`），直接查同一份。 */
   const resolveTileAsset = useCallback(
-    (hitId: number): Asset | null => {
-      const inList = items.find((v) => v.id === hitId);
-      if (inList) return inList;
-      const si = shelfItemsRef.current.get(hitId);
-      return si ? shelfItemAsAsset(si) : null;
-    },
+    (hitId: number): Asset | null => items.find((v) => v.id === hitId) ?? null,
     [items]
   );
 
@@ -4394,7 +4536,7 @@ export default function App() {
       if (!tile) return;
       e.preventDefault();
       const id = Number(tile.dataset.assetId);
-      /* 分类视图（ShelfView）下 `items` 是空的，靠 ShelfView 上报的当前页认回素材 */
+      /* 分类视图的活成员现在也在 `items` 里，统一走 `resolveTileAsset` 认回素材 */
       const a = resolveTileAsset(id);
       if (a) openPeek(a);
     };
@@ -4484,9 +4626,9 @@ export default function App() {
       const show = (menu: CtxItem[]) => setCtx({ x, y, items: menu });
 
       const tile = hitEl.closest<HTMLElement>("[data-asset-id]");
-      /* 主界面 / 分类视图（ShelfView，AM081-529）的素材瓦片：**不按 Shift 的右键 =
-         就地看详情**（0.4.24）。分类筛选下主列表 `items` 是空的，认素材走
-         `resolveTileAsset`（先查 `items`，再退回 ShelfView 上报的当前页）。 */
+      /* 主界面 / 分类视图的素材瓦片：**不按 Shift 的右键 = 就地看详情**（0.4.24）。
+         分类视图的活成员现在也在同一份 `items` 里，`resolveTileAsset` / `inList` /
+         多选集合全部与资源库同一套语义。 */
       if (tile && !e.shiftKey) {
         const hitId = Number(tile.dataset.assetId);
         const a = resolveTileAsset(hitId);
@@ -5781,14 +5923,6 @@ export default function App() {
   }, [libRoots]);
 
   const shelfOpen = tagFilter !== null || collFilter !== null || snapFilter !== null;
-  /** 标签筛选对应的 shelf id（渲染期同步优先读反查表，没有再退回异步 state）。
-   *  AM-0015：内置自动标签**没有** shelf id —— 它走 `AssetQuery.autoTag`，不是 ShelfView。 */
-  const tagShelfId =
-    tagFilter === null || tagFilterIsAuto
-      ? null
-      : tagIdRef.current.get(tagFilter) ?? tagShelfIdState;
-  /** 当前标签筛选是不是**用户规则 shelf**（kind='rule'）：成员按规则跨库现算，走 ShelfView 的 rule 分支 */
-  const tagFilterIsRule = tagFilter !== null && ruleTags.some((t) => t.name === tagFilter);
 
   /** 这一页素材分别来自哪些库（例：`截图` / `截图、导入A`）。 */
   const shelfSource = useMemo(() => {
@@ -5803,6 +5937,67 @@ export default function App() {
       .filter((n): n is string => !!n);
     return names.join(locale.startsWith("zh") ? "、" : ", ");
   }, [items, shelfOpen, libNameById, locale]);
+
+  /** 分类视图标题（返回按钮 / 计数条用）。 */
+  const shelfTitle =
+    collFilter !== null
+      ? colls.find((c) => c.id === collFilter)?.name ?? ""
+      : snapFilter !== null
+        ? snaps.find((s) => s.id === snapFilter)?.name ?? ""
+        : tagFilter ?? "";
+  /** 分类视图的空态文案（按 kind 不同；规则 shelf 复用标签口径）。 */
+  const shelfEmptyTitle =
+    shelfKind === "group"
+      ? "shelf.view.empty.group"
+      : shelfKind === "snap"
+        ? "shelf.view.empty.snap"
+        : "shelf.view.empty.tag";
+  const shelfEmptyHint =
+    shelfKind === "group"
+      ? "shelf.view.empty_hint.group"
+      : shelfKind === "snap"
+        ? "shelf.view.empty_hint.snap"
+        : "shelf.view.empty_hint.tag";
+  /** 交给主界面 `AssetView` 的卡列表：资源库 = `items`；分类视图 = 活素材按 `shelfRaw` 顺序
+   *  与原位缺失占位卡（`ph`）合并（「隐藏缺失项」只过滤渲染，不改数据 / 不重排）。 */
+  const viewItems = useMemo<ViewAsset[]>(() => {
+    if (!shelfQueryActive) return items;
+    const byId = new Map<number, Asset>();
+    for (const a of items) byId.set(a.id, a);
+    const out: ViewAsset[] = [];
+    for (const it of shelfRaw) {
+      if (it.state === "live" && it.gid != null) {
+        const a = byId.get(it.gid);
+        if (a) out.push(a);
+      } else if (!shelfHideMissing) {
+        out.push(placeholderAsAsset(it));
+      }
+    }
+    return out;
+  }, [shelfQueryActive, shelfRaw, items, shelfHideMissing]);
+
+  /** 占位卡「从这个分类移除」：只断开关联、不动文件；本地立刻摘卡，随后
+   *  `shelf://changed` 事件会触发对账 + 侧栏计数刷新 + 第一页重载。 */
+  const removeShelfPlaceholder = useCallback(
+    async (item: ShelfItem) => {
+      if (shelfId == null || shelfKind === "rule" || item.gid == null) return;
+      try {
+        const n = await source.shelfItemsRemove(shelfId, [item.gid]);
+        if (n > 0) {
+          setShelfRaw((prev) => prev.filter((x) => x.seq !== item.seq));
+          setShelfMeta((m) => ({
+            ...m,
+            total: Math.max(0, m.total - 1),
+            live:
+              m.live == null || item.state !== "live" ? m.live : Math.max(0, m.live - 1),
+          }));
+        }
+      } catch (e) {
+        toast(String(e), true);
+      }
+    },
+    [shelfId, shelfKind, toast]
+  );
 
   const current = lightbox !== null ? items[lightbox] ?? null : null;
 
@@ -6069,66 +6264,66 @@ export default function App() {
               </div>
             )}
             {/* 0.8：分类是**全局**的，不再隶属某个库 —— 缺库只影响单张卡（灰卡占位），
-                不再有"整页空态"。分组 / 快照 / 标签直接落到 ShelfView。 */}
-            {collFilter !== null || snapFilter !== null ? (
-              /* 0.8：分组 / 快照 = shelf，成员按页从 `am_shelf_items_page` 取（ShelfView 自己管游标）。
-                 缺失占位在原位显示（PlaceholderTile），不静默消失。 */
-              <ShelfView
-                shelfId={(collFilter ?? snapFilter) as number}
-                kind={collFilter !== null ? "group" : "snap"}
-                /* AM081-514：重算完计数后 +1，让开着的视图重载第一页（侧栏与头部同步） */
-                refreshKey={shelfEpoch}
-                name={
-                  collFilter !== null
-                    ? colls.find((c) => c.id === collFilter)?.name ?? ""
-                    : snaps.find((s) => s.id === snapFilter)?.name ?? ""
-                }
+                不再有"整页空态"。分组 / 快照 / 标签 / 规则：头部单独一条（返回 / 名称 /
+                计数 / 隐藏缺失项），内容与资源库共用同一个 `AssetView`（同一套网格 /
+                瀑布流 / 档位 / 选择 / 框选 / 右键 / 拖拽 / 灯箱 / 详情 / 批量条）。 */}
+            {shelfQueryActive && (
+              <ShelfHead
+                kind={shelfKind ?? "tag"}
+                name={shelfTitle}
+                loaded={shelfMeta.loaded}
+                total={shelfMeta.total}
+                live={shelfMeta.live}
+                hideMissing={shelfHideMissing}
+                onToggleHideMissing={() => {
+                  const next = !shelfHideMissing;
+                  setShelfHideMissing(next);
+                  saveHideMissing(next);
+                }}
                 onBack={() => {
                   setCollFilter(null);
                   setSnapFilter(null);
+                  setTagFilter(null);
                 }}
-                onReaddLib={() => toast(t("app.toast.lib_readd_hint"), false)}
-                onItems={onShelfItems}
-              />
-            ) : tagFilter !== null && !tagFilterIsAuto && tagShelfId !== null ? (
-              /* 标签筛选（0.8）：标签也是 shelf，成员走 `am_shelf_items_page`。
-                 `tagShelfId` 由 `tagIdRef` 反查（缺失时 effect 已 `ensureTagShelf` 兜底）；
-                 拿不到 id 时走下面的 AssetView（不会用 id=0 调后端）。
-                 AM-0015：**内置自动标签不进这里** —— 它不是 shelf，走下面的 AssetView
-                 + `AssetQuery.autoTag`（后端 SQL 现筛、跨库）。 */
-              <ShelfView
-                shelfId={tagShelfId}
-                kind={tagFilterIsRule ? "rule" : "tag"}
-                refreshKey={shelfEpoch}
-                name={tagFilter}
-                onBack={() => setTagFilter(null)}
-                onReaddLib={() => toast(t("app.toast.lib_readd_hint"), false)}
-                onItems={onShelfItems}
-              />
-            ) : (
-              <AssetView
-                items={items}
-                view={view}
-                sizeIndex={sizeIndex}
-                selectedIds={selectedIds}
-                resetKey={`${dir?.id ?? "none"}|${kindKey}|${debounced}|${sort}|${refreshKey}|${tagFilter ?? ""}|${colorFilter ?? ""}|${ratingFilter ?? ""}|${collFilter ?? ""}|${snapFilter ?? ""}`}
-                onPick={pickOne}
-                onPickMany={pickMany}
-                onOpen={(a) => openLightbox(a)}
-                onOpenDefault={onOpenDefault}
-                onBeginDrag={onBeginDrag}
-                onNearBottom={loadMore}
-                thumbSrc={thumbSrc}
-                onPrefetch={onPrefetchThumbs}
-                onImport={() => void importInto(null)}
-                /* 空态要分清"这里本来没有"和"筛不到"（§4.1）：
-                   后者不递「导入文件…」，改成「清空筛选 / 清空搜索」。 */
-                emptyFiltered={hasFilter}
-                onClearFilters={hasStructuralFilter ? clearAllFilters : undefined}
-                onClearSearch={debounced ? clearSearchText : undefined}
-                onToast={(m, e) => toast(m, e)}
+                error={shelfMeta.error}
               />
             )}
+            <AssetView
+              items={viewItems}
+              view={view}
+              sizeIndex={sizeIndex}
+              selectedIds={selectedIds}
+              resetKey={`${dir?.id ?? "none"}|${kindKey}|${debounced}|${sort}|${refreshKey}|${tagFilter ?? ""}|${colorFilter ?? ""}|${ratingFilter ?? ""}|${collFilter ?? ""}|${snapFilter ?? ""}|${shelfId ?? ""}|${shelfEpoch}`}
+              onPick={pickOne}
+              onPickMany={pickMany}
+              onOpen={(a) => openLightbox(a)}
+              onOpenDefault={onOpenDefault}
+              onBeginDrag={onBeginDrag}
+              onNearBottom={loadMore}
+              thumbSrc={thumbSrc}
+              onPrefetch={onPrefetchThumbs}
+              onImport={shelfQueryActive ? undefined : () => void importInto(null)}
+              /* 空态要分清"这里本来没有"和"筛不到"（§4.1）：
+                 后者不递「导入文件…」，改成「清空筛选 / 清空搜索」。分类视图用按 kind 的空态。 */
+              emptyFiltered={shelfQueryActive ? false : hasFilter}
+              onClearFilters={
+                shelfQueryActive ? undefined : hasStructuralFilter ? clearAllFilters : undefined
+              }
+              onClearSearch={shelfQueryActive ? undefined : debounced ? clearSearchText : undefined}
+              emptyTitle={shelfQueryActive ? t(shelfEmptyTitle) : undefined}
+              emptyHint={shelfQueryActive ? t(shelfEmptyHint) : undefined}
+              onRemoveShelfItem={
+                shelfQueryActive && shelfKind !== "rule"
+                  ? (it) => void removeShelfPlaceholder(it)
+                  : undefined
+              }
+              onReaddLib={
+                shelfQueryActive
+                  ? () => toast(t("app.toast.lib_readd_hint"), false)
+                  : undefined
+              }
+              onToast={(m, e) => toast(m, e)}
+            />
 
             {/* 批量操作条（T11）：只在多选时出现，压在内容区底部中间 */}
             {selectedIds.size > 1 && (

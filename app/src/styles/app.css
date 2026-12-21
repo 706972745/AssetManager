@@ -9796,9 +9796,22 @@ body.am-dragging * {
 }
 
 /* ---------------- 灵感板标注工具条（board.ann） ----------------
-   截图界面那套工具搬进板里：一笔 = 一层。配色走纸墨令牌（--e1 / --e2 /
-   --hairline / --accent），圆角 8px、控件 4px —— 和主界面是同一套语言。
-   工具条是 fixed 的：画布平移缩放时它纹丝不动，永远点得到。 */
+   0.8.1 卡片改版（owner 参考图）：白底圆角卡片 + 「图标在左、短标签在右」的按钮
+   + 组间细竖线 + 最右一枚深色圆形「…」把低频工具收进弹层。**只改观感与排版**：
+   11 个工具一个不少（主行高频 5 个 / 弹层 6 个），颜色 / 粗细 / 撤销 / 重做 / 完成原地保留。
+   配色仍走纸墨令牌（--e1 / --e2 / --hairline / --accent）：浅色主题下 --e1 就是白底，
+   深色主题下跟着变深灰 —— 不写死白色，两套主题都成立。
+   工具条是 fixed 的：画布平移缩放时它纹丝不动，永远点得到。
+
+   圆角回到**原本的圆角值**（owner 2026-12-21 反馈）：卡片 var(--r-8)、控件 var(--r-4)、
+   弹层 var(--r-8) —— 布局 / 标签 / 弹层结构 / 响应式全部照旧，只回退 radius。
+
+   板窗默认只有 450px 宽（`main.rs` 的 `inner_size(450, 325)`），所以按板窗宽度分三档
+   （档位在 Board.tsx 的 ANN_TB_W_WIDE / ANN_TB_W_FEW）：
+   - 宽窗（≥ 760px）：按钮带文字标签，主行 5 个工具（最舒展，就是参考图那一版）
+   - `.tight`（620–760px）：文字标签收起、按钮退成 30px 图标，主行仍 5 个
+   - `.few`（< 620px）：再收主行到 3 个最常用，其余 8 个全进「…」弹层
+   三档都**不横向滚动、不溢出、不被裁**（按下面这些数值实算：697/735、457/490、358/391 px）。 */
 
 .board-anntools {
   position: fixed;
@@ -9808,9 +9821,11 @@ body.am-dragging * {
   z-index: 20;
   display: flex;
   align-items: center;
-  gap: 2px;
-  height: 44px;
-  padding: 0 8px;
+  gap: 4px;
+  height: 50px;
+  /* 窄窗兜底：两侧永远留 12px，居中靠 left:50% + translateX(-50%) */
+  max-width: calc(100vw - 24px);
+  padding: 6px 10px;
   border-radius: var(--r-8);
   background: var(--e1);
   border: 1px solid var(--hairline);
@@ -9819,33 +9834,58 @@ body.am-dragging * {
   user-select: none;
   -webkit-user-select: none;
 }
+.board-anntools.tight {
+  gap: 3px;
+  height: 42px;
+  padding: 5px 8px;
+}
+
 .board-anntools-sep {
   flex: 0 0 1px;
   width: 1px;
   height: 20px;
-  margin: 0 6px;
+  margin: 0 3px;
   background: var(--hairline);
 }
+.board-anntools.tight .board-anntools-sep {
+  height: 18px;
+  margin: 0 1px;
+}
 
+/* 按钮 = 图标（左）+ 短标签（右）。`.board-anntool-icon` 是纯图标按钮
+   （颜色 / 填充 / 撤销 / 重做 / 「…」）：定宽，不跟着标签撑开。 */
 .board-anntool {
   flex: 0 0 auto;
-  width: 30px;
-  height: 30px;
-  display: grid;
-  place-items: center;
-  padding: 0;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 10px;
   border: 0;
   border-radius: var(--r-4);
   background: transparent;
   /* 必须显式给色：按钮的默认 color 是 buttontext（黑），深色条上看不见 */
   color: var(--text-secondary);
+  font-size: var(--fs-11);
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
   transition: background var(--t-quick) var(--ease-std), color var(--t-quick) var(--ease-std);
 }
+.board-anntool.board-anntool-icon {
+  width: 34px;
+  padding: 0;
+}
 .board-anntool svg {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
   display: block;
+  pointer-events: none;
+}
+.board-anntool-label {
+  white-space: nowrap;
   pointer-events: none;
 }
 .board-anntool:hover {
@@ -9863,6 +9903,31 @@ body.am-dragging * {
   background: transparent;
 }
 
+/* 窄窗：标签收起，按钮退成 30px 图标（DOM 不变，纯 CSS 收） */
+.board-anntools.tight .board-anntool {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  gap: 0;
+}
+.board-anntools.tight .board-anntool-label {
+  display: none;
+}
+/* 「完成」例外：`.tight` 档（620–730px）宽度够，仍保留图标 + 文字；到 `.few` 才只留图标。
+   这两条必须排在 `.board-anntools.tight .board-anntool` 之后（同权重，后写者赢）。 */
+.board-anntools.tight .board-ann-done {
+  width: auto;
+  gap: 5px;
+  padding: 0 9px;
+}
+.board-anntools.few .board-ann-done {
+  width: 30px;
+  padding: 0;
+}
+.board-anntools.few .board-ann-donetext {
+  display: none;
+}
+
 /* 颜色：色块按钮 + 上方弹出的 21 色板（和截图同一套色，7×3） */
 .board-ann-anchor {
   position: relative;
@@ -9873,7 +9938,7 @@ body.am-dragging * {
   display: block;
   width: 16px;
   height: 16px;
-  border-radius: var(--r-4);
+  border-radius: 50%;
   box-shadow: 0 0 0 1px var(--hairline), 0 0 0 2px rgba(0, 0, 0, 0.25) inset;
 }
 .board-ann-palette {
@@ -9884,7 +9949,7 @@ body.am-dragging * {
   width: 214px;
   padding: 8px;
   border-radius: var(--r-8);
-  background: var(--e2);
+  background: var(--e1);
   border: 1px solid var(--hairline);
   box-shadow: var(--shadow-ambient, 0 12px 32px rgba(0, 0, 0, 0.34));
   z-index: 21;
@@ -9912,26 +9977,26 @@ body.am-dragging * {
   box-shadow: 0 0 0 2px var(--accent);
 }
 
-/* 粗细 / 字号：− 读数 +，数字等宽（拖动时不抖） */
+/* 粗细 / 字号：− 读数 +，数字等宽（拖动时不抖）。圆角底（var(--r-4)），和按钮同一套 */
 .board-ann-weight {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 1px;
-  height: 30px;
+  gap: 0;
+  height: 32px;
   padding: 0 2px;
   border-radius: var(--r-4);
   background: var(--e2);
 }
 .board-ann-weightv {
-  min-width: 26px;
+  min-width: 24px;
   text-align: center;
   font-size: 11px;
   color: var(--text-secondary);
 }
 .board-ann-step {
   width: 20px;
-  height: 24px;
+  height: 26px;
   display: grid;
   place-items: center;
   padding: 0;
@@ -9945,13 +10010,20 @@ body.am-dragging * {
   background: var(--e1);
   color: var(--text-primary);
 }
+.board-anntools.tight .board-ann-weight {
+  height: 30px;
+  padding: 0 1px;
+}
+.board-anntools.tight .board-ann-step {
+  width: 18px;
+}
+.board-anntools.tight .board-ann-weightv {
+  min-width: 18px;
+  font-size: 10px;
+}
 
+/* 完成：图标 + 文字，accent 强调（别和最右那枚深色圆抢戏） */
 .board-ann-done {
-  width: auto;
-  gap: 5px;
-  padding: 0 8px;
-  display: flex;
-  align-items: center;
   color: var(--accent);
   box-shadow: inset 0 0 0 1px var(--accent-glow-soft);
 }
@@ -9960,8 +10032,99 @@ body.am-dragging * {
   color: var(--accent);
 }
 .board-ann-donetext {
-  font-size: var(--fs-11);
   white-space: nowrap;
+  pointer-events: none;
+}
+
+/* 最右：深色实心圆形「…」。`has` = 当前工具就住在弹层里（内圈提示），`open` = 弹层开着。
+   写在 `.board-anntool` 之后、并且用 `.board-anntool.board-ann-more` 提高权重 ——
+   否则会被 `.board-anntool.board-anntool-icon` 的 34px 定宽盖掉。 */
+.board-anntool.board-ann-more {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--text-primary);
+  color: var(--e1);
+}
+.board-anntool.board-ann-more:hover {
+  background: var(--text-primary);
+  color: var(--e1);
+  opacity: 0.88;
+}
+.board-anntool.board-ann-more.open {
+  background: var(--accent);
+  color: var(--e1);
+  opacity: 1;
+}
+.board-anntool.board-ann-more.has {
+  box-shadow: inset 0 0 0 2px var(--accent-glow-soft);
+}
+.board-anntools.tight .board-anntool.board-ann-more {
+  width: 32px;
+  height: 32px;
+}
+
+/* 「…」弹层：向上展开、右对齐工具条右端（不会跑出窗口）。
+   板窗默认只有 325px 高，8 个工具竖排会顶到窗顶 —— 给 max-height 兜底，超出就自己滚
+   （滚轮在 `.board-anntools` 里本来就不缩画布，见 Board.tsx 的 onWheel 放行）。 */
+.board-ann-more-pop {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  width: 158px;
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: var(--r-8);
+  background: var(--e1);
+  border: 1px solid var(--hairline);
+  box-shadow: var(--shadow-ambient, 0 12px 32px rgba(0, 0, 0, 0.34));
+  z-index: 21;
+}
+.board-ann-more-pop.open {
+  display: flex;
+}
+.board-ann-more-title {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  padding: 0 4px 6px;
+}
+.board-ann-more-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-4);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--fs-11);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--t-quick) var(--ease-std), color var(--t-quick) var(--ease-std);
+}
+.board-ann-more-item svg {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  display: block;
+  pointer-events: none;
+}
+.board-ann-more-item:hover {
+  background: var(--e2);
+  color: var(--text-primary);
+}
+.board-ann-more-item.on {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.board-ann-more-label {
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 /* ---------------- 画布上的标注层 ----------------
@@ -10686,19 +10849,10 @@ html[data-theme="light"] .board-layer-fold:hover {
 }
 
 /* ============================================================================
-   0.8 分类视图（ShelfView / PlaceholderTile）—— W9
-   观感对齐素材视图：5px 圆角、8px 间隙、`--e2` 垫底、默认 176px 瓦片。
-   ⚠️ `.shelf-grid > .tile` 的覆盖**只作用于分类视图内部**：全局 `.tile` 仍是
-   `position:absolute`（素材视图的虚拟化靠它绝对定位），这里绝不动全局那条。
+   0.8 分类视图头部 + 缺失占位卡（PlaceholderTile）
+   分类内容统一由主界面 `AssetView` 渲染（与资源库同一套瓦片/网格/瀑布流），这里只留
+   头部条与占位卡样式；`.ph-slot` 是 AssetView 虚拟化布局给的绝对定位盒。
    ============================================================================ */
-
-.shelf-view {
-  flex: 1;
-  min-height: 0;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-}
 
 .shelf-view-head {
   flex: 0 0 auto;
@@ -10768,82 +10922,34 @@ html[data-theme="light"] .board-layer-fold:hover {
   cursor: pointer;
 }
 
-/* 滚动容器：`flex:1 + min-height:0 + overflow-y:auto` 是 onScroll 分页能触发的关键 */
-.shelf-grid {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
-  grid-auto-rows: max-content;
-  align-content: start;
-  gap: 8px;
-  padding: 14px 16px 22px;
+/* 分类视图：缺失占位卡在主界面 AssetView 的虚拟化布局里原位渲染（`.ph-slot` 是
+   布局给的绝对定位盒，里面包着 `PlaceholderTile`；`.tile-ph` 自身改回相对定位铺满）。 */
+.ph-slot {
+  position: absolute;
 }
-
-/* 只覆盖分类视图内的瓦片：全局 `.tile` 仍 absolute（素材视图虚拟化用） */
-.shelf-grid > .tile {
+.ph-slot > .tile-ph {
   position: relative;
   left: auto;
   top: auto;
-  width: auto;
-  height: auto;
-  aspect-ratio: 1 / 1;
-}
-/* 分类视图的缩略图直接显示：素材视图那套 `.in` 淡入在这里没有 JS 加类，
-   否则 `.tile-img{opacity:0}` 会让所有图恒不可见 */
-.shelf-grid .tile-img {
-  opacity: 1;
-}
-
-.shelf-grid-loading,
-.shelf-grid-done {
-  grid-column: 1 / -1;
-  padding: 10px 0;
-  text-align: center;
-  font-size: var(--fs-11);
-  color: var(--text-3);
-}
-
-.shelf-view-empty,
-.shelf-view-error {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  font-size: var(--fs-13);
-  color: var(--text-2);
-  text-align: center;
-}
-.shelf-view-error {
-  color: var(--danger);
-}
-/* 空态：标题 + 一句提示（按 kind 不同文案），纵向排 */
-.shelf-view-empty {
-  flex-direction: column;
-  gap: 6px;
-}
-.shelf-view-empty-title {
-  font-size: var(--fs-13);
-  color: var(--text-2);
-}
-.shelf-view-empty-hint {
-  max-width: 440px;
-  font-size: var(--fs-11);
-  line-height: 1.5;
-  color: var(--text-3);
-}
-
-/* ---- 缺失占位卡：灰底 + 后缀徽标 + 三种原因文案；绝不出现空白 / 裂图 ---- */
-.shelf-grid > .tile-ph {
+  width: 100%;
+  height: 100%;
   display: flex;
   flex-direction: column;
   background: var(--e2);
   border: 1px dashed var(--hairline);
+  border-radius: var(--r-4);
   overflow: hidden;
+}
+
+/* 拉页失败：头部下方一条横幅（不抢走 `.viewport` 的 flex:1） */
+.shelf-view-error {
+  flex: 0 0 auto;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--e1);
+  font-size: var(--fs-12);
+  color: var(--danger);
+  text-align: left;
 }
 .tile-ph-body {
   position: relative;

@@ -11,7 +11,9 @@ import {
   PREVIEWABLE_KINDS,
   THUMB_FAILED,
   type Asset,
+  type ShelfItem,
 } from "../types";
+import { PlaceholderTile } from "./PlaceholderTile";
 import {
   buildYIndex,
   gridLayout,
@@ -27,6 +29,9 @@ import { useT } from "../lib/i18n";
 
 export type ViewMode = "grid" | "waterfall";
 
+/** 视图里的一张卡：正常素材，或分类视图里原位穿插的缺失占位卡（`ph` 非空）。 */
+export type ViewAsset = Asset & { ph?: ShelfItem };
+
 export const TILE_SIZES = [120, 176, 260];
 /** 瀑布流的**列宽**（不裁切时列宽就是图片宽度，比网格格子大一号才不显得碎） */
 export const COL_WIDTHS = [200, 300, 420];
@@ -36,7 +41,7 @@ export const THUMB_PX = [256, 384, 512];
 /* 判定与图标映射都在 types.ts（详情面板也要用同一份，别各写一遍） */
 
 interface Props {
-  items: Asset[];
+  items: ViewAsset[];
   view: ViewMode;
   sizeIndex: number;
   /** 已选中的 id 集合（多选，T11） */
@@ -65,6 +70,12 @@ interface Props {
   emptyFiltered?: boolean;
   /** 「清空筛选」（类型 / 标签 / 颜色 / 评分 / 关键词一起清） */
   onClearFilters?: () => void;
+  /** 空状态自定义文案（分类视图按 kind 用不同的空态文案） */
+  emptyTitle?: string;
+  emptyHint?: string;
+  /** 分类视图缺失占位卡上的动作（「从这个分类移除」/「重新加回来」） */
+  onRemoveShelfItem?: (item: ShelfItem) => void;
+  onReaddLib?: (item: ShelfItem) => void;
   /** 「清空搜索」：只清关键词，保留其它筛选 */
   onClearSearch?: () => void;
   onToast: (msg: string, err?: boolean) => void;
@@ -88,6 +99,10 @@ export function AssetView({
   emptyFiltered,
   onClearFilters,
   onClearSearch,
+  emptyTitle,
+  emptyHint,
+  onRemoveShelfItem,
+  onReaddLib,
   onToast,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -191,6 +206,8 @@ export function AssetView({
       const b = Math.max(m.y0, m.y1) - host.top;
       const ids: number[] = [];
       for (const rc of layoutRef.current.rects) {
+        /* 缺失占位卡不是可操作素材（没有 gid / 路径），框选跳过 */
+        if ((rc.a as ViewAsset).ph) continue;
         if (rc.x < r && rc.x + rc.w > l && rc.y < b && rc.y + rc.h > t) ids.push(rc.a.id);
       }
       onPickMany(ids, m.additive);
@@ -296,6 +313,10 @@ export function AssetView({
     committedTop.current = 0;
     anchor.current = null;
     askedRef.current = false;
+    /* 分类视图与资源库现在共用同一个 AssetView（不再整组件重挂载）：换视图时
+       把还在 420ms 计时器里的悬停提示也清掉，别让旧素材的 hint 留在新列表上。 */
+    hideHint();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetKey]);
 
   const inner = Math.max(120, ww - 32);
@@ -382,7 +403,7 @@ export function AssetView({
     const px = THUMB_PX[sizeIndex] ?? 384;
     const t = window.setTimeout(() => {
       const ids = visibleRects(layout.rects, yIndex, top, bottom)
-        .filter((r) => PREVIEWABLE_KINDS.has(r.a.kind))
+        .filter((r) => !(r.a as ViewAsset).ph && PREVIEWABLE_KINDS.has(r.a.kind))
         .map((r) => r.a.id);
       if (!ids.length) return;
       const sig = `${px}|${ids.length}|${ids[0]}|${ids[ids.length - 1]}`;
@@ -426,7 +447,7 @@ export function AssetView({
   /* 空白处按下 = 开始框选；按住 Ctrl/Shift 则是「追加选择」 */
   const onBlankDown = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
-    if ((e.target as HTMLElement).closest("[data-asset-id]")) return;
+    if ((e.target as HTMLElement).closest("[data-asset-id], .ph-slot")) return;
     const host = innerRef.current?.getBoundingClientRect();
     if (!host) return;
     marquee.current = {
@@ -450,6 +471,8 @@ export function AssetView({
           filtered={emptyFiltered}
           onClearFilters={onClearFilters}
           onClearSearch={onClearSearch}
+          title={emptyTitle}
+          hint={emptyHint}
         />
       ) : (
         <div
@@ -457,26 +480,42 @@ export function AssetView({
           ref={innerRef}
           style={{ height: layout.height }}
         >
-          {visible.map((r) => (
-            <Tile
-              key={r.a.id}
-              rect={r}
-              selected={selectedIds.has(r.a.id)}
-              failed={failed.has(r.a.id) || r.a.thumbState === THUMB_FAILED}
-              src={thumbSrc(r.a, THUMB_PX[sizeIndex] ?? 384)}
-              rawSrc={thumbSrc(r.a, 0)}
-              onFail={failTile}
-              onPick={pickTile}
-              onOpen={openTile}
-              onOpenDefault={onOpenDefault}
-              onPress={pressTile}
-              onHintEnter={showHint}
-              onHintMove={moveHint}
-              onHintLeave={hideHint}
-              /* 瀑布流里超高图可以被"就地滚动"看到全貌（网格是正方形格子，没这个必要） */
-              scrollInside={view === "waterfall"}
-            />
-          ))}
+          {visible.map((r) =>
+            (r.a as ViewAsset).ph ? (
+              /* 缺失占位卡：位置由同一套 layout 决定（不追加到末尾、不重排），
+                 不可选 / 不可拖 / 不进灯箱；卡上的按钮只断开关联，不动文件。 */
+              <div
+                key={`ph-${r.a.id}`}
+                className="ph-slot"
+                style={{ left: r.x, top: r.y, width: r.w, height: r.h }}
+              >
+                <PlaceholderTile
+                  item={(r.a as ViewAsset).ph!}
+                  onRemove={onRemoveShelfItem}
+                  onReaddLib={onReaddLib}
+                />
+              </div>
+            ) : (
+              <Tile
+                key={r.a.id}
+                rect={r}
+                selected={selectedIds.has(r.a.id)}
+                failed={failed.has(r.a.id) || r.a.thumbState === THUMB_FAILED}
+                src={thumbSrc(r.a, THUMB_PX[sizeIndex] ?? 384)}
+                rawSrc={thumbSrc(r.a, 0)}
+                onFail={failTile}
+                onPick={pickTile}
+                onOpen={openTile}
+                onOpenDefault={onOpenDefault}
+                onPress={pressTile}
+                onHintEnter={showHint}
+                onHintMove={moveHint}
+                onHintLeave={hideHint}
+                /* 瀑布流里超高图可以被"就地滚动"看到全貌（网格是正方形格子，没这个必要） */
+                scrollInside={view === "waterfall"}
+              />
+            )
+          )}
           {marqueeBox && marqueeBox.w > 2 && (
             <div
               className="marquee"
@@ -522,11 +561,16 @@ function Empty({
   filtered,
   onClearFilters,
   onClearSearch,
+  title,
+  hint,
 }: {
   onImport?: () => void;
   filtered?: boolean;
   onClearFilters?: () => void;
   onClearSearch?: () => void;
+  /** 分类视图专用空态（按 kind 不同文案）：给了就替代默认的「没有素材 / 筛不到」 */
+  title?: string;
+  hint?: string;
 }) {
   const t = useT();
   return (
@@ -535,7 +579,12 @@ function Empty({
         <span className="empty-tile">
           <Icon name={filtered ? "funnel" : "image"} size={26} stroke={1.5} />
         </span>
-        {filtered ? (
+        {title ? (
+          <>
+            <h2>{title}</h2>
+            {hint && <p>{hint}</p>}
+          </>
+        ) : filtered ? (
           <>
             <h2>{t("app.empty.filtered_title")}</h2>
             <p>{t("app.empty.filtered_body")}</p>
