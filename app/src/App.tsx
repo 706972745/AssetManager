@@ -52,7 +52,6 @@ import {
 } from "./types";
 import { AssetView, THUMB_PX, type ViewAsset, type ViewMode } from "./components/Views";
 import { Detail, KINDS, TitleBar, TopBar } from "./components/Chrome";
-import { HoverHintHost } from "./components/HoverHint";
 import { TrashDetail, TrashMultiDetail, TrashView } from "./components/TrashView";
 import { AboutView } from "./components/AboutView";
 import { Settings, type SettingsKey } from "./components/Settings";
@@ -6844,7 +6843,6 @@ export default function App() {
           所以主窗这里**一行事件代码都不加** —— 老四条去向的 toast 链路完全不受影响。 */}
       <SnipReceipt />
       <Toaster items={toasts} />
-      <HoverHintHost />
 
     </div>
   );

@@ -2492,46 +2492,31 @@
    取代原生 title —— 后者延迟 1s、用系统白框把「文件名 + 路径」挤成两行，
    和 FontManager 的 data-hint 不是一套交互语言。 */
 .tile-hint {
+  /* 与 FontManager 的悬停提示气泡（`.hover-hint`）**同一套样式**（owner 2026-12-21：
+     所有悬停提示文本样式/字号/颜色统一）：12px / 1.45 / --text-2 / --e3 底 /
+     1px --glass-border / 圆角 --r-4(4px) / padding 6px 10px / max-width 280px /
+     ground+mass+ambient 三层阴影 / pre-line 换行。名字、路径、元信息三行都继承这一套，
+     不再各自设字号、颜色或等宽字体。 */
   position: fixed;
   left: 0;
   top: 0;
   z-index: 110;
-  max-width: 340px;
-  padding: 8px 10px;
-  border: 1px solid var(--ui-line);
-  border-radius: var(--r-8);
-  background: var(--ui-menu);
-  box-shadow: var(--shadow-ambient);
+  max-width: 280px;
+  padding: 6px 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--r-4);
+  background: var(--e3);
+  box-shadow: var(--shadow-ground), var(--shadow-mass), var(--shadow-ambient);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+  white-space: pre-line;
+  word-break: break-word;
   pointer-events: none;
   user-select: none;
   /* 位置由 JS 写 transform（rAF 合帧）：只用合成层，不触发布局，指针移动才跟得住 */
   will-change: transform;
-}
-.tile-hint-name {
-  font-size: var(--fs-11);
-  font-weight: 500;
-  color: var(--text-1);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.tile-hint-path {
-  margin-top: 3px;
-  font-size: var(--fs-9);
-  color: var(--text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.tile-hint-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 5px;
-  padding-top: 5px;
-  border-top: 1px solid var(--hairline);
-  font-size: var(--fs-9);
-  color: var(--text-3);
 }
 
 /* ---------------------------------------------------------------- 右键菜单 */
@@ -5073,8 +5058,9 @@ body.snip-body #root {
   --tb-sep: var(--hairline);
   --tb-shadow: 0 18px 44px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.3), 0 0 0 0.5px var(--hairline);
   --tb-shadow-tray: 0 24px 56px rgba(0, 0, 0, 0.5), 0 4px 12px rgba(0, 0, 0, 0.34), 0 0 0 0.5px var(--hairline);
-  --tb-tip-bg: var(--tooltip-bg);
-  --tb-tip-ink: var(--text-primary);
+  /* 悬停提示气泡：与 FontManager `.hover-hint` 同色（--e3 底 / --text-secondary 字） */
+  --tb-tip-bg: var(--e3);
+  --tb-tip-ink: var(--text-secondary);
   --tb-ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 html[data-theme="light"] .snip-root {
@@ -5698,14 +5684,16 @@ html[data-theme="light"] .snip-swatch {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 8px;
-  border-radius: var(--r-8);
+  /* 与 FontManager `.hover-hint` 同款：6px 10px / 圆角 4 / e3 底 / 1px glass-border /
+     12px / 1.45 / --text-secondary / 三层阴影 */
+  padding: 6px 10px;
+  border-radius: var(--r-4);
   background: var(--tb-tip-bg);
-  border: 1px solid var(--tb-border);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-ground), var(--shadow-mass), var(--shadow-ambient);
   color: var(--tb-tip-ink);
-  font-size: var(--fs-11);
-  line-height: 1;
+  font-size: 12px;
+  line-height: 1.45;
   white-space: nowrap;
   opacity: 0;
   pointer-events: none;
@@ -5717,14 +5705,11 @@ html[data-theme="light"] .snip-swatch {
   opacity: 1;
 }
 .snip-tip kbd {
-  padding: 2px 5px;
-  border-radius: var(--r-4);
-  background: var(--e2);
-  border: 1px solid var(--tb-border);
-  color: var(--tb-ink-dim);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 10px;
-  font-weight: 600;
+  /* 键名也是同一段提示文本的一部分：字体/字号/颜色全部继承气泡，不再单独画成小键帽 */
+  color: inherit;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: inherit;
 }
 /* 托盘里的提示往下弹，避免顶出屏幕 */
 .snip-tray .snip-tip {
@@ -8147,7 +8132,8 @@ html[data-theme="light"] .board-empty-hint kbd {
   border-radius: var(--r-4);
   border: 1px solid var(--glass-border);
   background: var(--e3);
-  box-shadow: var(--shadow-mass), var(--shadow-ambient);
+  /* 三层阴影与 FontManager 的 `.glass-e3` 同序：ground + mass + ambient */
+  box-shadow: var(--shadow-ground), var(--shadow-mass), var(--shadow-ambient);
   font-size: 12px;
   /* ↑ 12 不在 9/11/13 三档里，这是**故意**的：FontManager 的 .hover-hint 就是 12px，
      气泡要跟它一致；只此一处，别拿去做别的东西 */

@@ -529,8 +529,8 @@ export function AssetView({
       {hintAsset && (
         <div className="tile-hint" ref={hintRef} aria-hidden="true">
           <div className="tile-hint-name">{hintAsset.name}</div>
-          <div className="tile-hint-path mono">{hintAsset.path}</div>
-          <div className="tile-hint-meta mono">
+          <div className="tile-hint-path">{hintAsset.path}</div>
+          <div className="tile-hint-meta">
             {hintAsset.width && hintAsset.height
               ? `${hintAsset.width} × ${hintAsset.height}`
               : "—"}

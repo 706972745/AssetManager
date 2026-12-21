@@ -54,8 +54,8 @@ const MOUSEEVENTF_WHEEL: u32 = 0x0800;
 
 /// 选区框与把手**专用的紫**（0.6.15，owner 指定）。
 ///
-/// 为什么不用 `pal.accent`：浅色主题的 accent 是实拍取色的 `#2080F0`（Windows 蓝），
-/// 按主题走色的话浅色下就是蓝框 —— 而 owner 要的是"软件的紫色"。
+/// 为什么不用 `pal.accent`：该常量早先浅色主题取的是 `#2080F0`（Windows 蓝；AM-0035 已统一成
+/// 主界面浅色紫 `#6C3FD1`），而选区框固定用这个更沉的紫 —— owner 要的是"软件的紫色"。
 /// 选区框是全屏浮层里唯一**跨在任意截图内容上**的东西，它跟着主题变色只会造成
 /// "同一台机器换个主题，选区换了颜色"的困惑。
 ///
@@ -1749,6 +1749,10 @@ struct Palette {
     bar_edge: u32,
     /// 选中格的图标墨色（选中格是实心强调色底，图标只能白）
     sel_ink: u32,
+    /// 悬停气泡底（主界面 `--e3`：深色 #242422 / 浅色 #ffffff；FontManager `.hover-hint` 同源）
+    e3: u32,
+    /// 悬停气泡 1px 描边（主界面 `--glass-border`：深色 #2a2a27 / 浅色 #e2e2dd）
+    glass_border: u32,
 }
 
 impl Palette {
@@ -1772,7 +1776,8 @@ impl Palette {
             press: 0x22221F,
             active: 0x8B5CF6,
             accent: 0xA78BFA,
-            danger: 0xE05A4A,
+            /* AM-0035：红色改灰（owner 2026-12-21：截图界面红色都改灰，如「取消」） */
+            danger: 0xA0A09A,
             key_bg: 0x2E2E2B,
             key_edge: 0x4A4A46,
             text2: 0xA0A09A,
@@ -1780,6 +1785,9 @@ impl Palette {
             /* 深色下没有实拍可依（Snipaste 的深色条没抓到），沿用旧版内描边一档亮边 */
             bar_edge: 0x46463F,
             sel_ink: 0xFFFFFF,
+            /* AM-0036：悬停气泡对齐 FontManager `.hover-hint`（主界面 --e3 / --glass-border） */
+            e3: 0x242422,
+            glass_border: 0x2A2A27,
         }
     }
 
@@ -1800,19 +1808,24 @@ impl Palette {
             hover: 0xE4E4E4,
             /* 按下底：比悬停底再压一档，才与悬停分得开 */
             press: 0xD8D8D8,
-            /* 实拍：选中格是 #2080F0 实心蓝 + 白图标 */
-            active: 0x2080F0,
-            accent: 0x2080F0,
-            danger: 0xD0021B,
+            /* AM-0035：浅色强调色对齐主界面浅色 `--ui-accent` #6C3FD1（紫）；
+               选中格 = 紫实底 + 白图标（原先取 Snipaste 实拍的 #2080F0 蓝，已按 owner 要求换紫） */
+            active: 0x6C3FD1,
+            accent: 0x6C3FD1,
+            /* AM-0035：红色改灰（与 text2 同档） */
+            danger: 0x6B6B64,
             key_bg: 0xF1F1ED,
             key_edge: 0xD4D4CC,
             text2: 0x6B6B64,
             /* text3 保持 96968F：PRD 的 9B9B95 实测对比度更低（2.79:1 vs 2.98:1），
                而这一档正是"置灰行 / 键帽字"，往淡改是退步（设计 §2.1） */
             text3: 0x96968F,
-            /* 实拍：工具栏的 1px 描边是 #2080F0 */
-            bar_edge: 0x2080F0,
+            /* AM-0035：工具栏/浮层 1px 描边对齐主界面浅色强调色 #6C3FD1（紫；原 #2080F0 蓝） */
+            bar_edge: 0x6C3FD1,
             sel_ink: 0xFFFFFF,
+            /* AM-0036：悬停气泡对齐 FontManager `.hover-hint`（主界面 --e3 / --glass-border） */
+            e3: 0xFFFFFF,
+            glass_border: 0xE2E2DD,
         }
     }
 
@@ -1865,15 +1878,28 @@ const ARROW_CELL_W: i32 = 46;
 /// 主条 / 二级条高。旧版 40（Snipaste 方格条）；参考图是更舒展的卡片 → 48 高。
 /// 二级条沿用 `SUB_H`(40)。
 const BAR_H: i32 = 48;
-/// 卡片圆角：**owner 2026-12-21 拍板回退到原值 3**（AM-081 第一版曾按参考图做过
-/// 高/2 的胶囊圆角，owner 反馈"圆角用原本的圆角值"）—— 与 `BTN_RADIUS` / `SUB_RADIUS`
-/// 同一档小圆角，不再是胶囊。
-const BAR_RADIUS: i32 = 3;
+/// 卡片圆角：**与主界面浮层/菜单圆角 `--r-8`（8px）同档**（AM-0035；owner 2026-12-21：
+/// 截图界面改过的圆角都按主界面圆角来 —— 旧值 3 是 Snipaste 工具栏值，现对齐主界面）。
+const BAR_RADIUS: i32 = 8;
 /// 二级条格的圆角（`draw_subbar` 的 hover 底用它；主条的格内 pill 用 `BAR_CELL_RADIUS`）
-const BTN_RADIUS: i32 = 3;
-/// 主条格内 hover / 选中 / 按下底的圆角：**与 `BTN_RADIUS` 同档（3）**
-/// （owner 2026-12-21：圆角回退原值；药丸的尺寸照旧，只是四个角变小）
-const BAR_CELL_RADIUS: i32 = 3;
+/// 与主界面控件圆角 `--r-4`（4px）同档（AM-0035）。
+const BTN_RADIUS: i32 = 4;
+/// 主条格内 hover / 选中 / 按下底的圆角：与 `BTN_RADIUS` 同档（4）
+/// （AM-0035：对齐主界面控件圆角 `--r-4`；原先 3 是旧工具栏值）
+const BAR_CELL_RADIUS: i32 = 4;
+/// 悬停气泡（AM-0036）：**全部对齐 FontManager 的 `.hover-hint`**（owner 2026-12-21：
+/// 所有悬停提示文本样式/字号/颜色统一，截图/灵感板/主界面一致，以后新增的也照此）
+/// —— 圆角 4px（主界面 `--r-4`）、padding 6px 10px、12px 字、`--text-secondary` 文字、
+/// `--e3` 底、1px `--glass-border`、与锚点间距 8px。
+const TIP_RADIUS: i32 = 4;
+/// 气泡左右内距（`.hover-hint` padding: 6px 10px）
+const TIP_PAD_X: i32 = 10;
+/// 气泡上下内距（`.hover-hint` padding: 6px 10px）
+const TIP_PAD_Y: i32 = 6;
+/// 气泡与主条上沿的间距（主界面 HoverHint `GAP = 8`）
+const TIP_GAP: i32 = 8;
+/// 气泡字号（逻辑 px）：FontManager `.hover-hint` 是 12px，走 `font_px` 按 DPI 缩放
+const TIP_TEXT_PX: i32 = 12;
 /// 卡片左右内距（第一格 / 最后一格与卡片边之间）
 const BAR_PAD_X: i32 = 6;
 /// 主条一格的左右内距（图标 / 文字与格边之间）
@@ -3478,6 +3504,12 @@ struct Ctx {
     /// `font` 是这个列表的下标，`drop_items(Font)` / `drop_current` / `drop_apply`
     /// 全都读它（**唯一真源**）。
     fonts: Vec<&'static str>,
+    /// UI 字体句柄缓存（AM-0034）：键 `(字符高度, 粗细, 斜体)` → GDI 字体句柄。
+    /// 稳态每帧 0 次 CreateFontW；`Drop for Ctx` 统一 DeleteObject。
+    ui_fonts: std::cell::RefCell<Vec<((i32, i32, bool), isize)>>,
+    /// 覆盖层 DPI 缓存（AM-0034）：`font_px` 每帧被调几十次 → 不想每次都
+    /// GetDC/GetDeviceCaps/ReleaseDC；会话内窗口不换屏，首次查询后缓存。
+    dpi_cache: std::cell::Cell<u32>,
     /// 打开中的下拉（字体 / 字号）与它的几何、悬停项。
     /// **同一时刻只允许一个**，且几何由 `drop_layout` 算一次、绘制与命中共用。
     drop: Option<DropKind>,
@@ -3848,6 +3880,21 @@ struct Ctx {
     save_badge: [i32; 4],
     // 交付结果
     done: Option<Done>,
+}
+
+impl Drop for Ctx {
+    /// 会话收尾统一回收 UI 字体缓存里的 GDI 句柄（AM-0034）。
+    /// 各 draw 函数都已把旧字体 `SelectObject` 回去，这里删的是未选中的句柄。
+    fn drop(&mut self) {
+        let fonts = std::mem::take(&mut *self.ui_fonts.borrow_mut());
+        for (_, f) in fonts {
+            if f != 0 {
+                unsafe {
+                    DeleteObject(f);
+                }
+            }
+        }
+    }
 }
 
 unsafe impl Send for Ctx {}
@@ -7056,9 +7103,8 @@ impl Ctx {
                 );
                 if !txt.is_empty() {
                     let u: Vec<u16> = txt.encode_utf16().collect();
-                    let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
                     unsafe {
-                        let f = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+                        let f = self.ui_font(-16, 400, false);
                         let oldf = SelectObject(self.mem, f);
                         SetBkMode(self.mem, TRANSPARENT);
                         SetTextColor(self.mem, rgb(0x1B1F27));
@@ -7071,7 +7117,6 @@ impl Ctx {
                         /* DT_LEFT(0) | DT_TOP(0) | DT_WORDBREAK(0x10)：这几个常量没导进来，直接给值 */
                         DrawTextW(self.mem, u.as_ptr(), u.len() as i32, &mut rc, 0x10);
                         SelectObject(self.mem, oldf);
-                        DeleteObject(f);
                     }
                 }
             }
@@ -7083,9 +7128,8 @@ impl Ctx {
                 self.pdisc(*x, *y, 14, *c);
                 self.pframe(*x - 14, *y - 14, *x + 14, *y + 14, 1, 0xFFFFFF);
                 let txt: Vec<u16> = n.to_string().encode_utf16().collect();
-                let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
                 unsafe {
-                    let f = CreateFontW(-20, 0, 0, 0, FW_BOLD, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+                    let f = self.ui_font(-20, FW_BOLD, false);
                     let old = SelectObject(self.mem, f);
                     SetBkMode(self.mem, TRANSPARENT);
                     SetTextColor(self.mem, 0xFFFFFF);
@@ -7103,7 +7147,6 @@ impl Ctx {
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
                     SelectObject(self.mem, old);
-                    DeleteObject(f);
                 }
             }
             /* 文字：字形只能走 GDI。凭据全在 op 自己身上（字体 / 粗细 / 字号 /
@@ -9258,11 +9301,53 @@ impl Ctx {
         )
     }
 
+    /// 取一支 UI 字体（缓存：同一 (高度, 粗细, 斜体) 只 CreateFontW 一次）。
+    ///
+    /// AM-0034：覆盖层每次 `render()` 会画主条/二级条/菜单/下拉/快捷键/保存面板/放大镜…
+    /// 以前每处都是 `CreateFontW` + `DeleteObject`，一次 mousemove 就能建删十几把字体；
+    /// 缓存后稳态每帧 0 次建删。句柄由 `impl Drop for Ctx` 统一回收（进程无泄漏）。
+    /// 只给固定 "Microsoft YaHei" + charset 134 + CLEARTYPE_QUALITY 的界面文字用；
+    /// 标注文字（任意字体族 / 旋转 escapement）仍走各自建删。
+    fn ui_font(&self, h: i32, weight: i32, italic: bool) -> isize {
+        let key = (h, weight, italic);
+        {
+            let cache = self.ui_fonts.borrow();
+            if let Some(&(_, f)) = cache.iter().find(|(k, _)| *k == key) {
+                return f;
+            }
+        }
+        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
+        let f = unsafe {
+            CreateFontW(
+                h,
+                0,
+                if italic { 120 } else { 0 },
+                0,
+                weight,
+                if italic { 1 } else { 0 },
+                0,
+                0,
+                134,
+                0,
+                0,
+                5,
+                0,
+                face.as_ptr(),
+            )
+        };
+        self.ui_fonts.borrow_mut().push((key, f));
+        f
+    }
+
     /// 覆盖层所在窗口的 DPI（每英寸点数；拿不到就按 96 = 100% 兜底）。
     fn window_dpi(&self) -> u32 {
         if self.hwnd == 0 {
             /* 离屏测试没有真窗口 */
             return 96;
+        }
+        let cached = self.dpi_cache.get();
+        if cached != 0 {
+            return cached;
         }
         unsafe {
             let dc = GetDC(self.hwnd);
@@ -9271,11 +9356,9 @@ impl Ctx {
             }
             let dpi = GetDeviceCaps(dc, LOGPIXELSX);
             ReleaseDC(self.hwnd, dc);
-            if dpi <= 0 {
-                96
-            } else {
-                dpi as u32
-            }
+            let dpi = if dpi <= 0 { 96 } else { dpi as u32 };
+            self.dpi_cache.set(dpi);
+            dpi
         }
     }
 
@@ -9761,9 +9844,18 @@ impl Ctx {
         let (bx, by, bw, bh) = (acts[0], acts[1], 28, acts[3]);
         for (k, name) in [(0, "rotate"), (1, "trash")] {
             let x = bx + k * (bw + 4);
-            /* 卡片底 + 描边：白底图标压在杂乱截图上也要认得出 */
-            self.pfill_round(x, by, x + bw, by + bh, 5, self.pal.edge_out);
-            self.pfill_round(x + 1, by + 1, x + bw - 1, by + bh - 1, 4, self.pal.bg);
+            /* 卡片底 + 描边：AM-0034 起与工具栏同款描边/圆角（bar_edge + 圆角 3）。
+               注意这里不画外扩柔影：`el_acts` 矩形是命中区，外扩像素会越出命中区
+               （R11 的选框留白测试也按该矩形排除）。 */
+            self.pfill_round(x, by, x + bw, by + bh, BAR_RADIUS, self.pal.bar_edge);
+            self.pfill_round(
+                x + 1,
+                by + 1,
+                x + bw - 1,
+                by + bh - 1,
+                (BAR_RADIUS - 1).max(1),
+                self.pal.bg,
+            );
             let ink = if k == 1 {
                 self.pal.danger
             } else {
@@ -9930,16 +10022,11 @@ impl Ctx {
                 (r[0], r[1])
             }
         };
-        let rad = if th >= 40 { 12 } else { 8 };
-        /* AM-0004（P5）：底与字改走 `pal` —— 以前是**硬编码** `0x1C1C1A` α0.90 + 白字，
-           浅色主题下就是"黑块白字压在浅色文档上"。现在浅色是白卡深字，自动跟着主题。
-           α0.90 去掉不影响任何 alpha 语义：它本来只是"混 10% 底图"（`put()` 不写 alpha）。 */
-        self.pfill_round(x - 1, y - 1, x + tw + 1, y + th + 1, rad + 1, self.pal.edge);
-        self.pfill_round(x, y, x + tw, y + th, rad, self.pal.bg);
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
+        /* AM-0004（P5）：底与字走 `pal`；AM-0034：卡片底统一走 `snip_plate`（与工具栏同款） */
+        self.snip_plate(x, y, tw, th, BAR_RADIUS);
         let wide: Vec<u16> = msg.encode_utf16().collect();
         unsafe {
-            let f = CreateFontW(-fpx, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f = self.ui_font(-fpx, 400, false);
             let old = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             SetTextColor(self.mem, rgb(self.pal.icon));
@@ -9957,7 +10044,6 @@ impl Ctx {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
             SelectObject(self.mem, old);
-            DeleteObject(f);
         }
         /* ClearType 会把字形像素的 alpha 写成 0（见 `force_alpha` 的注释），
            这块是实心提示条，整块拉满 alpha 最省事。
@@ -10696,7 +10782,6 @@ impl Ctx {
         let text_left = if with_icon { x + 40 } else { x + 22 };
         /* 有滚动条时文字的右边界收一点，避免字压在条上 */
         let text_right = if hidden { w - DROP_SBAR_W - 12 } else { w - 10 };
-        let face: Vec<u16> = "Microsoft YaHei ".encode_utf16().collect();
         let pal = self.pal;
         for row in 0..rows {
             /* R1 滚动：只画可见的那几行。`i` 是**真实下标**（= 可见行 + 滚动偏移），
@@ -10705,7 +10790,7 @@ impl Ctx {
             let Some(label) = items.get(i) else { break };
             let iy = y + DROP_PAD + row as i32 * DROP_ITEM_H;
             if Some(i) == self.drop_hover {
-                self.pfill_round(x + 4, iy, x + w - 4, iy + DROP_ITEM_H, 6, pal.hover);
+                self.pfill_round(x + 4, iy, x + w - 4, iy + DROP_ITEM_H, BAR_CELL_RADIUS, pal.hover);
             }
             if i == cur {
                 /* 当前值：字体 / 字号用**左侧 3px 圆点**（老语汇，一个字没动）；
@@ -10734,7 +10819,7 @@ impl Ctx {
                 }
             }
             unsafe {
-                let f = CreateFontW(self.font_px(-13), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+                let f = self.ui_font(self.font_px(-13), FW_NORMAL, false);
                 let oldf = SelectObject(self.mem, f);
                 SetBkMode(self.mem, TRANSPARENT);
                 SetTextColor(
@@ -10758,7 +10843,6 @@ impl Ctx {
                     0x20 | 0x4 | 0x8000,
                 );
                 SelectObject(self.mem, oldf);
-                DeleteObject(f);
             }
         }
         if hidden {
@@ -11016,12 +11100,11 @@ impl Ctx {
             (cur >> 8) & 0xFF,
             cur & 0xFF
         );
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let u: Vec<u16> = hex_s.encode_utf16().collect();
         unsafe {
             /* -13 与 `draw_drop` / `draw_more` 同号：同一块屏幕上的字必须同字号，
                否则相邻两块面板的字会"打架"（差 1px 都看得出来）。 */
-            let f = CreateFontW(self.font_px(-13), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f = self.ui_font(self.font_px(-13), FW_NORMAL, false);
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             SetTextColor(self.mem, rgb(pal.icon));
@@ -11033,7 +11116,6 @@ impl Ctx {
             };
             DrawTextW(self.mem, u.as_ptr(), u.len() as i32, &mut rc, 0x20 | 0x4);
             SelectObject(self.mem, oldf);
-            DeleteObject(f);
         }
 
         /* ④ 预设格 2×10（格距复用主色板）：当前色画一圈强调色环。
@@ -11628,24 +11710,8 @@ impl Ctx {
         if items.is_empty() {
             return;
         }
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         unsafe {
-            let f = CreateFontW(
-                self.font_px(-BAR_TEXT_PX),
-                0,
-                0,
-                0,
-                FW_NORMAL,
-                0,
-                0,
-                0,
-                134,
-                0,
-                0,
-                5,
-                0,
-                face.as_ptr(),
-            );
+            let f = self.ui_font(self.font_px(-BAR_TEXT_PX), FW_NORMAL, false);
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             for (r, label, ink) in items {
@@ -11668,7 +11734,6 @@ impl Ctx {
                 );
             }
             SelectObject(self.mem, oldf);
-            DeleteObject(f);
         }
     }
 
@@ -11872,17 +11937,35 @@ impl Ctx {
         self.solidify([x, y, w, h]);
     }
 
-    /// Snipaste 的卡片底：**1px 实描边 + 实底**（实拍：底 #F2F2F2、边 #2080F0、圆角 3）。
+    /// 浮层卡片底：**1px 实描边 + 实底**（AM-0035：圆角 = 主界面浮层 `--r-8` 8px；
+    /// 浅色边 = 主界面浅色紫 `#6C3FD1`）。
     ///
     /// 与 `bar_plate` 的区别：那个是本软件主界面的四层卡片（外沿 + 内描边 + 柔影），
     /// Snipaste 的工具栏只有一层边、影子淡到几乎看不见。两个都留着 ——
     /// 菜单 / 提示面板 / 快捷键卡片仍走 `bar_plate`，工具栏与二级条走这一个。
     fn snip_plate(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32) {
+        self.snip_plate_with_edge(x, y, w, h, r, self.pal.bar_edge);
+    }
+
+    /// 同一套卡片底，但 1px 描边换成指定颜色（悬停气泡用灰色 `pal.edge`，不抢工具栏蓝边）。
+    fn snip_plate_with_edge(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, border: u32) {
         let (x1, y1) = (x + w, y + h);
         /* 很轻的影子：浅色底压在白色截图内容上时，靠它分出"浮起来"的一点点层次 */
         self.pfill_round_a(x - 1, y + 1, x1 + 1, y1 + 3, r + 1, 0x000000, 0.10);
-        self.pfill_round(x - 1, y - 1, x1 + 1, y1 + 1, r + 1, self.pal.bar_edge);
+        self.pfill_round(x - 1, y - 1, x1 + 1, y1 + 1, r + 1, border);
         self.pfill_round(x, y, x1, y1, r, self.pal.bg);
+    }
+
+    /// 悬停气泡底（AM-0036）：与主界面 `.hover-hint`（FontManager 同款 + `.glass-e3`）一致 ——
+    /// `--e3` 底 + 1px `--glass-border` + 圆角 `--r-4`(4px) + 轻影。
+    /// 主界面是 ground(0 1 2) + mass(0 4 12) + ambient(0 12 32) 三层高斯阴影；GDI 没有模糊，
+    /// 用两层淡圆角矩形近似投影（贴近气泡下方，不抢内容）。
+    fn tip_plate(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        let (x1, y1) = (x + w, y + h);
+        self.pfill_round_a(x - 2, y + 2, x1 + 2, y1 + 6, TIP_RADIUS + 2, 0x000000, 0.09);
+        self.pfill_round_a(x - 1, y + 1, x1 + 1, y1 + 2, TIP_RADIUS, 0x000000, 0.14);
+        self.pfill_round(x - 1, y - 1, x1 + 1, y1 + 1, TIP_RADIUS + 1, self.pal.glass_border);
+        self.pfill_round(x, y, x1, y1, TIP_RADIUS, self.pal.e3);
     }
 
     /// 棋盘格图标（"填充"开关 / 橡皮擦的"大小"）：Snipaste 用"透明棋盘格"表示填充，
@@ -12093,8 +12176,8 @@ impl Ctx {
                     }
                     /* 一小块马赛克：4×4 交错灰格 */
                     self.checker_px(ix + 7, iy + 10, 18, 18, 5, 0x909090, 0xE8E8E8);
-                    /* 右上角红点 = "当前形态是这一个"（实拍就有一个红点） */
-                    self.pdisc_aa((ix + 24) as f32, (iy + 9) as f32, 3.0, 0xE02020);
+                    /* 右上角圆点 = "当前形态是这一个"（AM-0035：红点 → 紫，pal.active） */
+                    self.pdisc_aa((ix + 24) as f32, (iy + 9) as f32, 3.0, self.pal.active);
                 }
                 SubKind::Slider => {
                     let t = (iy + ih / 2) - 2;
@@ -12103,8 +12186,8 @@ impl Ctx {
                     self.pfill_round(ix, t, fillx.max(ix + 2), t + 4, 2, self.pal.active);
                     /* 滑块：白底 + 蓝边（实拍 9×14） */
                     let kx = (fillx - 3).clamp(ix, ix + iw - 12);
-                    self.pfill_round(kx, iy + 13, kx + 11, iy + 27, 3, 0xFFFFFF);
-                    self.pstroke_round_a(kx, iy + 13, kx + 11, iy + 27, 3, self.pal.active, 1.0);
+                    self.pfill_round(kx, iy + 13, kx + 11, iy + 27, BAR_CELL_RADIUS, 0xFFFFFF);
+                    self.pstroke_round_a(kx, iy + 13, kx + 11, iy + 27, BAR_CELL_RADIUS, self.pal.active, 1.0);
                 }
                 SubKind::Value => {
                     /* 数值：马赛克强度 / 文字字号。GDI 画，攒到后面统一画（省 GDI 对象） */
@@ -12166,10 +12249,10 @@ impl Ctx {
                     let (x1, y1) = (x0 + iw - 2, y0 + ih - 10);
                     if self.drop == Some(DropKind::Font) {
                         /* 展开中：框底换成 hover 灰，和旁边打开着的列表"连"起来 */
-                        self.pfill_round(x0, y0, x1, y1, 3, 0xE8E8E8);
+                        self.pfill_round(x0, y0, x1, y1, BAR_CELL_RADIUS, 0xE8E8E8);
                     }
-                    self.pfill_round(x0, y0, x1, y1, 3, 0xFDFDFD);
-                    self.pstroke_round_a(x0, y0, x1, y1, 3, self.pal.edge, 1.0);
+                    self.pfill_round(x0, y0, x1, y1, BAR_CELL_RADIUS, 0xFDFDFD);
+                    self.pstroke_round_a(x0, y0, x1, y1, BAR_CELL_RADIUS, self.pal.edge, 1.0);
                     self.draw_icon((x1 - 12) as f32, (y0 + y1) as f32 / 2.0, 11.0, "chevron", 0x6B6B64);
                     /* 白框内的字同样写死深色（理由见上面的箭头） */
                     need_text.push((
@@ -12184,8 +12267,8 @@ impl Ctx {
                 SubKind::FontSize => {
                     let (x0, y0) = (ix + 1, iy + 5);
                     let (x1, y1) = (x0 + iw - 2, y0 + ih - 10);
-                    self.pfill_round(x0, y0, x1, y1, 3, 0xFFFFFF);
-                    self.pstroke_round_a(x0, y0, x1, y1, 3, self.pal.edge, 1.0);
+                    self.pfill_round(x0, y0, x1, y1, BAR_CELL_RADIUS, 0xFFFFFF);
+                    self.pstroke_round_a(x0, y0, x1, y1, BAR_CELL_RADIUS, self.pal.edge, 1.0);
                     self.draw_icon((x1 - 12) as f32, (y0 + y1) as f32 / 2.0, 11.0, "chevron", 0x6B6B64);
                     need_text.push((
                         [x0 + 8, y0, 30, y1 - y0],
@@ -12205,11 +12288,12 @@ impl Ctx {
                     let (x0, y0) = (ix, iy + (ih - 30) / 2);
                     self.pfill(x0 - 1, y0 - 1, x0 + 31, y0 + 31, 0x222222);
                     self.pfill(x0, y0, x0 + 30, y0 + 30, self.color);
-                    /* 彩虹三角：三个 7px 小三角拼成（红 / 绿 / 蓝） */
+                    /* 三角角标（= 内嵌取色面板入口）：AM-0035 起改为紫三档（亮 / 中 / 深），
+                       不再用红/绿/蓝（owner：截图界面非黑白灰/紫的颜色统一成紫） */
                     let (tx, ty) = (x0 + 30, y0 + 30);
-                    self.ppoly(&[(tx - 9, ty), (tx, ty - 9), (tx, ty), ], 0xE01B1B);
-                    self.ppoly(&[(tx - 9, ty), (tx - 9, ty - 9), (tx - 4, ty - 4)], 0x22A022);
-                    self.ppoly(&[(tx - 6, ty - 9), (tx, ty - 9), (tx - 3, ty - 6)], 0x1B4BE0);
+                    self.ppoly(&[(tx - 9, ty), (tx, ty - 9), (tx, ty), ], 0xA78BFA);
+                    self.ppoly(&[(tx - 9, ty), (tx - 9, ty - 9), (tx - 4, ty - 4)], 0x8B5CF6);
+                    self.ppoly(&[(tx - 6, ty - 9), (tx, ty - 9), (tx - 3, ty - 6)], 0x6C3FD1);
                 }
                 SubKind::Palette => {
                     /* 2 行 × 10 列，格 14 + 缝 2；浅色格必须描边，否则在白底上隐形 */
@@ -12230,25 +12314,13 @@ impl Ctx {
         }
         /* 文字统一画：一次建字体，画完删 —— 每格建一个 GDI 对象会拖慢整帧 */
         if !need_text.is_empty() {
-            let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
             unsafe {
                 SetBkMode(self.mem, TRANSPARENT);
                 for (r, s, bold, italic, px, col) in need_text {
-                    let f = CreateFontW(
+                    let f = self.ui_font(
                         self.font_px(-px),
-                        0,
-                        if italic { 120 } else { 0 },
-                        0,
                         if bold { FW_BOLD } else { FW_NORMAL },
-                        if italic { 1 } else { 0 },
-                        0,
-                        0,
-                        134,
-                        0,
-                        0,
-                        5,
-                        0,
-                        face.as_ptr(),
+                        italic,
                     );
                     let oldf = SelectObject(self.mem, f);
                     SetTextColor(self.mem, rgb(col));
@@ -12261,7 +12333,6 @@ impl Ctx {
                     };
                     DrawTextW(self.mem, u.as_ptr(), u.len() as i32, &mut rc, 0x20 | 0x4 | 0x1);
                     SelectObject(self.mem, oldf);
-                    DeleteObject(f);
                 }
             }
         }
@@ -12454,11 +12525,10 @@ impl Ctx {
     /// 量完必须把原对象选回去再 `DeleteObject`，否则后面所有文字都用错字体
     /// （症状是"整块面板字全变大/变小"，预览一眼可见，真机上很吓人）。
     fn menu_w(&mut self) -> i32 {
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         unsafe {
             /* 文案用 -12（与 `draw_menu` 一致）、键帽用 -11（AM-0004：键帽字体从 -12 收到 -11） */
-            let f_lab = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
-            let f_key = CreateFontW(self.font_px(-11), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f_lab = self.ui_font(self.font_px(-12), FW_NORMAL, false);
+            let f_key = self.ui_font(self.font_px(-11), FW_NORMAL, false);
             let old = SelectObject(self.mem, f_lab);
             let mut max_label = 0i32;
             for (label, _, _, _) in MENU_ITEMS.iter().chain(MENU_TAIL.iter()) {
@@ -12472,8 +12542,6 @@ impl Ctx {
                 max_key = max_key.max(self.text_metrics(&u).0);
             }
             SelectObject(self.mem, old);
-            DeleteObject(f_lab);
-            DeleteObject(f_key);
             (34 + max_label + 8 + max_key + 10 + 9).max(190)
         }
     }
@@ -12677,7 +12745,7 @@ impl Ctx {
                 MoreItem::LongShot => self.long_on,
             };
             if Some(i) == self.more_row {
-                self.pfill_round(x + 4, iy, x + w - 4, iy + PANEL_ITEM_H, 6, pal.hover);
+                self.pfill_round(x + 4, iy, x + w - 4, iy + PANEL_ITEM_H, BAR_CELL_RADIUS, pal.hover);
             }
             /* 图标与主条同一套（`icon_px` 直映 ICONS），20px 居中 —— 换一套画风
                就成了"另一个软件"（owner 的口径）。
@@ -12695,11 +12763,10 @@ impl Ctx {
                     ("长截图", "滚轮")
                 }
             };
-            let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
             let lab: Vec<u16> = label.encode_utf16().collect();
             let key_s: Vec<u16> = key.encode_utf16().collect();
             unsafe {
-                let f = CreateFontW(self.font_px(-13), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+                let f = self.ui_font(self.font_px(-13), FW_NORMAL, false);
                 let oldf = SelectObject(self.mem, f);
                 SetBkMode(self.mem, TRANSPARENT);
                 SetTextColor(self.mem, rgb(if active { pal.accent } else { pal.icon }));
@@ -12719,7 +12786,6 @@ impl Ctx {
                 };
                 DrawTextW(self.mem, key_s.as_ptr(), key_s.len() as i32, &mut krc, 0x20 | 0x4);
                 SelectObject(self.mem, oldf);
-                DeleteObject(f);
             }
         }
         self.solidify(self.more);
@@ -12912,13 +12978,12 @@ impl Ctx {
         let items = self.save_items();
         let n = items.len();
         let pal = self.pal;
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         self.bar_plate(x, y, w, h, 8);
         unsafe {
             let f_small =
-                CreateFontW(self.font_px(-13), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+                self.ui_font(self.font_px(-13), FW_NORMAL, false);
             let f_row =
-                CreateFontW(self.font_px(-14), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+                self.ui_font(self.font_px(-14), FW_NORMAL, false);
             let oldf = SelectObject(self.mem, f_small);
             SetBkMode(self.mem, TRANSPARENT);
             /* 标题行拆两块（DEF-3）：左 = 标题、右 = 分页提示。矩形来自 `save_title_rects`，
@@ -12993,17 +13058,17 @@ impl Ctx {
                 let r = save_row_rect(self.save, vi);
                 let picked = save_picked(s.id);
                 if Some(i) == self.save_hover {
-                    self.pfill_round(r[0], r[1], r[0] + r[2], r[1] + r[3], 6, pal.hover);
+                    self.pfill_round(r[0], r[1], r[0] + r[2], r[1] + r[3], BAR_CELL_RADIUS, pal.hover);
                 }
                 /* 勾选框 14×14：勾上 = accent 实底 + 一笔白勾；未勾 = 只有描边 */
                 let bx = r[0] + 6;
                 let by = r[1] + (r[3] - 14) / 2;
                 if picked {
-                    self.pfill_round(bx, by, bx + 14, by + 14, 3, pal.accent);
+                    self.pfill_round(bx, by, bx + 14, by + 14, BAR_CELL_RADIUS, pal.accent);
                     self.pline(bx + 4, by + 7, bx + 7, by + 10, 2, pal.sel_ink);
                     self.pline(bx + 7, by + 10, bx + 11, by + 4, 2, pal.sel_ink);
                 } else {
-                    self.pstroke_round_a(bx, by, bx + 14, by + 14, 3, pal.text3, 0.55);
+                    self.pstroke_round_a(bx, by, bx + 14, by + 14, BAR_CELL_RADIUS, pal.text3, 0.55);
                 }
                 SelectObject(self.mem, f_row);
                 SetTextColor(self.mem, rgb(if picked { pal.icon } else { pal.text2 }));
@@ -13027,14 +13092,14 @@ impl Ctx {
             let br = self.save_restart;
             if br[2] > 0 && br[3] > 0 {
                 if self.save_hover == Some(usize::MAX) {
-                    self.pfill_round(br[0], br[1], br[0] + br[2], br[1] + br[3], 6, pal.hover);
+                    self.pfill_round(br[0], br[1], br[0] + br[2], br[1] + br[3], BAR_CELL_RADIUS, pal.hover);
                 }
                 self.pstroke_round_a(
                     br[0],
                     br[1],
                     br[0] + br[2],
                     br[1] + br[3],
-                    6,
+                    BAR_CELL_RADIUS,
                     pal.edge,
                     0.9,
                 );
@@ -13055,8 +13120,6 @@ impl Ctx {
                 );
             }
             SelectObject(self.mem, oldf);
-            DeleteObject(f_small);
-            DeleteObject(f_row);
         }
         /* GDI 写的字只写 RGB，不压 alpha 真机上会透底（同 draw_keys / draw_more） */
         self.solidify([x, y, w, h]);
@@ -13077,10 +13140,9 @@ impl Ctx {
             .map(|s| (s.kind.as_str(), s.name.as_str()))
             .collect();
         let lines = save_badge_lines(&items);
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let pal = self.pal;
         unsafe {
-            let f = CreateFontW(self.font_px(-13), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f = self.ui_font(self.font_px(-13), FW_NORMAL, false);
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             let umeas: Vec<Vec<u16>> = lines.iter().map(|l| l.encode_utf16().collect()).collect();
@@ -13106,7 +13168,6 @@ impl Ctx {
             if let Some((mx, my)) = self.mouse {
                 if inside(r, mx, my) {
                     SelectObject(self.mem, oldf);
-                    DeleteObject(f);
                     return;
                 }
             }
@@ -13130,7 +13191,6 @@ impl Ctx {
                 );
             }
             SelectObject(self.mem, oldf);
-            DeleteObject(f);
         }
         self.solidify(self.save_badge);
     }
@@ -13141,7 +13201,6 @@ impl Ctx {
         }
         let [x, y, w, h] = self.menu;
         self.bar_plate(x, y, w, h, 12);
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         /* AM-0004 的四处版式修正（其余行为与文案**逐字不变**）：
            ① 键帽字体 -12 → **-11**、胶囊高 14 → **16**（`iy+8 … iy+24`，圆角 4 不变）；
            ② **量键帽宽必须在选中 -11 字体之后**（否则量到的是 -12 的宽，胶囊会偏宽）；
@@ -13150,8 +13209,8 @@ impl Ctx {
            ④ 菜单图标 16 → **15**（与键帽同档，线宽 1.5 下才不挤）。
            两个字体在循环外各建一次，循环里只 `SelectObject` 切换 —— 免得每帧建 8 个 GDI 对象。 */
         unsafe {
-            let f_lab = CreateFontW(self.font_px(-12), 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
-            let f_key = CreateFontW(self.font_px(-11), 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f_lab = self.ui_font(self.font_px(-12), 400, false);
+            let f_key = self.ui_font(self.font_px(-11), 400, false);
             let oldf = SelectObject(self.mem, f_lab);
             SetBkMode(self.mem, TRANSPARENT);
             /* O-25-6：胶囊高 16 与键帽字号同按 DPI 缩放，在 MENU_ITEM_H 行内重新
@@ -13229,7 +13288,7 @@ impl Ctx {
                 /* 悬停底：和托盘条目同一套（居中、圆角、`pal.hover`）。
                    尾部行在候选为空时不亮（它是"不可交付"的那一态）。 */
                 if self.menu_hover == Some(row) && !(tail && empty) {
-                    self.pfill_round(x + 5, iy, x + w - 5, iy + MENU_ITEM_H, 8, self.pal.hover);
+                    self.pfill_round(x + 5, iy, x + w - 5, iy + MENU_ITEM_H, BAR_CELL_RADIUS, self.pal.hover);
                 }
                 self.draw_icon(
                     x as f32 + 17.0,
@@ -13243,7 +13302,7 @@ impl Ctx {
                 let ks: Vec<u16> = key.encode_utf16().collect();
                 let (kw, _) = self.text_metrics(&ks);
                 let kx = x + w - 9 - (kw + 10);
-                self.pfill_round(kx, iy + cap_dy, kx + kw + 10, iy + cap_dy + cap_h, 4, self.pal.key_bg);
+                self.pfill_round(kx, iy + cap_dy, kx + kw + 10, iy + cap_dy + cap_h, BAR_CELL_RADIUS, self.pal.key_bg);
                 SetTextColor(self.mem, rgb(self.pal.text3));
                 let mut rk = RectPos {
                     left: kx + 5,
@@ -13276,8 +13335,6 @@ impl Ctx {
                 }
             }
             SelectObject(self.mem, oldf);
-            DeleteObject(f_lab);
-            DeleteObject(f_key);
         }
         self.solidify([x, y, w, h]);
     }
@@ -13293,14 +13350,13 @@ impl Ctx {
         let [x, y, w, h] = self.sub;
         /* AM-0004：圆角 10 → 12（与主菜单同族；二级是"同一张卡片的下一层"） */
         self.bar_plate(x, y, w, h, 12);
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         /* 0x8000 = DT_END_ELLIPSIS，0x20 = DT_SINGLELINE，0x4 = DT_VCENTER */
         const DT_TAIL: u32 = 0x8000 | 0x20 | 0x4;
         let items: Vec<SnipTarget> = self.targets.boards.clone();
         for (i, t) in items.iter().enumerate() {
             let iy = y + sub_row_dy(i);
             if self.sub_hover == Some(i) {
-                self.pfill_round(x + 5, iy, x + w - 5, iy + MENU_ITEM_H, 8, self.pal.hover);
+                self.pfill_round(x + 5, iy, x + w - 5, iy + MENU_ITEM_H, BAR_CELL_RADIUS, self.pal.hover);
             }
             self.draw_icon(
                 x as f32 + 17.0,
@@ -13310,7 +13366,7 @@ impl Ctx {
                 self.pal.icon,
             );
             unsafe {
-                let f = CreateFontW(self.font_px(-12), 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+                let f = self.ui_font(self.font_px(-12), 400, false);
                 let oldf = SelectObject(self.mem, f);
                 SetBkMode(self.mem, TRANSPARENT);
                 SetTextColor(self.mem, rgb(self.pal.icon));
@@ -13323,7 +13379,6 @@ impl Ctx {
                 };
                 DrawTextW(self.mem, ls.as_ptr(), ls.len() as i32, &mut rc, DT_TAIL);
                 SelectObject(self.mem, oldf);
-                DeleteObject(f);
             }
         }
         self.solidify([x, y, w, h]);
@@ -13351,19 +13406,14 @@ impl Ctx {
         }
     }
 
-    fn bar_plate(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32) {
-        let (x1, y1) = (x + w, y + h);
-        /* AM-0004：柔影 **3 层 → 2 层**，α 从 `0.09/k` 改成显式两档 `[0.30, 0.28]`
-           （PRD：`0 4px 14px 30%` + `0 1px 3px 28%`）。
-           ⚠️ 这两档比原来的 0.09/0.045 重三倍多。它混的是**底图 RGB**（`put()` 不写 alpha，
-           见设计 §1.C），不会让面板变透明，但卡片投在截图上的影子会明显变重。
-           真机若觉得脏，回落顺序：`0.30/0.28` → **`0.18/0.12`**（只改这一处两个数）。 */
-        for (k, a) in [(1i32, 0.30f32), (2, 0.28)] {
-            self.pfill_round_a(x - k, y - k + 2, x1 + k, y1 + k + 2, r + k, 0x000000, a);
-        }
-        self.pfill_round(x - 1, y - 1, x1 + 1, y1 + 1, r + 1, self.pal.edge_out);
-        self.pfill_round(x, y, x1, y1, r, self.pal.edge);
-        self.pfill_round(x + 1, y + 1, x1 - 1, y1 - 1, (r - 1).max(1), self.pal.bg);
+    /// 所有浮层（下拉 / 菜单 / 更多 / 保存面板 / 快捷键 / 放大镜 / 颜色面板…）的卡片底。
+    ///
+    /// AM-0034：**与主条 / 二级条统一** —— 以前这里是四层柔影 + 大圆角（8/12），
+    /// 和工具栏（`snip_plate`：1px `bar_edge` + 轻影 + 圆角 3）并排时一眼两种风格
+    /// （owner 截图反馈）。现在一律委托给 `snip_plate(..., BAR_RADIUS)`；
+    /// 保留旧签名只为调用点少改动（`_r` 不再生效）。
+    fn bar_plate(&mut self, x: i32, y: i32, w: i32, h: i32, _r: i32) {
+        self.snip_plate(x, y, w, h, BAR_RADIUS);
     }
 
     /// 一个格子的底：选中 / 悬停 / **按下**（三态）。
@@ -13511,8 +13561,10 @@ impl Ctx {
     /// 悬停气泡。主条与展开面板共用：`cx` 是目标按钮中心，`bottom` 是气泡要贴住的底边
     /// （主条/面板的顶边 —— 气泡永远画在它上面）。
     ///
-    /// 两段两色：功能名用图标墨色、快捷键用第二级灰（设计稿 §01 的 tip）——
-    /// 于是宽带要分两次量、分两次画，不能像以前拼成一个字符串。
+    /// 样式**对齐 FontManager 的悬停提示气泡 `.hover-hint`**（AM-0036 / owner 2026-12-21）：
+    /// 12px、`--text-secondary` 单色（功能名与快捷键同一色）、`--e3` 底、1px `--glass-border`、
+    /// 圆角 `--r-4`(4px)、padding 6px 10px、三层轻影近似、与锚点间距 8px。
+    /// 两段文字仍分别量宽（label + key），但颜色统一，不再「两段两色」。
     fn draw_tip(&mut self, k: BarKind, cx: i32, bottom: i32) {
         let (mut label, mut key) = bar_label(k);
         /* 形状格 / 马赛克格在气泡里报当前形态 —— 它们的图标会随状态变，
@@ -13548,48 +13600,46 @@ impl Ctx {
         if label.is_empty() {
             return;
         }
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let lab: Vec<u16> = label.encode_utf16().collect();
         let key_s: Vec<u16> = key.encode_utf16().collect();
         let pal = self.pal;
         unsafe {
-            /* -18 而不是 -16：owner 2026-11-18 说"气泡字看不清"。这台机器是 2560×1600 +
-               125% 缩放，16px 物理字只相当于 12.8px 逻辑字，比系统正文小一档。 */
-            let f = CreateFontW(self.font_px(-18), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            /* 字号/颜色/底/边/圆角/padding 全部对齐 FontManager `.hover-hint`（AM-0036）：
+               12px 逻辑字（`font_px` 按 DPI 缩放，125% 下 = 15px 物理，与主界面 WebView 一致） */
+            let f = self.ui_font(self.font_px(-TIP_TEXT_PX), FW_NORMAL, false);
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             let (lab_w, th) = self.text_metrics(&lab);
             let (key_w, _) = self.text_metrics(&key_s);
             let gap = if key.is_empty() { 0 } else { 12 };
             let inner = lab_w + gap + key_w;
-            let bx = (cx - inner / 2 - 8).max(4).min((self.w - inner - 20).max(4));
-            let byy = (bottom - th - 20).max(4);
-            /* 气泡的边界比工具栏面板再厚一档（外沿 + 内描边），因为它经常直接压在
-               杂乱的截图内容上：浅色主题里只画一条 #e2e2dd 的淡边，白底上一融就"看不清"了。 */
-            self.pfill_round(bx - 2, byy - 2, bx + inner + 18, byy + th + 12, 7, pal.edge_out);
-            self.pfill_round(bx - 1, byy - 1, bx + inner + 17, byy + th + 11, 6, pal.edge);
-            self.pfill_round(bx, byy, bx + inner + 16, byy + th + 10, 5, pal.bg);
-            SetTextColor(self.mem, rgb(pal.icon));
+            let card_w = inner + TIP_PAD_X * 2;
+            let card_h = th + TIP_PAD_Y * 2;
+            let card_x = (cx - card_w / 2)
+                .max(4)
+                .min((self.w - card_w - 4).max(4));
+            let card_y = (bottom - TIP_GAP - card_h).max(4);
+            self.tip_plate(card_x, card_y, card_w, card_h);
+            /* 整段气泡同一色：`--text-secondary`（FontManager `.hover-hint` 的 color） */
+            SetTextColor(self.mem, rgb(pal.text2));
             let mut trc = RectPos {
-                left: bx + 8,
-                top: byy + 5,
-                right: bx + 8 + lab_w,
-                bottom: byy + th + 5,
+                left: card_x + TIP_PAD_X,
+                top: card_y + TIP_PAD_Y,
+                right: card_x + TIP_PAD_X + lab_w,
+                bottom: card_y + TIP_PAD_Y + th,
             };
             DrawTextW(self.mem, lab.as_ptr(), lab.len() as i32, &mut trc, DT_SINGLELINE);
             if !key.is_empty() {
-                SetTextColor(self.mem, rgb(pal.text2));
                 let mut krc = RectPos {
-                    left: bx + 8 + lab_w + gap,
-                    top: byy + 5,
-                    right: bx + 8 + inner,
-                    bottom: byy + th + 5,
+                    left: card_x + TIP_PAD_X + lab_w + gap,
+                    top: card_y + TIP_PAD_Y,
+                    right: card_x + TIP_PAD_X + inner,
+                    bottom: card_y + TIP_PAD_Y + th,
                 };
                 DrawTextW(self.mem, key_s.as_ptr(), key_s.len() as i32, &mut krc, DT_SINGLELINE);
             }
             SelectObject(self.mem, oldf);
-            DeleteObject(f);
-            self.solidify([bx - 2, byy - 2, inner + 20, th + 14]);
+            self.solidify([card_x, card_y, card_w, card_h]);
         }
     }
 
@@ -13723,13 +13773,12 @@ impl Ctx {
                 self.stack_dir.label()
             ));
         }
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let main_u: Vec<u16> = main_line.encode_utf16().collect();
         let sub_u: Vec<u16> = sub_line.encode_utf16().collect();
         unsafe {
             /* ① 先量：主行 -15/600、次行 -12/400（`text_metrics` 量的是**当前字体**） */
-            let f_main = CreateFontW(self.font_px(-15), 0, 0, 0, 600, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
-            let f_sub = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f_main = self.ui_font(self.font_px(-15), 600, false);
+            let f_sub = self.ui_font(self.font_px(-12), FW_NORMAL, false);
             let oldf = SelectObject(self.mem, f_main);
             SetBkMode(self.mem, TRANSPARENT);
             let (mw, mh) = self.text_metrics(&main_u);
@@ -13750,9 +13799,8 @@ impl Ctx {
             } else {
                 y + 4
             };
-            /* ⑤ 画：先画大一圈的 `edge` 当 1px 描边（差集思路），再画底 */
-            self.pfill_round(lx - 1, ly - 1, lx + bw + 1, ly + bh + 1, 7, self.pal.edge);
-            self.pfill_round(lx, ly, lx + bw, ly + bh, 6, self.pal.bg);
+            /* ⑤ 画：AM-0034 与工具栏同一套卡片底 */
+            self.snip_plate(lx, ly, bw, bh, BAR_RADIUS);
             SelectObject(self.mem, f_main);
             SetTextColor(self.mem, rgb(self.pal.icon));
             let mut rc = RectPos {
@@ -13772,8 +13820,6 @@ impl Ctx {
             };
             DrawTextW(self.mem, sub_u.as_ptr(), sub_u.len() as i32, &mut rc2, DT_SINGLELINE);
             SelectObject(self.mem, oldf);
-            DeleteObject(f_main);
-            DeleteObject(f_sub);
             /* ⑥ solidify 必须**含那 1px 描边**：少这一圈，真机上标签左/上会出现一条
                透底细线；而离屏 BMP 忽略 alpha，预览永远看不出来（设计 §1.C）。 */
             self.solidify([lx - 1, ly - 1, bw + 2, bh + 2]);
@@ -13817,9 +13863,8 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
             return;
         }
         let tip = Self::HINT_TIP;
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         unsafe {
-            let f = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f = self.ui_font(self.font_px(-12), FW_NORMAL, false);
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             /* 键帽宽与 `draw_keys` 同一套公式（+8 内距、最小 18）—— 同一块屏幕上
@@ -13840,7 +13885,6 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
             }
             w += 4; // 右端收口（原 `14 - 10`：最后一组之后只剩右内距）
             SelectObject(self.mem, oldf);
-            DeleteObject(f);
             let h = 40;
             let x = ((self.w - w) / 2).clamp(4, (self.w - w - 4).max(4));
             self.hint = [x, 18, w, h];
@@ -13864,9 +13908,8 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
             }
         }
         let pal = self.pal;
-        /* 先画大一圈的 `edge` 当 1px 描边，再画底（与 `draw_notice` 同一套差集思路） */
-        self.pfill_round(x - 1, y - 1, x + w + 1, y + h + 1, 13, pal.edge);
-        self.pfill_round(x, y, x + w, y + h, 12, pal.bg);
+        /* AM-0034：与工具栏同一套卡片底（1px bar_edge + 轻影 + 圆角 3） */
+        self.snip_plate(x, y, w, h, BAR_RADIUS);
         /* 紫强调小图标：它是"现在该干什么"的视觉锚点 */
         self.draw_icon(
             (x + 14 + 8) as f32,
@@ -13875,10 +13918,9 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
             "select",
             pal.accent,
         );
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let tip: Vec<u16> = Self::HINT_TIP.encode_utf16().collect();
         unsafe {
-            let f = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f = self.ui_font(self.font_px(-12), FW_NORMAL, false);
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             /* 逐段排：图标 → 文案 → 核心键帽（`HINT_CAPS`：现在只剩 `Esc 退出`） */
@@ -13901,8 +13943,8 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
                    （字号缩了不缩高，-15 的字形会在 18px 键帽里上下被裁）。 */
                 let kh = self.font_px(18);
                 let top = base - kh / 2;
-                self.pfill_round(cx, top, cx + cw, top + kh, 3, pal.key_edge);
-                self.pfill_round(cx + 1, top + 1, cx + cw - 1, top + kh - 1, 2, pal.key_bg);
+                self.pfill_round(cx, top, cx + cw, top + kh, BAR_CELL_RADIUS, pal.key_edge);
+                self.pfill_round(cx + 1, top + 1, cx + cw - 1, top + kh - 1, (BAR_CELL_RADIUS - 1).max(1), pal.key_bg);
                 SetTextColor(self.mem, rgb(pal.icon));
                 let mut krc = RectPos {
                     left: cx,
@@ -13935,7 +13977,6 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
                 cx = wrc.right + 10;
             }
             SelectObject(self.mem, oldf);
-            DeleteObject(f);
         }
         self.solidify([x - 1, y - 1, w + 2, h + 2]);
     }
@@ -14002,9 +14043,8 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
         }
         let msg = self.long_msg();
         let caps = self.long_hint_caps();
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         unsafe {
-            let f = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f = self.ui_font(self.font_px(-12), FW_NORMAL, false);
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             let u: Vec<u16> = msg.encode_utf16().collect();
@@ -14022,7 +14062,6 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
             }
             let (w, _, _) = long_hint_pack(main_w, &measured);
             SelectObject(self.mem, oldf);
-            DeleteObject(f);
             /* 小窗兜底：再长也不许比屏宽（超出部分由 DrawTextW 的右界裁掉） */
             let w = w.min((self.w - 16).max(120));
             let h = 40;
@@ -14042,17 +14081,15 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
         }
         let [x, y, w, h] = self.long_hint;
         let pal = self.pal;
-        /* 与 `hint` 同一套"先画大一圈 edge 当描边"的差集思路 */
-        self.pfill_round(x - 1, y - 1, x + w + 1, y + h + 1, 13, pal.edge);
-        self.pfill_round(x, y, x + w, y + h, 12, pal.bg);
+        /* AM-0034：与 `hint` / 工具栏同一套卡片底（1px bar_edge + 轻影 + 圆角 3） */
+        self.snip_plate(x, y, w, h, BAR_RADIUS);
         /* 红点 = "正在拼"的通用语义（录屏那种），颜色仍取主题 accent，不写死 */
         self.pdisc_aa((x + 19) as f32, (y + h / 2) as f32, 5.0, pal.accent);
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let msg: Vec<u16> = self.long_msg().encode_utf16().collect();
         let caps = self.long_hint_caps();
         let base = y + h / 2;
         unsafe {
-            let f = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f = self.ui_font(self.font_px(-12), FW_NORMAL, false);
             let oldf = SelectObject(self.mem, f);
             SetBkMode(self.mem, TRANSPARENT);
             /* 先量（与布局同源）→ 再由 `long_hint_pack` 给出每段的相对 x */
@@ -14089,8 +14126,8 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
             for (i, (cu, wu, cw)) in cap_txt.iter().enumerate() {
                 let (cxp, wxp) = xs[i];
                 let kx = x + cxp;
-                self.pfill_round(kx, top, kx + *cw, top + kh, 3, pal.key_edge);
-                self.pfill_round(kx + 1, top + 1, kx + *cw - 1, top + kh - 1, 2, pal.key_bg);
+                self.pfill_round(kx, top, kx + *cw, top + kh, BAR_CELL_RADIUS, pal.key_edge);
+                self.pfill_round(kx + 1, top + 1, kx + *cw - 1, top + kh - 1, (BAR_CELL_RADIUS - 1).max(1), pal.key_bg);
                 SetTextColor(self.mem, rgb(pal.icon));
                 let mut krc = RectPos {
                     left: kx,
@@ -14121,7 +14158,6 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
                 );
             }
             SelectObject(self.mem, oldf);
-            DeleteObject(f);
         }
         /* GDI 只写 RGB 不写 alpha —— 含描边那一圈都要固化，否则真机透底 */
         self.solidify([x - 1, y - 1, w + 2, h + 2]);
@@ -14279,11 +14315,10 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
     fn draw_keys(&mut self) {
         let expanded = self.keys_expanded;
         let rows = keys_rows_for(expanded);
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         let pal = self.pal;
         unsafe {
-            let f_key = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
-            let f_txt = CreateFontW(self.font_px(-15), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f_key = self.ui_font(self.font_px(-12), FW_NORMAL, false);
+            let f_txt = self.ui_font(self.font_px(-15), FW_NORMAL, false);
             let oldf = SelectObject(self.mem, f_key);
             SetBkMode(self.mem, TRANSPARENT);
 
@@ -14341,10 +14376,8 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
                 None => false,
             };
             if self.keys_hidden {
-                /* GDI 对象必须先还：这两个字体是本函数建的，提前 return 也不能漏 */
+                /* 先把旧字体还回 DC（缓存字体不在这里删，Ctx 销毁时统一回收） */
                 SelectObject(self.mem, oldf);
-                DeleteObject(f_key);
-                DeleteObject(f_txt);
                 return;
             }
             self.bar_plate(bx, by, pw, ph, 8);
@@ -14357,13 +14390,13 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
                 for (j, u) in cap_txt[i].iter().enumerate() {
                     let kw = caps[i][j];
                     let top = ry + (KEYS_PANEL_ROW_H - KEYS_PANEL_CAP_H) / 2;
-                    self.pfill_round(kx, top, kx + kw, top + KEYS_PANEL_CAP_H, 3, pal.key_edge);
+                    self.pfill_round(kx, top, kx + kw, top + KEYS_PANEL_CAP_H, BAR_CELL_RADIUS, pal.key_edge);
                     self.pfill_round(
                         kx + 1,
                         top + 1,
                         kx + kw - 1,
                         top + KEYS_PANEL_CAP_H - 1,
-                        2,
+                        (BAR_CELL_RADIUS - 1).max(1),
                         pal.key_bg,
                     );
                     SetTextColor(self.mem, rgb(pal.icon));
@@ -14440,8 +14473,6 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
                 );
             }
             SelectObject(self.mem, oldf);
-            DeleteObject(f_key);
-            DeleteObject(f_txt);
             /* 面板上的字全是 GDI 写的，必须把这块的 alpha 压满，否则真机上字会透底 */
             self.solidify([bx, by, pw, ph]);
         }
@@ -14798,40 +14829,9 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
             fmt_rgb(cr, cg, cb)
         };
         let g = loupe_geo(dpi, 0);
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         unsafe {
-            let f_small = CreateFontW(
-                loupe_font_px(-12, dpi),
-                0,
-                0,
-                0,
-                FW_NORMAL,
-                0,
-                0,
-                0,
-                134,
-                0,
-                0,
-                5,
-                0,
-                face.as_ptr(),
-            );
-            let f_val = CreateFontW(
-                loupe_font_px(-15, dpi),
-                0,
-                0,
-                0,
-                FW_BOLD,
-                0,
-                0,
-                0,
-                134,
-                0,
-                0,
-                5,
-                0,
-                face.as_ptr(),
-            );
+            let f_small = self.ui_font(loupe_font_px(-12, dpi), FW_NORMAL, false);
+            let f_val = self.ui_font(loupe_font_px(-15, dpi), FW_BOLD, false);
             let oldf = SelectObject(self.mem, f_small);
             SetBkMode(self.mem, TRANSPARENT);
             let cu: Vec<u16> = coord.encode_utf16().collect();
@@ -14842,8 +14842,6 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
             let vu: Vec<u16> = value.encode_utf16().collect();
             let value_w = self.text_metrics(&vu).0;
             SelectObject(self.mem, oldf);
-            DeleteObject(f_val);
-            DeleteObject(f_small);
             /* +2 是给 GDI 字形外扩留的余量（可用宽恰好等于实测宽时，个别字形会缺半像素） */
             coord_w
                 .max(hint_w)
@@ -15062,15 +15060,14 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
            横向位置要等色值宽量出来（色块 + 色值作为一个整体居中），见下面 ②。 */
         let by0 = iy + g.row_y + (g.row_h - g.block).max(0) / 2;
 
-        let face: Vec<u16> = "Microsoft YaHei\0".encode_utf16().collect();
         /* c20：三行信息**水平居中** —— 可用区仍是面板内宽（左右各 `pad`，中心恒为
            `px + pw/2`，与取色网格同一个中心）。`pw` 已按最宽内容行兜底 → 居中不可能
            裁字：最宽那行恰好占满 `pw - 2*pad`，其余行左右各一半余量。 */
         let left = px + g.pad;
         let right = px + pw - g.pad;
         unsafe {
-            let f_small = CreateFontW(self.font_px(-12), 0, 0, 0, FW_NORMAL, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
-            let f_val = CreateFontW(self.font_px(-15), 0, 0, 0, FW_BOLD, 0, 0, 0, 134, 0, 0, 5, 0, face.as_ptr());
+            let f_small = self.ui_font(self.font_px(-12), FW_NORMAL, false);
+            let f_val = self.ui_font(self.font_px(-15), FW_BOLD, false);
             let oldf = SelectObject(self.mem, f_small);
             SetBkMode(self.mem, TRANSPARENT);
 
@@ -15152,8 +15149,6 @@ const HINT_CAPS: [(&str, &str); 1] = [("Esc", "退出")];
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
             SelectObject(self.mem, oldf);
-            DeleteObject(f_val);
-            DeleteObject(f_small);
         }
         /* GDI 写字只写 RGB，不写 alpha；不固化的话真机上字会透底（见 `solidify`）。 */
         self.solidify([px, py, pw, ph]);
@@ -21189,6 +21184,10 @@ pub fn run(
                 text_stroke: false,
                 /* R1：系统字体族，会话开始时取一次（进程内已缓存，见 `font_families`） */
                 fonts: font_families(),
+            /* UI 字体句柄缓存（AM-0034）：覆盖层每帧十几处 CreateFontW/DeleteObject
+               → 按 (字符高度, 粗细, 斜体) 复用；Ctx 销毁时统一 DeleteObject（见 Drop） */
+            ui_fonts: std::cell::RefCell::new(Vec::new()),
+            dpi_cache: std::cell::Cell::new(0),
                 drop: None,
                 drop_hover: None,
                 drop_rect: [0; 4],
@@ -21440,8 +21439,12 @@ pub fn run(
             free_edit_font();
         }
         DestroyWindow(hwnd);
-        DeleteObject(bmp);
+        /* AM-0034：**先 DeleteDC 再 DeleteObject(bmp)**。bmp 一直选在 mem 里，
+           先 DeleteObject 会失败（Windows 不允许删除仍被 DC 选中的位图）→
+           每场截图会话泄漏一张整屏 DIB（2560×1600 ≈ 16MB）。DeleteDC 先做会
+           释放选择关系，随后 DeleteObject 才能真正释放。 */
         DeleteDC(mem);
+        DeleteObject(bmp);
         CUR.store(0, std::sync::atomic::Ordering::SeqCst);
         /* ★ **最后一道保险**：低级鼠标钩子没摘 = 用户交付完截图回到桌面，
            发现整个系统的鼠标按键都点不动。整场截图都装着它（普通截图靠它接那一记
@@ -21570,6 +21573,10 @@ mod bar_preview {
                这样"下拉里有几个字体"和产品一致；纯函数测试另走注入列表，不依赖本机） */
             text_stroke: false,
             fonts: font_families(),
+            /* UI 字体句柄缓存（AM-0034）：覆盖层每帧十几处 CreateFontW/DeleteObject
+               → 按 (字符高度, 粗细, 斜体) 复用；Ctx 销毁时统一 DeleteObject（见 Drop） */
+            ui_fonts: std::cell::RefCell::new(Vec::new()),
+            dpi_cache: std::cell::Cell::new(0),
             drop: None,
             drop_hover: None,
             drop_rect: [0; 4],
@@ -29981,7 +29988,7 @@ mod b4_tests {
                 frame.extend_from_slice(&fresh[y * sf + 20 * 4..y * sf + 40 * 4]);
             }
             assert!(c.long_accept_frame(&frame, 40), "横向帧必须接上");
-            let ls = c.long_shot.expect("必须还在");
+            let ls = c.long_shot.take().expect("必须还在");
             assert_eq!((ls.w, ls.h), (80, 40), "40 + (40-20) = 80 列");
             DeleteDC(c.mem);
             DeleteObject(bmp);
@@ -38410,8 +38417,9 @@ mod am0013_tests {
     #[test]
     fn bar_cells_are_label_sized_and_copy_splits_left_text_right_chevron() {
         assert_eq!(BAR_H, 48, "胶囊高 48");
-        assert_eq!(BAR_RADIUS, 3, "卡片圆角 = 原值 3（owner 2026-12-21 回退胶囊圆角）");
-        assert_eq!(BAR_CELL_RADIUS, 3, "格内 hover/选中/按下底圆角 = 原值 3（与 BTN_RADIUS 同档）");
+        assert_eq!(BAR_RADIUS, 8, "卡片圆角 = 主界面浮层圆角 --r-8（8px）（AM-0035）");
+        assert_eq!(BAR_CELL_RADIUS, 4, "格内 hover/选中/按下底圆角 = 主界面控件圆角 --r-4（4px）（AM-0035）");
+        assert_eq!(BTN_RADIUS, 4, "二级条格圆角 = 主界面控件圆角 --r-4（4px）（AM-0035）");
         assert_eq!(BAR_PAD_X, 6, "胶囊左右内距");
         assert_eq!(BAR_MORE_D, 34, "「更多」圆钮直径");
         assert_eq!(BAR_MORE_CELL_W, 40, "「更多」格宽 = 直径 + 两侧各 3");
@@ -40277,6 +40285,507 @@ mod am0027_rightclick_tests {
             assert!(c.done.is_none(), "两步都不退出会话");
             DeleteObject(bmp);
             DeleteDC(c.mem);
+        }
+    }
+}
+
+#[cfg(test)]
+mod am0034_tests {
+    /*! AM-0034：截图浮层卡片样式统一 + UI 字体缓存 / GDI 回收回归。 */
+    use super::bar_preview::mk_ctx;
+    use super::*;
+
+    fn pixel(c: &Ctx, x: i32, y: i32) -> u32 {
+        unsafe {
+            let o = ((y * c.w + x) * 4) as usize;
+            let b = *c.bits.add(o) as u32;
+            let g = *c.bits.add(o + 1) as u32;
+            let r = *c.bits.add(o + 2) as u32;
+            (r << 16) | (g << 8) | b
+        }
+    }
+
+    #[test]
+    fn floating_panels_use_the_same_card_plate_as_toolbar() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1800, 900, Palette::light());
+            c.sel = Some([40, 40, 300, 200]);
+            c.tool = Tool::Pen;
+            c.render();
+            let blue = c.pal.bar_edge; // 像素里存的是 0xRRGGBB（rgb() 是 GDI COLORREF，别拿它比）
+            let check = |name: &str, r: [i32; 4], c: &Ctx| {
+                assert!(r[2] > 0 && r[3] > 0, "{name} 矩形没算出来: {r:?}");
+                let x = r[0] + r[2] / 2;
+                let y = r[1] - 1; // 1px 外描边那一行
+                assert_eq!(
+                    pixel(c, x, y),
+                    blue,
+                    "{name} 的卡片描边必须与工具栏同款 bar_edge（不是旧的 edge_out/edge）"
+                );
+            };
+            check("主条", c.bar, &c);
+            check("二级条", c.subbar, &c);
+            check("快捷键面板", c.keys, &c);
+
+            c.save_open = true;
+            c.render();
+            check("保存面板", c.save, &c);
+            c.save_open = false;
+
+            c.menu_open = true;
+            c.render();
+            check("右键菜单", c.menu, &c);
+            c.menu_open = false;
+
+            c.more_open = true;
+            c.render();
+            check("更多面板", c.more, &c);
+            c.more_open = false;
+
+            c.color_open = true;
+            c.render();
+            check("取色面板", c.color_panel, &c);
+            c.color_open = false;
+
+            c.mouse = Some((700, 400));
+            c.render();
+            let lr = c.loupe_rect().expect("鼠标在画布内应显示放大镜");
+            check("放大镜", lr, &c);
+            c.mouse = None;
+
+            c.sel = None;
+            c.render();
+            check("顶部提示条", c.hint, &c);
+
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    #[test]
+    fn ui_font_cache_reuses_handles_and_is_bounded() {
+        unsafe {
+            let (c, bmp) = mk_ctx(300, 200, Palette::dark());
+            let a = c.ui_font(-16, FW_NORMAL, false);
+            let b = c.ui_font(-16, FW_NORMAL, false);
+            let d = c.ui_font(-16, FW_BOLD, false);
+            assert_ne!(a, 0, "CreateFontW 必须成功");
+            assert_eq!(a, b, "同一 (高度, 粗细, 斜体) 必须复用同一个句柄");
+            assert_ne!(a, d, "粗细不同不能共用句柄");
+            assert_eq!(c.ui_fonts.borrow().len(), 2, "缓存条目数 = 不同字体组合数");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    #[test]
+    fn overlay_teardown_deletes_dc_before_bitmap() {
+        let src = include_str!("snip_native.rs").replace("\r\n", "\n");
+        assert!(
+            src.contains("DeleteDC(mem);\n        DeleteObject(bmp);"),
+            "run() 收尾必须先 DeleteDC 再 DeleteObject(bmp)，否则选中的整屏 DIB 删不掉"
+        );
+        assert!(
+            !src.contains("DeleteObject(bmp);\n        DeleteDC(mem);"),
+            "不得回到先删 bitmap 再删 DC 的顺序（会每场泄漏整屏 DIB）"
+        );
+    }
+
+    /// 离屏预览（人工看效果）：
+    /// `cargo test --release am0034_preview -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn am0034_preview() {
+        fn write_bmp(path: &std::path::Path, w: i32, h: i32, px: &[u8]) {
+            let stride = w as usize * 4;
+            let data = stride * h as usize;
+            let mut out = Vec::with_capacity(54 + data);
+            out.extend_from_slice(b"BM");
+            out.extend_from_slice(&((54 + data) as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&54u32.to_le_bytes());
+            out.extend_from_slice(&40u32.to_le_bytes());
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&32u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(data as u32).to_le_bytes());
+            out.extend_from_slice(&2835u32.to_le_bytes());
+            out.extend_from_slice(&2835u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&px[..data]);
+            std::fs::write(path, out).expect("write bmp");
+        }
+        unsafe {
+            for (tag, pal) in [("light", Palette::light()), ("dark", Palette::dark())] {
+                let (w, h) = (1500i32, 820i32);
+                let (mut c, bmp) = mk_ctx(w, h, pal);
+                /* 底色铺成中灰，方便看卡片边界 */
+                for p in c.base.chunks_exact_mut(4) {
+                    p[0] = 120; p[1] = 120; p[2] = 120; p[3] = 255;
+                }
+                for p in c.dim.chunks_exact_mut(4) {
+                    p[0] = 60; p[1] = 60; p[2] = 60; p[3] = 255;
+                }
+                c.sel = Some([60, 60, 360, 260]);
+                c.tool = Tool::Pen;
+                c.keys_expanded = true;
+                c.render();
+                let out = std::env::temp_dir().join(format!("am0034-preview-a-{tag}.bmp"));
+                let px = std::slice::from_raw_parts(c.bits, (w * h * 4) as usize);
+                write_bmp(&out, w, h, px);
+                let qa = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../qa-081-out");
+                let _ = std::fs::create_dir_all(&qa);
+                std::fs::copy(&out, qa.join(format!("am0034-preview-a-{tag}.bmp"))).ok();
+                println!("preview: {}", out.display());
+
+                /* B：悬停保存格 → 气泡（灰描边）+ 保存面板 */
+                c.hover = (0..c.bar_len()).find(|&i| matches!(c.bar_item(i), BarKind::Act("save")));
+                c.render();
+                let outb = std::env::temp_dir().join(format!("am0034-preview-b-{tag}.bmp"));
+                let px = std::slice::from_raw_parts(c.bits, (w * h * 4) as usize);
+                write_bmp(&outb, w, h, px);
+                std::fs::copy(&outb, qa.join(format!("am0034-preview-b-{tag}.bmp"))).ok();
+                println!("preview: {}", outb.display());
+
+                /* C：放大镜 + 顶部提示条（清选区） */
+                c.hover = None;
+                c.sel = None;
+                c.mouse = Some((700, 460));
+                c.render();
+                let outc = std::env::temp_dir().join(format!("am0034-preview-c-{tag}.bmp"));
+                let px = std::slice::from_raw_parts(c.bits, (w * h * 4) as usize);
+                write_bmp(&outc, w, h, px);
+                std::fs::copy(&outc, qa.join(format!("am0034-preview-c-{tag}.bmp"))).ok();
+                println!("preview: {}", outc.display());
+
+                DeleteDC(c.mem);
+                DeleteObject(bmp);
+            }
+        }
+    }
+
+    /// 进程级 GDI 句柄回归（`#[ignore]`，独占跑）：
+    /// `cargo test --release gdi_render_cycle_leaks_nothing -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn gdi_render_cycle_leaks_nothing() {
+        const GR_GDIOBJECTS: u32 = 0;
+        const CURRENT_PROCESS: isize = -1;
+        const N: usize = 30;
+        unsafe {
+            /* 热身：字体候选、光标句柄等一次性资源先落地 */
+            {
+                let (mut c, bmp) = mk_ctx(1200, 700, Palette::light());
+                c.sel = Some([50, 50, 400, 250]);
+                c.tool = Tool::Pen;
+                c.keys_expanded = true;
+                c.save_open = true;
+                c.render();
+                DeleteDC(c.mem);
+                DeleteObject(bmp);
+            }
+            let before = GetGuiResources(CURRENT_PROCESS, GR_GDIOBJECTS);
+            for _ in 0..N {
+                let (mut c, bmp) = mk_ctx(1200, 700, Palette::light());
+                c.sel = Some([50, 50, 400, 250]);
+                c.tool = Tool::Pen;
+                c.keys_expanded = true;
+                c.save_open = true;
+                c.render();
+                c.color_open = true;
+                c.render();
+                DeleteDC(c.mem);
+                DeleteObject(bmp);
+                /* c 在此 drop → Drop for Ctx 回收 UI 字体缓存 */
+            }
+            let after = GetGuiResources(CURRENT_PROCESS, GR_GDIOBJECTS);
+            assert_eq!(
+                after as i64, before as i64,
+                "{N} 轮「建 Ctx → render → 销毁」后 GDI 句柄净增 {}（必须为 0）",
+                after as i64 - before as i64
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod am0035_tests {
+    /*! AM-0035：截图界面圆角对齐主界面（浮层 `--r-8` / 控件 `--r-4`）
+    + 非黑白灰/紫的界面色统一为紫、红色改灰。 */
+    use super::bar_preview::mk_ctx;
+    use super::*;
+
+    fn is_gray(c: u32) -> bool {
+        let r = (c >> 16) & 0xFF;
+        let g = (c >> 8) & 0xFF;
+        let b = c & 0xFF;
+        r.max(g).max(b) - r.min(g).min(b) <= 8
+    }
+
+    #[test]
+    fn corner_radii_match_main_ui_tokens() {
+        let tokens = include_str!("../../app/src/styles/tokens.css").replace("\r\n", "\n");
+        assert!(tokens.contains("--r-8: 8px;"), "主界面浮层圆角令牌 --r-8 应为 8px");
+        assert!(tokens.contains("--r-4: 4px;"), "主界面控件圆角令牌 --r-4 应为 4px");
+        assert_eq!(BAR_RADIUS, 8, "浮层卡片圆角 = 主界面 --r-8（8px）");
+        assert_eq!(BTN_RADIUS, 4, "二级条格圆角 = 主界面 --r-4（4px）");
+        assert_eq!(BAR_CELL_RADIUS, 4, "主条/面板格内圆角 = 主界面 --r-4（4px）");
+    }
+
+    #[test]
+    fn accents_are_purple_and_red_is_gray() {
+        let light = Palette::light();
+        let dark = Palette::dark();
+        /* 浅色强调色 = 主界面浅色 --ui-accent #6C3FD1（紫），不再是 #2080F0 蓝 */
+        let tokens = include_str!("../../app/src/styles/tokens.css").replace("\r\n", "\n");
+        assert!(tokens.contains("--ui-accent: #6C3FD1;"), "主界面浅色强调色应为 #6C3FD1");
+        assert_eq!(light.active, 0x6C3FD1);
+        assert_eq!(light.accent, 0x6C3FD1);
+        assert_eq!(light.bar_edge, 0x6C3FD1);
+        /* 深色保持主界面深色 --ui-accent #A78BFA / --accent-b #8B5CF6 */
+        assert_eq!(dark.accent, 0xA78BFA);
+        assert_eq!(dark.active, 0x8B5CF6);
+        assert!(is_gray(dark.bar_edge) && is_gray(dark.edge) && is_gray(dark.edge_out));
+        assert!(is_gray(light.edge) && is_gray(light.edge_out) && is_gray(light.sep));
+        /* 红色 danger 改灰（与 text2 同档），不再有红/绿/蓝界面色 */
+        assert_eq!(dark.danger, dark.text2, "深色 danger = text2 灰");
+        assert_eq!(light.danger, light.text2, "浅色 danger = text2 灰");
+        assert!(is_gray(dark.danger) && is_gray(light.danger));
+    }
+
+    #[test]
+    fn ui_drawing_has_no_leftover_red_green_blue() {
+        let src = include_str!("snip_native.rs").replace("\r\n", "\n");
+        /* 字面量拆开写，免得 include_str! 扫到测试本身 */
+        let prefix = ["0", "x"].concat();
+        for (hex, why) in [
+            ("2080F0", "浅色 Snipaste 蓝（边/选中/强调）"),
+            ("E05A4A", "深色 danger 红"),
+            ("D0021B", "浅色 danger 红"),
+            ("E02020", "马赛克当前形态红点"),
+            ("E01B1B", "色块角标红"),
+            ("22A022", "色块角标绿"),
+            ("1B4BE0", "色块角标蓝"),
+        ] {
+            let bad = format!("{prefix}{hex}");
+            assert!(
+                !src.contains(&bad),
+                "截图界面仍残留 {why} {bad}（应改紫或灰）"
+            );
+        }
+    }
+
+    /// 离屏预览（人工看效果）：
+    /// `cargo test --release am0035_preview -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn am0035_preview() {
+        fn write_bmp(path: &std::path::Path, w: i32, h: i32, px: &[u8]) {
+            let stride = w as usize * 4;
+            let data = stride * h as usize;
+            let mut out = Vec::with_capacity(54 + data);
+            out.extend_from_slice(b"BM");
+            out.extend_from_slice(&((54 + data) as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&54u32.to_le_bytes());
+            out.extend_from_slice(&40u32.to_le_bytes());
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&32u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(data as u32).to_le_bytes());
+            out.extend_from_slice(&2835u32.to_le_bytes());
+            out.extend_from_slice(&2835u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&px[..data]);
+            std::fs::write(path, out).expect("write bmp");
+        }
+        let save = |c: &Ctx, name: &str, w: i32, h: i32| unsafe {
+            let out = std::env::temp_dir().join(format!("{name}.bmp"));
+            let px = std::slice::from_raw_parts(c.bits, (w * h * 4) as usize);
+            write_bmp(&out, w, h, px);
+            let qa = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../qa-081-out");
+            let _ = std::fs::create_dir_all(&qa);
+            std::fs::copy(&out, qa.join(format!("{name}.bmp"))).ok();
+        };
+        unsafe {
+            for (tag, pal) in [("light", Palette::light()), ("dark", Palette::dark())] {
+                let (w, h) = (1500i32, 820i32);
+                let (mut c, bmp) = mk_ctx(w, h, pal);
+                for p in c.base.chunks_exact_mut(4) {
+                    p[0] = 120; p[1] = 120; p[2] = 120; p[3] = 255;
+                }
+                for p in c.dim.chunks_exact_mut(4) {
+                    p[0] = 60; p[1] = 60; p[2] = 60; p[3] = 255;
+                }
+                c.sel = Some([60, 60, 360, 260]);
+                c.tool = Tool::Pen;
+                c.keys_expanded = true;
+                c.render();
+                save(&c, &format!("am0035-preview-a-{tag}"), w, h);
+
+                /* B：悬停「保存」→ 气泡（灰描边）+ 打开保存面板 */
+                c.hover = (0..c.bar_len()).find(|&i| matches!(c.bar_item(i), BarKind::Act("save")));
+                c.save_open = true;
+                c.render();
+                save(&c, &format!("am0035-preview-b-{tag}"), w, h);
+
+                /* C：悬停「取消」→ 灰药丸 + 灰字（不再红） */
+                c.save_open = false;
+                c.hover = (0..c.bar_len()).find(|&i| matches!(c.bar_item(i), BarKind::Act("cancel")));
+                c.render();
+                save(&c, &format!("am0035-preview-c-{tag}"), w, h);
+                DeleteDC(c.mem);
+                DeleteObject(bmp);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod am0036_tests {
+    /*! AM-0036：悬停提示统一为 FontManager `.hover-hint` 规格
+    （主界面/灵感板/贴图窗走 HoverHintHost 接管 title + data-hint-text；原生截图覆盖层 draw_tip 同规格）。 */
+    use super::bar_preview::mk_ctx;
+    use super::*;
+
+    #[test]
+    fn tip_spec_matches_fontmanager_hover_hint() {
+        let tokens = include_str!("../../app/src/styles/tokens.css").replace("\r\n", "\n");
+        assert!(tokens.contains("--e3: #242422;"), "深色 --e3 应为 #242422");
+        assert!(tokens.contains("--e3: #ffffff;"), "浅色 --e3 应为 #ffffff");
+        assert!(tokens.contains("--glass-border: #2a2a27;"), "深色 --glass-border 应为 #2a2a27");
+        assert!(tokens.contains("--glass-border: #e2e2dd;"), "浅色 --glass-border 应为 #e2e2dd");
+        let light = Palette::light();
+        let dark = Palette::dark();
+        assert_eq!(dark.e3, 0x242422, "深色气泡底 = --e3");
+        assert_eq!(light.e3, 0xFFFFFF, "浅色气泡底 = --e3");
+        assert_eq!(dark.glass_border, 0x2A2A27, "深色气泡描边 = --glass-border");
+        assert_eq!(light.glass_border, 0xE2E2DD, "浅色气泡描边 = --glass-border");
+        assert_eq!(TIP_RADIUS, 4, "气泡圆角 = 主界面 --r-4（.hover-hint 4px）");
+        assert_eq!(TIP_PAD_X, 10, "气泡左右内距 = .hover-hint 10px");
+        assert_eq!(TIP_PAD_Y, 6, "气泡上下内距 = .hover-hint 6px");
+        assert_eq!(TIP_TEXT_PX, 12, "气泡字号 = FontManager .hover-hint 12px");
+        assert_eq!(TIP_GAP, 8, "气泡与锚点间距 = 主界面 HoverHint GAP=8");
+    }
+
+    #[test]
+    fn tip_paints_hover_hint_card_e3_and_glass_border() {
+        unsafe {
+            let (mut c, bmp) = mk_ctx(1800, 900, Palette::light());
+            c.sel = Some([40, 40, 300, 200]);
+            c.tool = Tool::Pen;
+            c.render();
+            c.hover = Some(0);
+            c.draw_bar_tip();
+            let pix = |x: i32, y: i32| -> u32 {
+                let o = ((y * c.w + x) * 4) as usize;
+                let bb = *c.bits.add(o) as u32;
+                let gg = *c.bits.add(o + 1) as u32;
+                let rr = *c.bits.add(o + 2) as u32;
+                (rr << 16) | (gg << 8) | bb
+            };
+            let top = c.bar[1];
+            let mut e3 = 0usize;
+            let mut border = 0usize;
+            for y in (top - 90).max(0)..top {
+                for x in 0..c.w {
+                    let p = pix(x, y);
+                    if p == c.pal.e3 {
+                        e3 += 1;
+                    }
+                    if p == c.pal.glass_border {
+                        border += 1;
+                    }
+                }
+            }
+            assert!(e3 > 200, "气泡内部应为 --e3 底，实得 {e3} 像素");
+            assert!(border > 40, "气泡外圈应为 1px --glass-border，实得 {border} 像素");
+            DeleteDC(c.mem);
+            DeleteObject(bmp);
+        }
+    }
+
+    #[test]
+    fn draw_tip_uses_fontmanager_size_and_single_color() {
+        let src = include_str!("snip_native.rs").replace("\r\n", "\n");
+        let start = src
+            .find("fn draw_tip(&mut self, k: BarKind, cx: i32, bottom: i32) {")
+            .expect("draw_tip");
+        let end = src[start..].find("\n    /// 气泡：主条上悬停的那一项").expect("tip end") + start;
+        let body = &src[start..end];
+        assert!(
+            body.contains("font_px(-TIP_TEXT_PX)"),
+            "气泡字号必须走 TIP_TEXT_PX=12（FontManager .hover-hint 12px）"
+        );
+        assert!(!body.contains("-18"), "不再用旧 18px 气泡字号");
+        assert!(!body.contains("pal.icon"), "气泡文字不再用图标墨色，统一 --text-secondary");
+        assert!(body.contains("pal.text2"), "气泡文字色 = text2（--text-secondary）");
+        assert!(body.contains("self.tip_plate("), "气泡底走 tip_plate（e3 + glass_border + r4 + 轻影）");
+    }
+
+    /// 离屏预览（人工看效果）：
+    /// `cargo test --release am0036_preview -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn am0036_preview() {
+        fn write_bmp(path: &std::path::Path, w: i32, h: i32, px: &[u8]) {
+            let stride = w as usize * 4;
+            let data = stride * h as usize;
+            let mut out = Vec::with_capacity(54 + data);
+            out.extend_from_slice(b"BM");
+            out.extend_from_slice(&((54 + data) as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&54u32.to_le_bytes());
+            out.extend_from_slice(&40u32.to_le_bytes());
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&32u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(data as u32).to_le_bytes());
+            out.extend_from_slice(&2835u32.to_le_bytes());
+            out.extend_from_slice(&2835u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&px[..data]);
+            std::fs::write(path, out).expect("write bmp");
+        }
+        unsafe {
+            for (tag, pal) in [("light", Palette::light()), ("dark", Palette::dark())] {
+                let (w, h) = (1500i32, 820i32);
+                let (mut c, bmp) = mk_ctx(w, h, pal);
+                for p in c.base.chunks_exact_mut(4) {
+                    p[0] = 120;
+                    p[1] = 120;
+                    p[2] = 120;
+                    p[3] = 255;
+                }
+                for p in c.dim.chunks_exact_mut(4) {
+                    p[0] = 60;
+                    p[1] = 60;
+                    p[2] = 60;
+                    p[3] = 255;
+                }
+                c.sel = Some([60, 60, 360, 260]);
+                c.tool = Tool::Pen;
+                c.render();
+                c.hover = Some(0);
+                c.render();
+                let out = std::env::temp_dir().join(format!("am0036-preview-{tag}.bmp"));
+                let px = std::slice::from_raw_parts(c.bits, (w * h * 4) as usize);
+                write_bmp(&out, w, h, px);
+                let qa = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../qa-081-out");
+                let _ = std::fs::create_dir_all(&qa);
+                std::fs::copy(&out, qa.join(format!("am0036-preview-{tag}.bmp"))).ok();
+                DeleteDC(c.mem);
+                DeleteObject(bmp);
+            }
         }
     }
 }

@@ -9,6 +9,7 @@ import { installScrollHot } from "./lib/scrollHot";
 import { installPerfProbe } from "./lib/perf";
 import { hydrateLocalePref, isLocalePref, prepareLocale } from "./lib/i18n";
 import { loadPrefs } from "./types";
+import { HoverHintHost } from "./components/HoverHint";
 
 /* P1-2：四个窗口组件**按窗口懒加载**。
    以前 index.html 一个入口静态 import 了 App / Peek / Snip / Board 四份代码：
@@ -102,6 +103,9 @@ async function boot() {
           <App />
         )}
       </Suspense>
+      {/* 悬停提示统一用 FontManager 同款气泡：所有窗口共用一个 Host（主窗 / 灵感板 / 贴图窗 /
+          命令面板 / 旧 Web 截图窗）。原来只挂在主窗 App 里，灵感板与贴图窗的 title 仍是系统原生框。 */}
+      <HoverHintHost />
     </StrictMode>
   );
 }
