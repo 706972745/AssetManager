@@ -82,7 +82,11 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: AssetManager-setup
-          path: src-tauri/target/release/bundle/nsis/*.exe
+          # 安装包 + 绿色版主程序（0.8.3 起两个资产都由 CI 挂 Release；
+          # 本机直传 uploads.github.com 被服务端拒收时的兜底通道）
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/assetmanager.exe
           if-no-files-found: error
           retention-days: 14
 
@@ -99,6 +103,12 @@ jobs:
         with:
           name: AssetManager-setup
           path: dist
+
+      - name: 绿色版重命名（AssetManager-X.Y.Z-win-x64.exe）
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}" -replace '^v', ''
+          Rename-Item "dist/assetmanager.exe" "AssetManager-$v-win-x64.exe"
 
       - name: 发布到 Release（仅 tag，draft 等人工确认）
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
