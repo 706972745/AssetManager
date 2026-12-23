@@ -104,11 +104,17 @@ jobs:
           name: AssetManager-setup
           path: dist
 
-      - name: 绿色版重命名（AssetManager-X.Y.Z-win-x64.exe）
+      - name: 绿色版重命名（AssetManager-X.Y.Z-win-x64.exe）+ 摊平 setup
         shell: pwsh
         run: |
           $v = "${{ github.ref_name }}" -replace '^v', ''
           Rename-Item "dist/assetmanager.exe" "AssetManager-$v-win-x64.exe"
+          # upload-artifact 以两路径的公共祖先为根打包 → setup 会落在 dist/bundle/nsis/ 下；
+          # 不摊平的话 `files: dist/*.exe` 只匹配到 exe（0.8.4 首次 tag 实测只挂了 1 个资产）。
+          Get-ChildItem -Recurse -Filter "*setup.exe" dist | ForEach-Object {
+            Move-Item -LiteralPath $_.FullName (Join-Path "dist" $_.Name)
+          }
+          Get-ChildItem dist -Filter *.exe | ForEach-Object { Write-Host "asset: $($_.Name) $($_.Length)" }
 
       - name: 发布到 Release（仅 tag，draft 等人工确认）
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
