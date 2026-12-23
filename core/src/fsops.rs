@@ -913,26 +913,97 @@ pub fn open_url(_url: &str) -> Res<()> {
     Err("暂只支持 Windows".into())
 }
 
+/// CF_HDROP 的内存布局：`DROPFILES` 头 + 「宽字符路径、每条以 NUL 结尾、整串再补一个 NUL」。
+///
+/// 抽成独立函数是为了能单测布局（字节偏移错一个，粘出来的就是乱码路径 —— 而它
+/// 只在真粘一次才知道）。纯计算，不碰任何系统 API。
+#[repr(C)]
+struct DropFiles {
+    p_files: u32,
+    pt_x: i32,
+    pt_y: i32,
+    f_nc: i32,
+    f_wide: i32,
+}
+
+/// `DROPFILES` 头的字节数（`pFiles` 用的就是这个值）。
+const DROPFILES_HEADER: usize = std::mem::size_of::<DropFiles>();
+
+/// 把路径表编成 CF_HDROP 要的那块内存。
+#[cfg(windows)]
+fn dropfiles_bytes(paths: &[PathBuf]) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut list: Vec<u16> = Vec::new();
+    for p in paths {
+        list.extend(p.as_os_str().encode_wide());
+        list.push(0);
+    }
+    list.push(0); // 双 NUL 收尾（没有任何路径时也至少是一个 NUL）
+    let mut out = Vec::with_capacity(DROPFILES_HEADER + list.len() * 2);
+    let df = DropFiles {
+        p_files: DROPFILES_HEADER as u32,
+        pt_x: 0,
+        pt_y: 0,
+        f_nc: 0,
+        f_wide: 1,
+    };
+    out.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(&df as *const DropFiles as *const u8, DROPFILES_HEADER)
+    });
+    for c in &list {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    out
+}
+
+/// 反复尝试一个「打开资源」的动作，直到成功或用完次数。
+///
+/// AM-0038：`OpenClipboard` 必须重试。Windows 全系统同一时刻只允许一个打开者，
+/// 而用户机器上常驻着读/写剪贴板的程序（剪贴板监视器、取词/翻译、输入法增强）。
+/// 抽成纯函数（注入 `try_open`）是为了能单测「真的会重试」和「失败也是有限次」——
+/// 真拿另一个进程占住剪贴板在单测里做不稳。
+fn retry_open(attempts: u32, gap_ms: u64, mut try_open: impl FnMut() -> bool) -> bool {
+    let mut left = attempts.max(1);
+    loop {
+        if try_open() {
+            return true;
+        }
+        left -= 1;
+        if left == 0 {
+            return false;
+        }
+        if gap_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(gap_ms));
+        }
+    }
+}
+
 /// 把**原文件**放进剪贴板（CF_HDROP）。
 ///
 /// 这是「缩略图只是显示层」的关键一环：用户在缩略图上点「复制」，
 /// 粘到资源管理器 / Photoshop 里的必须是磁盘上的原始文件，不是那张 WebP 缩略图。
 /// 用 CF_HDROP 而不是 CF_DIB —— 后者粘出去是一张位图，文件名、格式、EXIF 全丢。
+///
+/// AM-0038（贴图右键「复制原图文件」/ Ctrl+C 点了没反应）两条之一：
+/// 原来 `OpenClipboard` **只试一次**，撞上别的程序就是 `Err("剪贴板正被别的程序占用")`。
+/// 截图那条复制走 `arboard`，它内部是「5 次 × 5ms」重试（见 arboard
+/// `platform/windows.rs` 的 `Clipboard::open`，注释原文 "it's common for something else
+/// to be temporarily using it"）—— 同一个动作两条实现，一条重试一条不重试，
+/// 表现就是「截图复制好好的、贴图复制没反应」。这里补齐：最多 `OPEN_ATTEMPTS` 次、
+/// 每次 `OPEN_GAP_MS` 毫秒（最坏 ~64ms，同步命令里可以接受）。
+///
+/// 顺手补一条 `Preferred DropEffect = DROPEFFECT_COPY`：没有它，资源管理器对
+/// 我们自己写的剪贴板数据按默认策略处理，贴出来是移动语义还是复制语义看运气。
+/// 这条是 best-effort（注册失败不影响 CF_HDROP 本身）。
 #[cfg(windows)]
 pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Res<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    #[repr(C)]
-    struct DropFiles {
-        p_files: u32,
-        pt_x: i32,
-        pt_y: i32,
-        f_nc: i32,
-        f_wide: i32,
-    }
-
     const GMEM_MOVEABLE: u32 = 0x0002;
     const CF_HDROP: u32 = 15;
+    const DROPEFFECT_COPY: u32 = 1;
+    /// 打开剪贴板最多试几次 / 每次间隔多少毫秒
+    const OPEN_ATTEMPTS: u32 = 8;
+    const OPEN_GAP_MS: u64 = 8;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -947,28 +1018,21 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Res<()> {
         fn EmptyClipboard() -> i32;
         fn CloseClipboard() -> i32;
         fn SetClipboardData(format: u32, mem: isize) -> isize;
+        fn RegisterClipboardFormatW(name: *const u16) -> u32;
     }
 
     if paths.is_empty() {
         return Err("没有要复制的文件".into());
     }
 
-    // DROPFILES.pFiles 是文件列表的字节偏移；列表为「宽字符 + 双 null 结尾」
-    let header = std::mem::size_of::<DropFiles>();
-    let mut list: Vec<u16> = Vec::new();
-    for p in paths {
-        list.extend(p.as_os_str().encode_wide());
-        list.push(0);
-    }
-    list.push(0);
-    let bytes = header + list.len() * 2;
+    let bytes = dropfiles_bytes(paths);
 
     unsafe {
-        if OpenClipboard(0) == 0 {
+        if !retry_open(OPEN_ATTEMPTS, OPEN_GAP_MS, || OpenClipboard(0) != 0) {
             return Err("剪贴板正被别的程序占用，稍后再试".into());
         }
         let _ = EmptyClipboard();
-        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
         if h == 0 {
             CloseClipboard();
             return Err("内存不足".into());
@@ -979,15 +1043,36 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Res<()> {
             CloseClipboard();
             return Err("锁内存失败".into());
         }
-        let df = DropFiles { p_files: header as u32, pt_x: 0, pt_y: 0, f_nc: 0, f_wide: 1 };
-        std::ptr::copy_nonoverlapping(&df as *const DropFiles as *const u8, p, header);
-        std::ptr::copy_nonoverlapping(list.as_ptr() as *const u8, p.add(header), list.len() * 2);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
         GlobalUnlock(h);
         // SetClipboardData 成功后所有权归系统，**不能**再 GlobalFree
         if SetClipboardData(CF_HDROP, h) == 0 {
             GlobalFree(h);
             CloseClipboard();
             return Err("写入剪贴板失败".into());
+        }
+        /* 「贴出去是复制不是移动」。**必须在 CloseClipboard 之前写**，
+           而且失败不算错：老系统/被禁用时 CF_HDROP 照样能用。 */
+        let fmt_name: Vec<u16> = "Preferred DropEffect"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let fmt = RegisterClipboardFormatW(fmt_name.as_ptr());
+        if fmt != 0 {
+            let he = GlobalAlloc(GMEM_MOVEABLE, 4);
+            if he != 0 {
+                let pe = GlobalLock(he);
+                if pe.is_null() {
+                    GlobalFree(he);
+                } else {
+                    let eff: u32 = DROPEFFECT_COPY;
+                    std::ptr::copy_nonoverlapping(&eff as *const u32 as *const u8, pe, 4);
+                    GlobalUnlock(he);
+                    if SetClipboardData(fmt, he) == 0 {
+                        GlobalFree(he);
+                    }
+                }
+            }
         }
         CloseClipboard();
     }
@@ -1036,6 +1121,83 @@ mod tests {
     fn inside_check() {
         assert!(is_inside(Path::new(r"C:\a\b\c"), Path::new(r"C:\a\b")));
         assert!(!is_inside(Path::new(r"C:\a\bc"), Path::new(r"C:\a\b")));
+    }
+
+    /* ---------------- AM-0038：复制原文件（CF_HDROP）的回归锁 ----------------
+       背景：贴图右键「复制原图文件」与主窗 Ctrl+C 都调 `copy_files_to_clipboard`。
+       症状是「点了没反应」，真因是两条叠加：① 打开剪贴板只试一次（撞上常驻的
+       剪贴板监视器就失败，而截图复制走 arboard 是带回退重试的，所以那条好好的）；
+       ② 贴图窗把 reject 吞了，用户看不见任何提示。这里钉住 ①。 */
+
+    /// 打开剪贴板**必须真的重试**，而且重试是有限次的（不能因为撞上就一直卡住）。
+    #[test]
+    fn clipboard_open_retries_until_success_and_is_bounded() {
+        // 撞了 3 次才成功 → 必须继续试到成功
+        let mut calls = 0;
+        let got = retry_open(8, 0, || {
+            calls += 1;
+            calls >= 4
+        });
+        assert!(got, "前几次打不开、后面能打开了，就必须继续试（这是 0.8.3 之前缺的那一步）");
+        assert_eq!(calls, 4, "总共应该刚好试 4 次，实际 {calls}");
+
+        // 一直打不开 → 用完次数就放弃，绝不无限转
+        let mut calls = 0;
+        let got = retry_open(3, 0, || {
+            calls += 1;
+            false
+        });
+        assert!(!got, "一直被占用就必须如实失败（上层要报错，不能假装成功）");
+        assert_eq!(calls, 3, "重试次数必须等于给定的上限，实际 {calls}");
+
+        // 一次就成 → 不许白白多试
+        let mut calls = 0;
+        let got = retry_open(8, 0, || {
+            calls += 1;
+            true
+        });
+        assert!(got);
+        assert_eq!(calls, 1, "第一次就成功时不该再试，实际 {calls}");
+    }
+
+    /// `DROPFILES` 头与宽字符路径表：偏移错一个字节，粘出来的就是乱码路径。
+    /// 判据按 Win32 `DROPFILES` 定义独立算：`pFiles` = 头字节数、`fWide` = 1、
+    /// 路径表是「每条 NUL 结尾 + 整体再补一个 NUL」的 UTF-16LE。
+    #[cfg(windows)]
+    #[test]
+    fn dropfiles_buffer_matches_the_win32_layout() {
+        let paths = vec![PathBuf::from(r"C:\a\b.png")];
+        let buf = dropfiles_bytes(&paths);
+        assert_eq!(DROPFILES_HEADER, 20, "DROPFILES 头：pFiles(+pt 8)+fNC+fWide = 4+8+4+4");
+        let p_files = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        assert_eq!(p_files as usize, DROPFILES_HEADER, "pFiles 必须是头的字节偏移");
+        let f_wide = i32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+        assert_eq!(f_wide, 1, "fWide 必须为 1（宽字符）");
+        let wide: Vec<u16> = buf[DROPFILES_HEADER..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let want: Vec<u16> = r"C:\a\b.png"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .chain(std::iter::once(0))
+            .collect();
+        assert_eq!(wide, want, "路径表要是「宽字符 + 单个 NUL」再整体补一个 NUL");
+
+        // 多条路径：每条各自 NUL 结尾，整体再补一个（中间那个空串靠这个口径撑住）
+        let two = dropfiles_bytes(&[PathBuf::from(r"C:\a.png"), PathBuf::from(r"D:\b.png")]);
+        let wide: Vec<u16> = two[DROPFILES_HEADER..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let want: Vec<u16> = r"C:\a.png"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .chain(r"D:\b.png".encode_utf16())
+            .chain(std::iter::once(0))
+            .chain(std::iter::once(0))
+            .collect();
+        assert_eq!(wide, want, "多条路径必须逐条 NUL 结尾 + 整体双 NUL");
     }
 
     #[test]

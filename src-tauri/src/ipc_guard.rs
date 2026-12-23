@@ -20,6 +20,9 @@ pub enum Win {
     Tray,
     Splash,
     Palette,
+    /// 插件面板窗（AM-0039）：页面是插件自己回环服务上的外部网页，
+    /// **一条命令都不放行**（空白名单 → 恒拒）。
+    Plugin,
     Unknown,
 }
 
@@ -35,6 +38,10 @@ pub fn win_of(label: &str) -> Win {
         "splash" => Win::Splash,
         /* Ctrl+K 命令面板（0.7.0）：一扇独立小窗，只做三件事 —— 拉候选、开板、回主窗 */
         "palette" => Win::Palette,
+        /* 插件面板窗（AM-0039）：label 是 `plugin-<slug>-<hash>`（见 plugins.rs）。
+           这里的页面来自插件自己的 127.0.0.1 服务，不是我们的前端 —— 绝不能让它
+           顺着注入的 IPC 桥调到主窗那些命令（`am_delete` 之类全是任意路径）。 */
+        l if l.starts_with("plugin-") => Win::Plugin,
         _ => Win::Unknown,
     }
 }
@@ -119,6 +126,26 @@ const MAIN_ONLY: &[&str] = &[
     /* 启动归档报告：只读，但它只服务设置页（主窗）。附属窗一个都不该问它，
        所以宁可放在"只准主窗"这一档里锁死。 */
     "am_data_report",
+    /* ---- AM-0039 插件系统 M1：全部只准主窗调 ----
+       插件面板窗（label `plugin-*`）是插件自己的外部网页，一条都不给；
+       贴图 / 灵感板 / 命令面板 likewise 不该启停插件、更不该往插件 stdin 写 invoke。 */
+    "am_plugins_list",
+    "am_plugin_set_enabled",
+    "am_plugin_pick_zip",
+    "am_plugin_install_zip",
+    "am_plugin_open_dir",
+    "am_plugin_open_one_dir",
+    "am_plugin_invoke",
+    "am_plugin_open_log",
+    /* ---- AM-0042 插件中心面板：只准主窗 ----
+       面板窗（label `plugin-workshop-panel`）本来就命中 `plugin-*` 规则 → 恒拒；
+       这里再登记一遍是为了「任何附着窗（贴图 / 板窗 / 命令面板 / 托盘）也别想下载、
+       卸载面板或开面板窗」。注意：`win_of` / `allowed` 的语义**不动**。 */
+    "am_workshop_panel_status",
+    "am_workshop_panel_download",
+    "am_workshop_panel_uninstall",
+    "am_workshop_panel_autoupdate",
+    "am_workshop_open_panel",
 ];
 
 /// 贴图窗（label `peek-N`）
@@ -256,6 +283,8 @@ fn allowed(win: Win, cmd: &str) -> bool {
         Win::Tray => TRAY,
         Win::Splash => SPLASH,
         Win::Palette => PALETTE,
+        /* 插件面板窗：外部页面，恒拒（没有「白名单为空」这种中间态） */
+        Win::Plugin => return false,
         Win::Main | Win::Unknown => return true,
     };
     list.contains(&cmd)
@@ -414,7 +443,95 @@ mod tests {
         assert_eq!(win_of("tray-menu"), Win::Tray);
         assert_eq!(win_of("splash"), Win::Splash);
         assert_eq!(win_of("palette"), Win::Palette);
+        /* AM-0039：插件面板窗是插件自己的外部页面 */
+        assert_eq!(win_of("plugin-am-demo-hello-1a2b3c4d"), Win::Plugin);
+        assert_eq!(win_of("plugin-"), Win::Plugin);
         assert_eq!(win_of("whatever"), Win::Unknown);
+    }
+
+    /// AM-0039：插件面板窗**一条命令都不放行**（连只读的 `am_ui_prefs_get` 都不给）——
+    /// 那个页面来自插件自己的回环服务，不是我们的前端。主窗照旧全放行。
+    #[test]
+    fn plugin_window_denies_every_command() {
+        for cmd in [
+            "am_plugins_list",
+            "am_plugin_set_enabled",
+            "am_plugin_invoke",
+            "am_plugin_install_zip",
+            "am_ui_prefs_get",
+            "am_open_url",
+            "am_delete",
+            "am_list",
+        ] {
+            assert_eq!(
+                verdict("plugin-am-demo-hello-1a2b3c4d", cmd),
+                Verdict::Deny,
+                "插件窗不该能调 {cmd}"
+            );
+            assert_eq!(verdict("main", cmd), Verdict::Allow, "主窗应放行 {cmd}");
+        }
+        // 插件那 8 条命令也不许任何附属窗碰
+        for cmd in [
+            "am_plugins_list",
+            "am_plugin_set_enabled",
+            "am_plugin_pick_zip",
+            "am_plugin_install_zip",
+            "am_plugin_open_dir",
+            "am_plugin_open_one_dir",
+            "am_plugin_invoke",
+            "am_plugin_open_log",
+        ] {
+            assert!(
+                MAIN_ONLY.contains(&cmd),
+                "{cmd} 必须登记在 MAIN_ONLY（只准主窗）"
+            );
+            assert_eq!(verdict("peek-1", cmd), Verdict::Deny, "贴图窗不该能 {cmd}");
+            assert_eq!(verdict("board-1", cmd), Verdict::Deny, "板窗不该能 {cmd}");
+        }
+    }
+
+    /// AM-0042：插件中心面板窗（label `plugin-workshop-panel`）同样走 `plugin-*` 规则 →
+    /// **一条都不放行**（AC-42-15）；5 条 `am_workshop_*` 只准主窗（登记在 MAIN_ONLY）。
+    ///
+    /// 这条钉子很重要：label 一旦离开 `plugin-` 前缀就会掉进 `Win::Unknown` 的 fail-open，
+    /// 面板页（远程清单驱动的 HTML）就能调 `am_delete` 之类。
+    #[test]
+    fn workshop_panel_window_denies_and_main_allows() {
+        assert_eq!(win_of("plugin-workshop-panel"), Win::Plugin);
+        for cmd in [
+            "am_workshop_panel_status",
+            "am_workshop_panel_download",
+            "am_workshop_panel_uninstall",
+            "am_workshop_panel_autoupdate",
+            "am_workshop_open_panel",
+        ] {
+            assert!(
+                MAIN_ONLY.contains(&cmd),
+                "{cmd} 必须登记在 MAIN_ONLY（只准主窗）"
+            );
+            assert_eq!(
+                verdict("plugin-workshop-panel", cmd),
+                Verdict::Deny,
+                "插件中心面板窗不该能调 {cmd}"
+            );
+            assert_eq!(verdict("main", cmd), Verdict::Allow, "主窗应放行 {cmd}");
+            assert_eq!(verdict("peek-1", cmd), Verdict::Deny, "贴图窗不该能 {cmd}");
+            assert_eq!(verdict("board-1", cmd), Verdict::Deny, "板窗不该能 {cmd}");
+            assert_eq!(verdict("palette", cmd), Verdict::Deny, "命令面板不该能 {cmd}");
+        }
+        for cmd in [
+            "am_delete",
+            "am_plugins_list",
+            "am_workshop_panel_download",
+            "am_workshop_open_panel",
+            "am_ui_prefs_get",
+        ] {
+            assert_eq!(
+                verdict("plugin-workshop-panel", cmd),
+                Verdict::Deny,
+                "插件中心面板窗恒拒 {cmd}"
+            );
+        }
     }
 
     #[test]

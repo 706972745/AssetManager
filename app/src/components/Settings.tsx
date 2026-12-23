@@ -7,6 +7,8 @@ import { Icon } from "./ui";
 import { DataFolderCard } from "./DataFolderCard";
 import { LibraryCard } from "./LibraryCard";
 import { UpdateSection } from "./UpdateSection";
+import { PluginsCard } from "./PluginsCard";
+import { PluginCenterCard } from "./PluginCenterCard";
 import { onAppEvent } from "../data/source";
 import { LangSelect } from "./LangSelect";
 import {
@@ -33,6 +35,7 @@ export type SettingsKey =
   | "libs"
   | "appearance"
   | "cache"
+  | "plugins"
   | "backup"
   | "shortcuts"
   | "update";
@@ -47,6 +50,8 @@ const NAV: { key: SettingsKey; label: string; tk: TKey; icon: string }[] = [
   { key: "libs", label: "素材库", tk: "nav.libs", icon: "folder" },
   { key: "appearance", label: "外观", tk: "nav.appearance", icon: "image" },
   { key: "cache", label: "缓存与索引", tk: "nav.cache", icon: "database" },
+  /* AM-0039：插件（放「缓存与索引」之后、「库数据与备份」之前） */
+  { key: "plugins", label: "插件", tk: "nav.plugins", icon: "puzzle" },
   { key: "backup", label: "库数据与备份", tk: "nav.backup", icon: "download" },
   { key: "shortcuts", label: "快捷键", tk: "nav.shortcuts", icon: "keyboard" },
   { key: "update", label: "更新", tk: "nav.update", icon: "refresh" },
@@ -342,21 +347,30 @@ export function Settings({
 
   /* 所有改动**即时生效**（FontManager 纪律 §9.3：底栏只写「即时生效」+「完成」）。
      以前这里有 draft + dirty + 「应用 / 保存设置」三个按钮，用户会以为不点就丢；
-     而且真正的失败路径只有一条（写 localStorage 失败），不值得为它挡一层确认。 */
-  const patch = (p: Partial<Prefs>) => {
-    const next = { ...draft, ...p };
-    setDraft(next);
-    onApply(next);
-  };
+     而且真正的失败路径只有一条（写 localStorage 失败），不值得为它挡一层确认。
+
+     `useCallback` 不是装饰：`groups` 那个大 useMemo 里用到了它俩（`patch` 在几十个
+     控件的 onChange 里、`refreshStat` 在「重新获取」按钮里），而普通箭头每次渲染
+     都是新函数 —— 直接把它们列进依赖数组等于让 memo 每次渲染都重算（在设置搜索框
+     打一个字就重建整页 ~40 行 JSX）。包成 useCallback 后依赖仍是「真依赖」
+     （draft/onApply、source），memo 才有意义。 */
+  const patch = useCallback(
+    (p: Partial<Prefs>) => {
+      const next = { ...draft, ...p };
+      setDraft(next);
+      onApply(next);
+    },
+    [draft, onApply]
+  );
 
   const dirty = false;
 
-  const refreshStat = () => {
+  const refreshStat = useCallback(() => {
     void source
       .cacheStat()
       .then(([bytes, files]) => setStat({ bytes, files }))
       .catch(() => setStat(null));
-  };
+  }, [source]);
 
   /* 每次打开都重新取真实数字：缓存占用、索引条数、数据目录 */
   useEffect(() => {
@@ -1095,6 +1109,42 @@ export function Settings({
         ],
       },
       {
+        /* ---- 插件（AM-0039 · 插件系统 M1）----
+           整页只有一张卡、内容是 `PluginsCard` 自己（`bare` 行：不套 `.set-row`，因为
+           卡片里每条插件是一行自己带的 `.set-row`，套两层会多一份 14px 缩进）。
+           卡头沿用 `settings.plugins`（导航文案另用 `nav.plugins`）。 */
+        key: "plugins",
+        tk: "settings.plugins",
+        rows: [
+          {
+            id: "plugins",
+            label: t("nav.plugins"),
+            kw: `${t("settings.pluginsInstallZip")} ${t("settings.pluginsOpenDir")}`,
+            bare: true,
+            node: <PluginsCard onToast={onToast} />,
+          },
+        ],
+      },
+      {
+        /* ---- 插件中心面板（AM-0042 · M3）----
+           **第二个 `key: "plugins"` 分组**：`shown` 是 `groups.filter(g => g.key === section)`，
+           所以同 key 的两个分组会在插件页显示成上下两张卡（M1 的 `PluginsCard` 那张原样保留）。
+           `tk` **必须**与第一张不同 —— React key 是 `${g.key}:${g.tk}`，相同会撞成
+           内容重复渲染（design §10.3 第 9 条，0.3.30 踩过）。 */
+        key: "plugins",
+        tk: "settings.pluginCenter",
+        rows: [
+          {
+            id: "pluginCenter",
+            label: t("settings.pluginCenter"),
+            /* 搜索词：卡里能做的三件事都列上（下载 / 打开 / 自动更新开关） */
+            kw: `${t("settings.pluginCenterDownload")} ${t("settings.pluginCenterOpen")} ${t("settings.pluginCenterAutoUpdate")}`,
+            bare: true,
+            node: <PluginCenterCard onToast={onToast} />,
+          },
+        ],
+      },
+      {
         /* ---- 库数据与备份（0.4.12）----
            导出三件套（.D 用户数据 / .P 资产包 / 整库 ZIP）原来混在「缓存与索引」里，
            owner 2026-11-21：「有些本该放在一起的却分开在不同的地方了」——
@@ -1341,7 +1391,44 @@ export function Settings({
         ],
       },
     ];
-  }, [draft, stat, total, busy, t, localePref, autoStart, scaleNow, libName, activePath, source, onToast, libFiles, runZipExport, runDataExport, setLibPick]);
+  }, [
+    draft,
+    stat,
+    total,
+    busy,
+    t,
+    localePref,
+    autoStart,
+    scaleNow,
+    libName,
+    activePath,
+    source,
+    onToast,
+    libFiles,
+    runZipExport,
+    runDataExport,
+    setLibPick,
+    /* ---- AM-0041：memo 里**确实读到**却没列进依赖的值（漏一个 = 那个值变了界面不跟着变）。
+       `confirmRebuild`：重建按钮的文案 / `btn-danger` / 二次确认分支 —— 漏了它，点了
+       「重建」永远停在第一次点击态（AM081-544）；
+       `hotkeys` / `metaMiss` / `refSum` / `warm`：改完快捷键之后、或者异步拉回来的状态，
+       漏了它们那几行就停在旧值上（同一条根因）；
+       `applyHotkey` / `patch` / `refreshStat`：memo 里绑在控件上的回调（后两个已用
+       useCallback 包起来，否则每次渲染换身份会让这个 memo 白做）；
+       `onAddFolder` / `onAddPath` / `onRemoveLib` / `onResetDenied`：传给子卡片的回调。 */
+    confirmRebuild,
+    hotkeys,
+    metaMiss,
+    refSum,
+    warm,
+    applyHotkey,
+    patch,
+    refreshStat,
+    onAddFolder,
+    onAddPath,
+    onRemoveLib,
+    onResetDenied,
+  ]);
 
   const needle = q.trim().toLowerCase();
   const shown = needle

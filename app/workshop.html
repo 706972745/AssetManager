@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AssetManager · 插件中心</title>
+    <!--
+      插件中心面板（AM-0042 · M3）：**独立入口**，不进主 bundle。
+
+      【它为什么是独立入口】
+      面板不在主程序里：主包只保留「设置 → 插件 → 下载插件中心面板」与「装好后标题栏
+      出现 Puzzle 入口」两处。面板本体是一个可下载、可独立更新的产物
+      （workshop.html + assets/），由主程序装到 <data>/workshop/，再通过本机回环
+      （127.0.0.1 + 一次性会话 key）打开 —— 见 app/vite.config.ts 的 workshop 入口、
+      设计文档 design.md §5.3。
+
+      【它怎么干活】
+      - 清单：面板自己 fetch `by-app/am.json`（webview 里没有 CORS 限制）；
+      - 动作：面板**不碰文件系统**，一律走主程序的回环服务（/api/*，带 x-workshop-key），
+        由 Rust 侧下载、sha256 校验、落盘；
+      - 语言 / 主题：主程序开窗时用查询参数下发（?k=…&lang=zh-CN&theme=dark）。
+      - **零 IPC**：面板窗口 label 命中 `plugin-*`，ipc_guard 对它的任何调用来者恒拒
+        （这是预期行为，不是 bug）。
+    -->
+    <script>
+      // 发布版没有控制台：脚本挂了就是一块白板，用户只能截个白屏来报障。
+      // 这里只求「把错误画到页面上」，所以用最朴素的样式（不引任何 CSS 变量/令牌）。
+      (function () {
+        function show(msg) {
+          if (document.getElementById("boot-err")) return;
+          var d = document.createElement("pre");
+          d.id = "boot-err";
+          d.style.cssText =
+            "position:fixed;inset:0;z-index:99999;margin:0;padding:18px;overflow:auto;" +
+            "background:white;color:crimson;font:12px/1.55 ui-monospace,Consolas,monospace;" +
+            "white-space:pre-wrap";
+          d.textContent = String(msg);
+          document.body.appendChild(d);
+        }
+        window.addEventListener("error", function (e) {
+          show((e.error && e.error.stack) || e.message || "unknown error");
+        });
+        window.addEventListener("unhandledrejection", function (e) {
+          show((e.reason && e.reason.stack) || e.reason || "unknown rejection");
+        });
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/workshop/main.tsx"></script>
+  </body>
+</html>

@@ -23,6 +23,7 @@ import {
   type Source,
 } from "../types";
 import { BrandMark, BlinkCaretInput, Icon, Menu, type MenuItem } from "./ui";
+import { PluginCenterButton } from "./PluginCenterButton";
 import { COLOR_LABEL, autoTagLabel, colorClass, isAutoTag } from "../lib/tags";
 import { useT, type TKey } from "../lib/i18n";
 import type { ViewMode } from "./Views";
@@ -45,12 +46,15 @@ export function TitleBar({
   onSettings,
   onUndo,
   busy,
+  onToast,
 }: {
   onRescan: () => void;
   onAddFolder: () => void;
   onSettings: () => void;
   onUndo: () => void;
   busy: boolean;
+  /** AM-0042：标题栏里的插件中心入口（只在自己的失败要报时用；由 App.tsx 传同一个 toast） */
+  onToast: (msg: string, err?: boolean, detail?: string) => void;
 }) {
   /* 标题栏只写应用名。以前这里还跟一段「— 快照：xxx / 标签：xxx」表示"我在看什么"
      （T44 的轻量版），owner 2026-11-18 明确不要：侧栏本来就高亮着当前项，
@@ -83,6 +87,9 @@ export function TitleBar({
           <button className="tb-action" title={t("chrome.rescan")} onClick={onRescan} disabled={busy}>
             <Icon name="scan" size={14} stroke={1.5} />
           </button>
+          {/* AM-0042：插件中心入口（Puzzle）。**面板没装时它自己不渲染任何 DOM**
+              （`useWorkshopPanelInstalled()` 的真相来自后端），所以这里无条件摆着即可。 */}
+          <PluginCenterButton onToast={onToast} />
           <button className="tb-action" title={t("chrome.settings")} onClick={onSettings}>
             <Icon name="settings" size={14} stroke={1.5} />
           </button>

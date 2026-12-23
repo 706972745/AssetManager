@@ -28,6 +28,8 @@ import type {
   MovePolicy,
   PackageOut,
   PaletteData,
+  PanelUpdateOutcome,
+  PluginInfo,
   PruneOpts,
   PrunePreview,
   PruneStat,
@@ -57,6 +59,7 @@ import type {
   UndoOutcome,
   UpdateInfo,
   WarmProgress,
+  WorkshopPanelStatus,
 } from "../types";
 import { applyShadowColor } from "../types";
 import { mockSource } from "./mock";
@@ -127,6 +130,8 @@ export const tauriSource: Source = {
    *  注入的按键不算 —— 本机有程序会向前台窗口注入 Ctrl+C（见 core/src/keywatch.rs），
    *  这是 Ctrl+C 复制原文件的第一道闸，判不了（钩子没装上）时后端放行。 */
   keyRecent: (vk: number, ms = 1200) => invoke!<boolean>("am_key_recent", { vk, ms }),
+  /* AM-0038：主窗 Ctrl+C 被前端前置闸挡下时的留痕（只写 runtime.log） */
+  copyTrace: (reason: string) => invoke!<void>("am_copy_trace", { reason }),
   rename: (path: string, name: string) => invoke!<string>("am_rename", { path, name }),
   mkdir: (parent: string, name: string) => invoke!<string>("am_mkdir", { parent, name }),
   move: (paths: string[], target: string, policy: MovePolicy = "skip") =>
@@ -261,8 +266,12 @@ export const tauriSource: Source = {
   trashList: () => invoke!<TrashEntry[]>("am_trash_list"),
   trashMedia: (ids) => invoke!<(string | null)[]>("am_trash_media", { ids }),
   uiPrefsSet: (prefs) => invoke!<void>("am_ui_prefs_set", { prefs }),
-  /* AM-0023：板窗读后端那份界面偏好（`undoSteps`；板窗 localStorage 不保证同分区） */
-  uiPrefsGet: () => invoke!<{ undoSteps?: number; shadowColor?: string | null }>("am_ui_prefs_get"),
+  /* AM-0023：板窗读后端那份界面偏好（`undoSteps`；板窗 localStorage 不保证同分区）。
+     AM-0042：多带 `pluginCenterAutoUpdate`（插件中心面板自动更新总闸）。 */
+  uiPrefsGet: () =>
+    invoke!<{ undoSteps?: number; shadowColor?: string | null; pluginCenterAutoUpdate?: boolean }>(
+      "am_ui_prefs_get"
+    ),
   /* 独立 webview（贴图 / 板）用：后端读一次 + 订阅主窗改色事件 */
   initShadowColor: () => {
     void invoke!<{ shadowColor?: string | null }>("am_ui_prefs_get")
@@ -438,6 +447,28 @@ export const tauriSource: Source = {
      （undefined 在 IPC 序列化里会被整条丢掉，Rust 侧会拿到"缺参数"而不是 None） */
   updateInstall: (path, sha256, version) =>
     invoke!<void>("am_update_install", { path, sha256, version: version ?? null }),
+
+  /* ---------------- 插件系统（AM-0039 · M1） ----------------
+     全部只准主窗调（已登记 `ipc_guard.rs` 的 MAIN_ONLY）。`payload` 是插件协议里的
+     `invoke.payload`，原样透传 —— 主机不替插件解释它（契约见 `docs/plugins.md` §6）。 */
+  pluginsList: () => invoke!<PluginInfo[]>("am_plugins_list"),
+  pluginSetEnabled: (id, on) => invoke!<PluginInfo>("am_plugin_set_enabled", { id, on }),
+  pluginPickZip: () => invoke!<string | null>("am_plugin_pick_zip"),
+  pluginInstallZip: (path) => invoke!<PluginInfo>("am_plugin_install_zip", { path }),
+  pluginOpenDir: () => invoke!<void>("am_plugin_open_dir"),
+  pluginOpenOneDir: (id) => invoke!<void>("am_plugin_open_one_dir", { id }),
+  pluginInvoke: (id, hook, payload) =>
+    invoke!<void>("am_plugin_invoke", { id, hook, payload }),
+  pluginOpenLog: (id) => invoke!<void>("am_plugin_open_log", { id }),
+
+  /* ---------------- 插件中心面板（AM-0042 · M3） ----------------
+     5 条命令都在 `ipc_guard.rs` 的 MAIN_ONLY（只准主窗）。方法名 ↔ 命令名一一对应，
+     `tools/ipc_allowlist.mjs --check` 靠这张表核对。参数名照 Rust 侧的形参写。 */
+  workshopPanelStatus: () => invoke!<WorkshopPanelStatus>("am_workshop_panel_status"),
+  workshopPanelDownload: () => invoke!<WorkshopPanelStatus>("am_workshop_panel_download"),
+  workshopPanelUninstall: () => invoke!<WorkshopPanelStatus>("am_workshop_panel_uninstall"),
+  workshopPanelAutoUpdate: () => invoke!<PanelUpdateOutcome>("am_workshop_panel_autoupdate"),
+  workshopOpenPanel: (lang: string) => invoke!<void>("am_workshop_open_panel", { lang }),
 };
 
 export const source: Source = invoke ? tauriSource : mockSource;

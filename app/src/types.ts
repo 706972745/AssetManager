@@ -957,6 +957,9 @@ export interface Source {
   /** 最近 `ms` 内真人按下的键是不是 `vk`（注入的键不算；判不了时后端放行）。
    *  Ctrl+C →「复制原文件」的第一道闸，见 `core/src/keywatch.rs`。 */
   keyRecent(vk: number, ms?: number): Promise<boolean>;
+  /** 主窗 Ctrl+C 被**前端前置闸**挡下时留一行痕（只写 runtime.log，不参与放行）。
+   *  没有它，「按了没反应」在日志里与「根本没按」长得一样（AM-0038）。 */
+  copyTrace(reason: string): Promise<void>;
   rename(path: string, name: string): Promise<string>;
   mkdir(parent: string, name: string): Promise<string>;
   move(paths: string[], target: string, policy?: MovePolicy): Promise<MoveOutcome>;
@@ -1364,23 +1367,34 @@ export interface Source {
   /* ---- 界面偏好 / 缩放 / 自启（0.3.30） ----
      缩放和托盘这几项必须让**后端也存一份**：启动时最小化、关闭拦截都发生在
      webview 起来之前，后端读不到 localStorage（见 main.rs 的 UiPrefs 注释）。 */
-  /** 把「关闭到托盘 / 启动时最小化 / 缩放 / 回收站保留天数」同步给后端 */
+  /** 把「关闭到托盘 / 启动时最小化 / 缩放 / 回收站保留天数」同步给后端。
+   *
+   *  AM-0042 起这是**逐键补丁**语义（后端 `am_ui_prefs_set` 本来就是按 key 合并的）：
+   *  字段全部可选，**只传要改的那几个键**，没传的保持后端原值。
+   *  插件中心面板自动更新开关就只传 `pluginCenterAutoUpdate` 一个键 —— 整包覆盖写
+   *  会把 `workshopInstalled` 这类只有后端会写的键带偏（坑 #191）。 */
   uiPrefsSet(p: {
-    closeToTray: boolean;
-    startMinimized: boolean;
-    uiScale: number | null;
-    trashRetentionDays: number;
+    closeToTray?: boolean;
+    startMinimized?: boolean;
+    uiScale?: number | null;
+    trashRetentionDays?: number;
     /** 窗口外阴影色，`""` = 跟随主题 */
     shadowColor?: string;
     /** 贴图默认尺寸：`original` = 按图像素 1:1（默认）；`fixed` = 旧默认长边 */
-    peekSize: "original" | "fixed";
+    peekSize?: "original" | "fixed";
     /** 撤销步数（AM-0023）：1–100，默认 10；灵感板与主窗口共用（板窗读不到主窗
      *  localStorage，只能从 `ui-prefs.json` 拿）。 */
     undoSteps?: number;
+    /** AM-0042：插件中心面板自动更新总闸（默认 true） */
+    pluginCenterAutoUpdate?: boolean;
   }): Promise<void>;
   /** 独立 webview 读后端那份界面偏好（AM-0023：板窗用它读 `undoSteps`；
-   *  `initShadowColor` 也走同一条命令） */
-  uiPrefsGet(): Promise<{ undoSteps?: number; shadowColor?: string | null }>;
+   *  `initShadowColor` 也走同一条命令）；AM-0042 起多带 `pluginCenterAutoUpdate`。 */
+  uiPrefsGet(): Promise<{
+    undoSteps?: number;
+    shadowColor?: string | null;
+    pluginCenterAutoUpdate?: boolean;
+  }>;
   /** 独立 webview 读阴影色 + 订阅主窗改色；返回取消监听 */
   initShadowColor(): () => void;
   /** 设缩放；传 null = 自动。返回**实际生效**的倍率（前端拿它显示"当前 100%"） */
@@ -1404,6 +1418,123 @@ export interface Source {
   updateDownload(url: string, name: string, sha256: string, assetId: number): Promise<string>;
   /** 校验 + 静默安装并重启；`version` 只用于回显"正在装的是哪一版" */
   updateInstall(path: string, sha256: string, version?: string): Promise<void>;
+
+  /* ---------------- 插件系统（AM-0039 · M1） ----------------
+     契约见 `docs/plugins.md`：插件是进程外程序，主机只负责起停 / 菜单 / 一条 JSON 行协议。
+     `M1` 没有本地 HTTP API、没有权限令牌，`permissions` 只是展示。 */
+  /** 扫插件目录拿全量清单（坏 manifest 后端已跳过并记日志） */
+  pluginsList(): Promise<PluginInfo[]>;
+  /** 起停一个插件并落盘偏好（启不起来会 reject，前端 toast 里带人话原因） */
+  pluginSetEnabled(id: string, on: boolean): Promise<PluginInfo>;
+  /** 选一个插件 zip；取消 = null */
+  pluginPickZip(): Promise<string | null>;
+  /** 从 zip 装插件（同 id 原地覆盖、数据文件保留）；返回装完后的该插件信息 */
+  pluginInstallZip(path: string): Promise<PluginInfo>;
+  /** 打开 `<数据目录>/plugins` */
+  pluginOpenDir(): Promise<void>;
+  /** 在资源管理器里定位某个插件的目录 */
+  pluginOpenOneDir(id: string): Promise<void>;
+  /** 往插件 stdin 写一行 `invoke`（菜单点击 = 这一条） */
+  pluginInvoke(id: string, hook: string, payload: Record<string, unknown>): Promise<void>;
+  /** 用系统默认程序打开插件日志（还没有日志会 reject） */
+  pluginOpenLog(id: string): Promise<void>;
+
+  /* ---------------- 插件中心面板（AM-0042 · M3） ----------------
+     5 条命令全部在主窗调用（`ipc_guard.rs` 的 MAIN_ONLY）；**面板（app/src/workshop/*）
+     一条 IPC 都不调**，它只跟本机回环服务说话（见 design §8 第 2 条）。 */
+  /** 面板装了没有（后端双信号：prefs 标记 **且** `<data>/workshop/workshop.html` 真在） */
+  workshopPanelStatus(): Promise<WorkshopPanelStatus>;
+  /** 下载并安装面板（失败 reject；进度走 `workshop:progress` Tauri 事件） */
+  workshopPanelDownload(): Promise<WorkshopPanelStatus>;
+  /** 卸载面板（只删面板本身，不动已装插件）；重装后清缓存、重置首次导览 */
+  workshopPanelUninstall(): Promise<WorkshopPanelStatus>;
+  /** 自动更新节拍（闸门全在后端：开关 / 未装 / 6h TTL / 互斥；失败也 resolve，`error` 带原因） */
+  workshopPanelAutoUpdate(): Promise<PanelUpdateOutcome>;
+  /** 打开（或唤起）面板独立窗口；`lang` = 主包当前语言（9 语） */
+  workshopOpenPanel(lang: string): Promise<void>;
+}
+
+/* ---------------- 插件（AM-0039） ---------------- */
+
+/** `menus[].on`：素材右键 →「插件 ›」/ 设置页里该插件那一行的右键 */
+export interface PluginMenu {
+  title: string;
+  on: string;
+}
+
+/** 插件自述运行环境（技术名词，不翻译；界面拿它拼悬停提示） */
+export interface PluginRequirements {
+  runtime?: string | null;
+  libraries: string[];
+  system: string[];
+  platforms: string[];
+  note?: string | null;
+}
+
+/** 设置面板声明（M1 只做展示 + 发 hook，不替插件画界面） */
+export interface PluginSettings {
+  title?: string | null;
+  hook: string;
+}
+
+/** 与后端 `plugins::PluginInfo`（serde camelCase）一一对应 */
+export interface PluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  summary: string | null;
+  description: string | null;
+  /** 过完 `PERMS` 白名单之后的实际生效集合（M1 只是展示） */
+  permissions: string[];
+  hooks: string[];
+  menus: PluginMenu[];
+  settings: PluginSettings | null;
+  dir: string;
+  enabled: boolean;
+  running: boolean;
+  /** 为什么起不来（不兼容 / 缺解释器 / 上次崩溃）—— 人话 */
+  error: string | null;
+  /** `python` / `node` / `exe` / `unknown` */
+  interpreter: string;
+  /** 插件自带解释器（`interpreterPath`） */
+  bundled: boolean;
+  /** 这台机器现在有没有能跑它的解释器（只探活，不启动） */
+  runtimeReady: boolean;
+  requirements: PluginRequirements | null;
+  /** 崩溃 / 失败时日志里最后一条像错误的行 */
+  lastLog: string | null;
+}
+
+/* ---------------- 插件中心面板（AM-0042 · M3） ---------------- */
+
+/** 与 Rust `workshop::PanelStatus` 一一对应（camelCase） */
+export interface WorkshopPanelStatus {
+  installed: boolean;
+  version: string | null;
+  /** 面板目录（`<data>/workshop`） */
+  dir: string;
+}
+
+/** 与 Rust `workshop::PanelUpdateOutcome` 一一对应（camelCase） */
+export interface PanelUpdateOutcome {
+  /** 这次是否真的联网查了（开关关 / 没装 / 6h 内 / 有一次在跑 → false） */
+  checked: boolean;
+  updated: boolean;
+  from: string | null;
+  to: string | null;
+  version: string | null;
+  /** 失败原因（只写诊断，不弹窗） */
+  error: string | null;
+}
+
+/** `workshop:progress`（AM-0042）Tauri 事件的载荷。
+ *
+ *  `phase = "download" | "extract" | "done"`；`total` 未知时为 0（最后一帧 `done` 恒有
+ *  `received === total === 实际字节数`）。**没有** `percent` 字段 —— 百分比由前端自己算。 */
+export interface WorkshopProgress {
+  phase: "download" | "extract" | "done";
+  received: number;
+  total: number;
 }
 
 /** 主窗撤销/重做的出参（AM-0023，与 `core::undo::UndoOutcome` 一一对应）。

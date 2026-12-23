@@ -43,6 +43,22 @@ mod setup_ui;
 /// `invoke_handler` 处按「窗口 label」收口，补上这一层。
 mod ipc_guard;
 
+/// 插件系统 M1（AM-0039）：插件目录 / zip 安装 / 解释器解析 / 进程与协议。
+///
+/// 日志写 `<data_dir>/plugin.log`（前缀 `[plugin:<id>]`），与 `runtime.log` 分开：
+/// 插件自己的 stdout 噪声不该把启动日志冲掉。
+mod plugins;
+
+/// 插件权限表（AM-0039 定稿）；M2 的本地 HTTP API 会复用同一份，不两处拷贝。
+mod perms;
+
+/// AM-0042 插件中心面板（M3）：面板下载/校验/换装、回环 HTTP、装/卸插件、自动更新。
+///
+/// 面板窗 label 恒为 `plugin-workshop-panel`（命中 `ipc_guard` 的 `plugin-*` 规则 → 恒拒 IPC）；
+/// 状态落 `ui-prefs.json` 的 5 个新键（`workshopInstalled` / `workshopPanelVersion` /
+/// `panelUpdateCheckedAt` / `pluginCenterAutoUpdate` / `workshopTourDone`）。
+mod workshop;
+
 struct AppState(Mutex<App>);
 
 /// 日志目录（默认数据目录）。setup 里设一次，panic hook 与退出回调都从这儿取。
@@ -1307,10 +1323,31 @@ fn am_open_path(path: String, state: State<AppState>) -> Result<(), String> {
 }
 
 /// 把**原文件**放进剪贴板（CF_HDROP）—— 粘贴出去的是真文件，不是缩略图
+///
+/// AM-0038：和 `am_peek_copy_file` 同一条路（主窗右键「复制原文件」与 Ctrl+C 都走这里），
+/// 所以**留痕口径也必须一致** —— 否则同一个失败在主窗有 toast、在贴图窗什么都没有，
+/// 下次排查还是只能猜。
 #[tauri::command]
 fn am_copy_files(paths: Vec<String>) -> Result<(), String> {
     let list: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    fsops::copy_files_to_clipboard(&list)
+    match fsops::copy_files_to_clipboard(&list) {
+        Ok(()) => {
+            log_runtime_opt(&format!(
+                "copy files ok n={} {}",
+                list.len(),
+                brief_paths(&list)
+            ));
+            Ok(())
+        }
+        Err(e) => {
+            log_runtime_opt(&format!(
+                "copy files FAIL clipboard n={} {}：{e}",
+                list.len(),
+                brief_paths(&list)
+            ));
+            Err(e)
+        }
+    }
 }
 
 /// 最近 `ms` 毫秒内，**真人**按下的键是不是 `vk`（虚拟键码）。
@@ -1333,6 +1370,21 @@ fn am_key_recent(vk: u32, ms: Option<u64>) -> bool {
         );
     }
     pass
+}
+
+/// 主窗 Ctrl+C 被**前端前置闸**挡下时留一行痕（AM-0038）。
+///
+/// 为什么需要它：主窗「Ctrl+C = 复制原文件」前面有三道前置闸（`e.repeat` /
+/// 「在复制文字」语境 / 没有选中）。这三道以前全是**静默 return** ——
+/// runtime.log 里连 `copy gate` 那行都不会出现，事后完全分不清
+/// 「没按」「被前端挡了」「被 Rust 的注入闸挡了」。
+/// AM-0038 定位就卡在这儿：3 天里 15 条 `copy gate` 全是注入键（`last` 停在几十秒前的
+/// 别的键上），真人按的那次一条都没留下。
+///
+/// 只留痕，**不参与放行判断**（别在这儿写任何"放行"逻辑）。
+#[tauri::command]
+fn am_copy_trace(reason: String) {
+    log_runtime_opt(&format!("ctrl+c skipped：{reason}"));
 }
 
 /* ---------------- 调整尺寸（P2.5 T38） ---------------- */
@@ -4772,6 +4824,12 @@ pub(crate) fn exit_app(app: &AppHandle) {
     // 先立旗：贴图窗被销毁时**不许**把存档删掉（下次启动要还原）
     QUITTING.store(true, Ordering::SeqCst);
     log_runtime_opt("quit: exit_app");
+    /* 插件是子进程：不主动停掉就会变成孤儿（关掉软件后它还在后台跑、还占着端口）。
+       放在最前面：先停子进程，再关窗口 —— 反了的话子进程继承的管道句柄会把退出拖住。 */
+    plugins::stop_all();
+    /* AM-0042：面板的本地回环服务也要收 —— 它没有子进程，但不收就会在退出过程中
+       继续 accept（线程还活着），把「该退不退」那一类问题再拖出来。 */
+    workshop::stop_panel_server();
     close_aux_windows(app);
     // 托盘图标不摘掉，通知区会留一个空壳图标，直到鼠标扫过才消失
     let _ = app.remove_tray_by_id("am-tray");
@@ -7968,6 +8026,23 @@ fn log_runtime_opt(msg: &str) {
     }
 }
 
+/// 把一串路径压成一行短日志（最多列 3 条 —— 批量复制几百张时不能把日志刷爆）。
+///
+/// AM-0038：「复制原文件」原来**成功失败都不留痕**，出了事只能猜。
+/// 现在贴图复制 / 主窗复制各写一行，QA 拿 runtime.log 就能对上「点了几次、成了几次」。
+fn brief_paths(list: &[std::path::PathBuf]) -> String {
+    let head: Vec<String> = list
+        .iter()
+        .take(3)
+        .map(|p| p.display().to_string())
+        .collect();
+    if list.len() > head.len() {
+        format!("{} …(+{})", head.join(" | "), list.len() - head.len())
+    } else {
+        head.join(" | ")
+    }
+}
+
 /* ---------------- 复制 / 另存 ---------------- */
 
 /// 复制**原文件**（CF_HDROP：粘到 PS / 资源管理器是文件，不是位图）
@@ -8030,16 +8105,45 @@ fn am_peek_save_lib(path: String, state: State<AppState>) -> Result<String, Stri
 }
 
 /// 贴图「复制原文件」：0.5.14 起只收可信路径（原来任意路径都能进系统剪贴板）。
+///
+/// AM-0038：**成功失败都要在 runtime.log 留一行**。前端原来把 reject 吞了，
+/// 「路径闸门拒绝了」与「剪贴板被占用」在日志里长得一模一样 —— 都等于没写。
+/// 现在照 `am_peek_save_lib` / `am_key_recent` 的口径，把结论落到日志里；
+/// 锁只护住路径闸门那一段，剪贴板与日志都不持锁做（持锁不做 I/O）。
 #[tauri::command]
 fn am_peek_copy_file(paths: Vec<String>, state: State<AppState>) -> Result<(), String> {
     let list: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    {
+    let gate = {
         let app = lock(&state);
-        for p in &list {
-            ensure_path_trusted(&app, "复制", p)?;
+        list.iter()
+            .try_for_each(|p| ensure_path_trusted(&app, "复制", p))
+    };
+    if let Err(e) = gate {
+        log_runtime_opt(&format!(
+            "peek copy FAIL gate n={} {}：{e}",
+            list.len(),
+            brief_paths(&list)
+        ));
+        return Err(e);
+    }
+    match fsops::copy_files_to_clipboard(&list) {
+        Ok(()) => {
+            log_runtime_opt(&format!(
+                "peek copy ok n={} {}",
+                list.len(),
+                brief_paths(&list)
+            ));
+            Ok(())
+        }
+        Err(e) => {
+            log_runtime_opt(&format!(
+                "peek copy FAIL clipboard n={} {}：{e}",
+                list.len(),
+                brief_paths(&list)
+            ));
+            Err(e)
         }
     }
-    fsops::copy_files_to_clipboard(&list)
 }
 
 #[tauri::command]
@@ -8150,11 +8254,112 @@ struct UiPrefs {
     /// 用 `default` 而不是裸 `u32`：老 json 里没有这个键时 0 会被误读成"一步都不能撤"。
     #[serde(default = "default_undo_steps", rename = "undoSteps")]
     undo_steps: u32,
+    /// 已启用的插件 id（AM-0039）。**只由 `am_plugin_set_enabled` / 插件安装流程写**；
+    /// 前端的 `am_ui_prefs_set` 不带这个键，靠「部分合并」语义保住它（见 `am_ui_prefs_set`）。
+    #[serde(default, deserialize_with = "de_plugin_ids", rename = "pluginsEnabled")]
+    plugins_enabled: Vec<String>,
+    /// 插件运行时的手动解释器路径（AM-0039）：`{ "python": "...", "node": "..." }`。
+    /// 解释器解析第 3 顺位（在自带与 `<data>/runtimes/` 之后、系统探测之前）。
+    #[serde(default, deserialize_with = "de_plugin_runtime", rename = "pluginRuntime")]
+    plugin_runtime: PluginRuntimePrefs,
+    /* ---- AM-0042 插件中心面板（M3）：5 个新键（坑 #191：struct / Default /
+       apply_ui_prefs_patch / 宽容反序列化四处都得同步改，缺一处就掉状态） ---- */
+    /// 面板已安装标记（**与 `<data>/workshop/workshop.html` 双信号**，见 AC-42-1）。
+    /// 只由 `workshop.rs` 的安装 / 卸载写。
+    #[serde(default, rename = "workshopInstalled")]
+    workshop_installed: bool,
+    /// 面板版本号（卸面板时置 `null`）。只由 `workshop.rs` 写。
+    #[serde(default, deserialize_with = "de_opt_string", rename = "workshopPanelVersion")]
+    workshop_panel_version: Option<String>,
+    /// 上次检查面板更新的 unix 秒（0 = 没查过）。只有「查过且成功 / 无需更新」才写。
+    #[serde(default, rename = "panelUpdateCheckedAt")]
+    panel_update_checked_at: u64,
+    /// 面板自动更新总闸（**默认开**）。只由前端开关经 `am_ui_prefs_set` 写。
+    #[serde(default = "default_true", rename = "pluginCenterAutoUpdate")]
+    plugin_center_auto_update: bool,
+    /// 首次导览看过了没有（面板 origin 每次都变，localStorage 等于没有 → 只能存这儿）。
+    #[serde(default, rename = "workshopTourDone")]
+    workshop_tour_done: bool,
+}
+
+/// 插件运行时手动路径（`ui-prefs.json` 的 `pluginRuntime`）。
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct PluginRuntimePrefs {
+    #[serde(default)]
+    python: Option<String>,
+    #[serde(default)]
+    node: Option<String>,
+}
+
+/// 插件 id 列表的**宽容**反序列化：不是数组、夹了非字符串、前后空白、重复项——
+/// 一律收敛掉，不因为手改坏一个键就让整份偏好回默认（那会把「关闭到托盘」也一起丢）。
+fn de_plugin_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    let mut out: Vec<String> = Vec::new();
+    if let Some(arr) = v.as_ref().and_then(|x| x.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                out.push(s.to_string());
+            }
+        }
+    }
+    Ok(normalize_plugin_ids(out))
+}
+
+/// 清洗插件 id 列表：去首尾空白、去空串、去重保序。
+fn normalize_plugin_ids(list: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in list {
+        let id = item.trim().to_string();
+        if id.is_empty() || out.iter().any(|x| x == &id) {
+            continue;
+        }
+        out.push(id);
+    }
+    out
+}
+
+/// `pluginRuntime` 的宽容反序列化：只认 `{python?: string, node?: string}`，
+/// 别的东西（`null` / 字符串 / 数组）当没写 —— 与 `de_plugin_ids` 同一条理由。
+fn de_plugin_runtime<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<PluginRuntimePrefs, D::Error> {
+    fn one(v: Option<&serde_json::Value>, key: &str) -> Option<String> {
+        v.and_then(|x| x.get(key))
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(PluginRuntimePrefs {
+        python: one(v.as_ref(), "python"),
+        node: one(v.as_ref(), "node"),
+    })
 }
 
 /// 贴图尺寸的**产品默认值**：原尺寸（owner 2026-12-11）。
 fn default_peek_size() -> String {
     "original".to_string()
+}
+
+/// 布尔默认值 true（`pluginCenterAutoUpdate`：面板自动更新默认开）。
+fn default_true() -> bool {
+    true
+}
+
+/// `Option<String>` 的**宽容**反序列化（AM-0042）：`null` / 数字 / 带空白一律收敛成
+/// `Option<String>`，绝不让一个手改坏的值把整份偏好拖回默认（见 `de_peek_size`）。
+fn de_opt_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.as_ref()
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+/// 落盘前的统一归一：去首尾空白、空串当 `None`（与 `de_opt_string` 同口径）。
+fn normalize_opt_trimmed(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// 撤销步数的产品默认值：10（owner 2026-12-17；可改 1–100）。
@@ -8217,12 +8422,16 @@ impl Default for UiPrefs {
             shadow_color: None,
             peek_size: default_peek_size(),
             undo_steps: default_undo_steps(),
+            plugins_enabled: Vec::new(),
+            plugin_runtime: PluginRuntimePrefs::default(),
+            /* AM-0042 插件中心面板：注意 `plugin_center_auto_update` 默认 **true** */
+            workshop_installed: false,
+            workshop_panel_version: None,
+            panel_update_checked_at: 0,
+            plugin_center_auto_update: true,
+            workshop_tour_done: false,
         }
     }
-}
-
-fn ui_prefs_path(app: &AppHandle) -> PathBuf {
-    data_dir_of(app).join("ui-prefs.json")
 }
 
 /// 从已知数据目录直接读（启动页要在 `manage(AppState)` 之前决定建不建，
@@ -8243,25 +8452,240 @@ fn am_ui_prefs_get(app: AppHandle) -> UiPrefs {
     read_ui_prefs(&app)
 }
 
-#[tauri::command]
-fn am_ui_prefs_set(app: AppHandle, mut prefs: UiPrefs) -> Result<(), String> {
-    /* 前端只给白名单色（主题紫 / 黑 / 白 / 灰），这里再挡一道：
-       脏值一律当「跟随主题」，绝不把任意字符串拼进 CSS。 */
-    prefs.shadow_color = normalize_shadow_hex(prefs.shadow_color.as_deref());
-    /* 贴图尺寸同样只留白名单值：`"fixed"` 或者 `"original"`，别把脏字符串写进存档 */
-    prefs.peek_size = normalize_peek_size(&prefs.peek_size).to_string();
-    /* AM-0023：撤销步数夹逼 1..=100（旧前端没带这个字段时 serde default 给 10） */
-    prefs.undo_steps = clamp_undo_steps(prefs.undo_steps);
-    let p = ui_prefs_path(&app);
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
+/// `ui-prefs.json` 的**唯一**写入口（全仓只有这一把锁、这一个写函数）。
+///
+/// 为什么不是「每个调用方各自读再各自写」：`am_ui_prefs_set` 与插件的
+/// `pluginsEnabled` 会互相读改写，两个并发写者各拿一份旧快照就会把对方刚写的键冲掉。
+/// 闭包返回 `Err` 时**不落盘**（磁盘保持原样）—— 绝不把「读不懂 / 值不对」当「恢复默认」写回去。
+fn update_ui_prefs(
+    dir: &Path,
+    f: impl FnOnce(&mut UiPrefs) -> Result<(), String>,
+) -> Result<UiPrefs, String> {
+    static PREFS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = PREFS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cur = read_ui_prefs_at(dir);
+    f(&mut cur)?;
+    // 无论谁改的，落盘前都过一遍白名单归一（脏值不进存档）
+    cur.shadow_color = normalize_shadow_hex(cur.shadow_color.as_deref());
+    cur.peek_size = normalize_peek_size(&cur.peek_size).to_string();
+    cur.undo_steps = clamp_undo_steps(cur.undo_steps);
+    cur.plugins_enabled = normalize_plugin_ids(std::mem::take(&mut cur.plugins_enabled));
+    cur.workshop_panel_version = normalize_opt_trimmed(cur.workshop_panel_version);
+    write_ui_prefs_at(dir, &cur)?;
+    Ok(cur)
+}
+
+fn write_ui_prefs_at(dir: &Path, prefs: &UiPrefs) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(dir);
+    let body = serde_json::to_string_pretty(prefs).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("ui-prefs.json"), body).map_err(|e| format!("写界面偏好失败：{e}"))
+}
+
+/// 把前端回写的「补丁」逐键套到当前偏好上：**只动请求里真的带了的键**。
+///
+/// 为什么不是整包覆盖：前端只回写它管的那几项，而 `ui-prefs.json` 里还住着
+/// `undoSteps`、`pluginsEnabled`、`pluginRuntime` —— 整包反序列化会把「没带的键」
+/// 当默认值写回去，等于开一次设置就把插件开关清空、把撤销步数重置成 10
+/// （AM-0039 之前就是这个行为）。未知键直接忽略（前后端版本错开时不至于整个回写失败）。
+fn apply_ui_prefs_patch(
+    cur: &mut UiPrefs,
+    patch: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    fn bad(key: &str, e: impl std::fmt::Display) -> String {
+        format!("界面偏好里的 {key} 值不对（磁盘保持原样）：{e}")
     }
-    let body = serde_json::to_string_pretty(&prefs).map_err(|e| e.to_string())?;
-    std::fs::write(&p, body).map_err(|e| format!("写界面偏好失败：{e}"))?;
+    for (k, v) in patch {
+        match k.as_str() {
+            "closeToTray" => {
+                cur.close_to_tray = serde_json::from_value(v.clone()).map_err(|e| bad(k, e))?
+            }
+            "startMinimized" => {
+                cur.start_minimized = serde_json::from_value(v.clone()).map_err(|e| bad(k, e))?
+            }
+            "uiScale" => {
+                cur.ui_scale = serde_json::from_value(v.clone()).map_err(|e| bad(k, e))?
+            }
+            "trashRetentionDays" => {
+                cur.trash_retention_days =
+                    serde_json::from_value(v.clone()).map_err(|e| bad(k, e))?
+            }
+            "shadowColor" => {
+                cur.shadow_color = serde_json::from_value(v.clone()).map_err(|e| bad(k, e))?
+            }
+            "peekSize" => {
+                cur.peek_size = serde_json::from_value(v.clone()).map_err(|e| bad(k, e))?
+            }
+            "undoSteps" => {
+                cur.undo_steps = serde_json::from_value(v.clone()).map_err(|e| bad(k, e))?
+            }
+            /* 插件开关：正常情况下只有 `am_plugin_set_enabled` 写它；前端带上了也照收 */
+            "pluginsEnabled" => {
+                cur.plugins_enabled = if v.is_null() {
+                    Vec::new()
+                } else {
+                    serde_json::from_value(v.clone()).map_err(|e| bad(k, e))?
+                };
+            }
+            /* 运行时手动路径：M1 设置页还没有输入框（M5 才做 UI），命令面先收着 */
+            "pluginRuntime" => {
+                cur.plugin_runtime = if v.is_null() {
+                    PluginRuntimePrefs::default()
+                } else {
+                    serde_json::from_value(v.clone()).map_err(|e| bad(k, e))?
+                };
+            }
+            /* ---- AM-0042 插件中心面板（M3）：5 个新键 ----
+               前 4 个正常只由 `workshop.rs` 写，`pluginCenterAutoUpdate` 由前端开关写；
+               前端带上了也照收（逐键补丁语义：没带的键一律保留）。 */
+            "workshopInstalled" => {
+                cur.workshop_installed = serde_json::from_value(v.clone()).map_err(|e| bad(k, e))?
+            }
+            "workshopPanelVersion" => {
+                cur.workshop_panel_version = if v.is_null() {
+                    None
+                } else {
+                    Some(serde_json::from_value::<String>(v.clone()).map_err(|e| bad(k, e))?)
+                };
+            }
+            "panelUpdateCheckedAt" => {
+                cur.panel_update_checked_at =
+                    serde_json::from_value(v.clone()).map_err(|e| bad(k, e))?
+            }
+            "pluginCenterAutoUpdate" => {
+                cur.plugin_center_auto_update =
+                    serde_json::from_value(v.clone()).map_err(|e| bad(k, e))?
+            }
+            "workshopTourDone" => {
+                cur.workshop_tour_done = serde_json::from_value(v.clone()).map_err(|e| bad(k, e))?
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn am_ui_prefs_set(app: AppHandle, prefs: serde_json::Value) -> Result<(), String> {
+    let dir = data_dir_of(&app);
+    let Some(patch) = prefs.as_object() else {
+        return Err("界面偏好格式不对：应该是一个 JSON 对象".into());
+    };
+    let saved = update_ui_prefs(&dir, |cur| apply_ui_prefs_patch(cur, patch))?;
     /* 贴图 / 灵感板是独立 webview，主窗改完颜色它们要立刻跟着变。
        `emit` 本来就是广播（见 WORKLOG #91），这里正好要发给所有窗口。 */
-    let _ = app.emit("shadow-color://changed", prefs.shadow_color);
+    let _ = app.emit("shadow-color://changed", saved.shadow_color);
     Ok(())
+}
+
+/* ---------------- 插件系统（AM-0039 · M1） ----------------
+   全是薄壳：校验/转换参数 → 调 `plugins::*` → 广播事件。算法一条都不在这里。
+   命令只准主窗调（已登记 `ipc_guard.rs` 的 MAIN_ONLY）；插件自己跑在独立进程里，
+   拿不到 IPC。 */
+
+/// 插件清单（扫 `<data_dir>/plugins`；坏 manifest 跳过并记日志）。
+#[tauri::command]
+fn am_plugins_list() -> Vec<plugins::PluginInfo> {
+    plugins::list()
+}
+
+/// 打开 / 关掉一个插件：起停进程 + 落盘 `pluginsEnabled` + 广播 `plugins:changed`。
+#[tauri::command]
+fn am_plugin_set_enabled(app: AppHandle, id: String, on: bool) -> Result<plugins::PluginInfo, String> {
+    let info = plugins::set_enabled(&id, on)?;
+    let _ = app.emit("plugins:changed", serde_json::Value::Null);
+    Ok(info)
+}
+
+/// 选一个插件 zip（原生文件框）。`None` = 用户取消了（不是错误）。
+#[tauri::command]
+fn am_plugin_pick_zip() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("选择插件包（.zip）")
+        .add_filter("插件包", &["zip"])
+        .pick_file()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+/// 从 zip 装插件（同 id 原地覆盖、数据文件保留；装完若是运行中就重启它）。
+#[tauri::command]
+fn am_plugin_install_zip(app: AppHandle, path: String) -> Result<plugins::PluginInfo, String> {
+    let info = plugins::install_zip(&PathBuf::from(path))?;
+    let _ = app.emit("plugins:changed", serde_json::Value::Null);
+    Ok(info)
+}
+
+/// 打开 `<data_dir>/plugins`（还没建就先建）。
+#[tauri::command]
+fn am_plugin_open_dir(app: AppHandle) -> Result<(), String> {
+    plugins::open_dir(&app)
+}
+
+/// 在资源管理器里定位某个插件的目录。
+#[tauri::command]
+fn am_plugin_open_one_dir(app: AppHandle, id: String) -> Result<(), String> {
+    plugins::open_one_dir(&app, &id)
+}
+
+/// 往插件 stdin 写一行 `invoke`（素材右键 / 插件行右键 / 设置齿轮都走这一条）。
+#[tauri::command]
+fn am_plugin_invoke(id: String, hook: String, payload: serde_json::Value) -> Result<(), String> {
+    plugins::invoke(&id, &hook, payload)
+}
+
+/// 用系统默认程序打开 `<data_dir>/plugin.log`（还没有日志就如实报错）。
+#[tauri::command]
+fn am_plugin_open_log(app: AppHandle, id: String) -> Result<(), String> {
+    plugins::open_log(&app, &id)
+}
+
+/* ---------------- 插件中心面板（AM-0042 · M3） ----------------
+   薄壳：校验 / 转换参数 → 调 `workshop::*` → 回结果。算法一条都不在这里。
+   命令只准主窗调（已登记 `ipc_guard.rs` 的 MAIN_ONLY）；面板页（`plugin-workshop-panel`）
+   一条都调不到 —— 它跟主程序只通过「回环 HTTP + x-workshop-key」说话。
+   `download` / `autoupdate` **必须 async**：同步命令跑在主线程，阻塞下载会把界面冻住。 */
+
+/// 面板是否已安装（**双信号**：prefs 标记 且 `<data>/workshop/workshop.html` 真在）。
+/// 同步、只读：不联网、不写盘。
+#[tauri::command]
+fn am_workshop_panel_status(app: AppHandle) -> workshop::PanelStatus {
+    workshop::panel_status_for(&data_dir_of(&app))
+}
+
+/// 下载并安装插件中心面板（取 meta → 下载 → 校验 → 解包换装 → 写 prefs）。
+#[tauri::command]
+async fn am_workshop_panel_download(app: AppHandle) -> Result<workshop::PanelStatus, String> {
+    let data = data_dir_of(&app);
+    let handle = app.clone();
+    let data_for_job = data.clone();
+    tauri::async_runtime::spawn_blocking(move || workshop::download_panel(&handle, &data_for_job))
+        .await
+        .map_err(|e| format!("下载面板的后台任务失败：{e}"))??;
+    Ok(workshop::panel_status_for(&data))
+}
+
+/// 卸载插件中心面板（关窗 → 作废会话 key → 删目录 → 清 prefs）。
+#[tauri::command]
+fn am_workshop_panel_uninstall(app: AppHandle) -> Result<workshop::PanelStatus, String> {
+    let data = data_dir_of(&app);
+    workshop::uninstall_panel(&app, &data)
+}
+
+/// 面板自动更新（4 道闸 + 互斥；**失败也走 `Ok`**，`error` 字段带原因，前端静默）。
+#[tauri::command]
+async fn am_workshop_panel_autoupdate(
+    app: AppHandle,
+) -> Result<workshop::PanelUpdateOutcome, String> {
+    let data = data_dir_of(&app);
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || workshop::panel_autoupdate(&handle, &data))
+        .await
+        .map_err(|e| format!("自动更新面板的后台任务失败：{e}"))?
+}
+
+/// 打开插件中心面板窗口（单例）。未装→「还没安装」；已装→起会话 + 后台线程 post 建窗。
+#[tauri::command]
+fn am_workshop_open_panel(app: AppHandle, lang: String) -> Result<(), String> {
+    workshop::open_panel(&app, &lang)
 }
 
 /* 界面缩放的自动档：工作区 / 设计尺寸，取不超过它的最大档。
@@ -12616,6 +13040,20 @@ fn main() {
             });
             app.manage(AppState(Mutex::new(st)));
 
+            /* ---- 插件运行时（AM-0039）----
+               ① 记下 AppHandle：插件的 stdout 读线程要靠它 emit / 建面板窗；
+               ② 后台恢复上次启用的插件 —— 起 Python 进程 / 探解释器都要时间，
+                  放主线程会把首屏拖慢（和下面「记住截图库」同一个理由）。 */
+            plugins::set_app(app.handle().clone());
+            {
+                /* 恢复上次启用的插件：等 800ms 让主窗先画出来（起 Python 进程要几十到几百毫秒，
+                   解释器探测还可能扫 PATH）；失败只进 plugin.log，不拦启动。 */
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(800));
+                    plugins::start_enabled();
+                });
+            }
+
             /* ---- 双击导入的三块地基（0.4.2） ----
                ① 文件关联：每次都对齐（覆盖安装后 exe 路径变了，靠它自动修好）；
                ② 单实例转发：首实例起线程等「再点一次图标 / 双击文件」的信号；
@@ -12852,6 +13290,21 @@ fn main() {
             am_open_recycle,
             am_trash_list,
             am_trash_media,
+            /* 插件系统 M1（AM-0039）。全部只准主窗调 —— 见 ipc_guard.rs 的 MAIN_ONLY */
+            am_plugins_list,
+            am_plugin_set_enabled,
+            am_plugin_pick_zip,
+            am_plugin_install_zip,
+            am_plugin_open_dir,
+            am_plugin_open_one_dir,
+            am_plugin_invoke,
+            am_plugin_open_log,
+            /* 插件中心面板 M3（AM-0042）。全部只准主窗调 —— 见 ipc_guard.rs 的 MAIN_ONLY */
+            am_workshop_panel_status,
+            am_workshop_panel_download,
+            am_workshop_panel_uninstall,
+            am_workshop_panel_autoupdate,
+            am_workshop_open_panel,
             /* 界面偏好 / 托盘 / 自启 / 缩放（0.3.30） */
             am_ui_prefs_get,
             am_ui_prefs_set,
@@ -12878,6 +13331,8 @@ fn main() {
             am_open_path,
             am_copy_files,
             am_key_recent,
+            /* AM-0038：主窗 Ctrl+C 被前端前置闸挡下时的留痕（只写 runtime.log） */
+            am_copy_trace,
             am_resize_save,
             am_exif,
             am_rename,
@@ -13061,6 +13516,13 @@ fn main() {
                     }
                     tauri::RunEvent::Exit => {
                         log_runtime(&dir, "exit");
+                        /* AM-0039：插件子进程在这里兜最后一道。`exit_app` 已经停过一遍
+                           （map 已空 → 这里是空转）；但 `am_relaunch`（app.restart）与
+                           其它直接走到 Exit 的路径**没经过** exit_app —— 不在这里停，
+                           插件会变成孤儿进程活过重启。`stop_all` 幂等。 */
+                        plugins::stop_all();
+                        // AM-0042：面板回环服务同样兜一道（`exit_app` 已停过则这里是空转）
+                        workshop::stop_panel_server();
                         /* 兜底（0.5.7）：走到这里说明事件循环已经认定该退了，
                            但 Tauri 的收尾（cleanup_before_exit + 退出）还会再做几件事。
                            实测有一条路会卡住 —— WebView2 的 msedgewebview2.exe 子进程
@@ -13272,6 +13734,123 @@ mod tests {
             "轮转后当前文件必须变小"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /* ---------------- AM-0038：贴图 / 主窗「复制原文件」的失败不许静默 ----------------
+
+       app 里没有前端测试运行时（只有 tsc + vite，没有 vitest），而这两条根因都在
+       前端与后端命令的**契约**上，所以按本文件既有口径（`include_str!` + 源码断言）
+       钉住判据。root cause 与证据见 `qa-081-out/am0038-report.md`。 */
+
+    /// 贴图窗「复制原图文件」只有**一个**入口（右键与 Ctrl+C 共用），成功失败都要有可见反馈。
+    ///
+    /// 钉三件事：① `peekCopyFile` 只许一个调用点（两处 = 右键与 Ctrl+C 各自漂移，
+    /// 0.8.3 之前正是两处各写一遍 `.catch(() => {})`）；② 成功要 flash；
+    /// ③ 失败要把后端原话 flash 出来，**绝不吞掉**。
+    #[test]
+    fn peek_copy_file_has_one_entry_and_never_swallows_errors() {
+        let src = include_str!("../../app/src/components/Peek.tsx");
+        assert_eq!(
+            src.matches("peekCopyFile").count(),
+            1,
+            "「复制原图文件」只许有一个调用点（右键菜单与 Ctrl+C 必须共用它）"
+        );
+        assert!(
+            !src.contains("source.peekCopyFile([cur.path]).catch(() => {})"),
+            "不许再把 reject 吞掉 —— 失败必须让用户看见"
+        );
+        let at = src
+            .find("const copyFile = useCallback(")
+            .expect("找不到 copyFile 入口（右键 / Ctrl+C 共用的那个）");
+        let tail = &src[at..];
+        let body = match tail.find("\n  }, [") {
+            Some(i) => &tail[..i],
+            None => tail,
+        };
+        assert!(
+            body.contains("flash(t(\"app.toast.copied_file\"))"),
+            "复制成功要有可见反馈：{body}"
+        );
+        assert!(body.contains(".catch("), "必须接住后端的错误：{body}");
+        assert!(
+            body.matches("flash(").count() >= 2,
+            "成功与失败各要一次 flash：{body}"
+        );
+        assert!(
+            src.contains("action: copyFile,"),
+            "右键菜单要指向同一个入口（别各写一遍）"
+        );
+        assert!(
+            src.contains("copyFile();"),
+            "Ctrl+C 要指向同一个入口（别各写一遍）"
+        );
+    }
+
+    /// 主窗 Ctrl+C 不许被「焦点落在一个**非文本** input 上」按死（AM-0038）。
+    ///
+    /// 真机取证（`E:/AssetManager/data/runtime.log`）：3 天里 15 条 `copy gate` 全是
+    /// 注入键（`last` 停在几十秒前的 Esc / Backspace / 空格 / V 上），真人那一次
+    /// `am_key_recent` **根本没被调到** —— 说明是前端前置闸挡死的，不是 keywatch 闸。
+    /// 代码里能指到的就是这一处：keydown 的输入框分支与 `textCopyContext()` 都只按
+    /// `tagName === "INPUT"` 判「这是文本框」，而顶栏缩略图尺寸是
+    /// `<input type="range">`（`Chrome.tsx`）：点过滑杆之后焦点留在它身上，
+    /// Ctrl+C 两条路都被判成「用户在复制文字」→ 静默 return。
+    #[test]
+    fn main_window_ctrl_c_is_not_killed_by_a_focused_slider() {
+        let src = include_str!("../../app/src/App.tsx");
+        assert!(
+            !src.contains("(tag === \"INPUT\" || tag === \"TEXTAREA\" || el.isContentEditable)"),
+            "textCopyContext 不许再按 tagName 一刀切（range / checkbox 也算文本框）"
+        );
+        assert!(
+            src.contains("if (isTextEntry(el)) {"),
+            "keydown 的输入框分支必须走 isTextEntry（只有文本控件才吃掉快捷键）"
+        );
+        assert!(
+            src.contains("if (!(e.ctrlKey || e.metaKey)) return;"),
+            "非文本控件只保留无修饰键（空格/方向键/回车），Ctrl 组合要放给全局"
+        );
+        let at = src
+            .find("const TEXT_INPUT_TYPES = new Set([")
+            .expect("找不到 TEXT_INPUT_TYPES");
+        let tail = &src[at..];
+        let block = &tail[..tail.find("]);").expect("TEXT_INPUT_TYPES 没收尾")];
+        assert!(block.contains("\"text\""), "text 必须是文本型：{block}");
+        for no in ["\"range\"", "\"checkbox\"", "\"radio\""] {
+            assert!(
+                !block.contains(no),
+                "{no} 不是文本框，不许进 TEXT_INPUT_TYPES"
+            );
+        }
+        assert!(
+            src.contains("source.copyTrace"),
+            "前端前置闸挡下 Ctrl+C 时必须留痕（否则日志里与「没按」长得一样）"
+        );
+    }
+
+    /// 两条「复制原文件」命令（主窗 `am_copy_files` / 贴图 `am_peek_copy_file`）
+    /// 成功与失败都要在 runtime.log 留一行（0.8.3 之前**什么都不写**）。
+    #[test]
+    fn copy_commands_log_their_outcome() {
+        let src = include_str!("main.rs");
+        for (name, ok, bad) in [
+            ("fn am_peek_copy_file(", "peek copy ok", "peek copy FAIL"),
+            (
+                "fn am_copy_files(",
+                "copy files ok",
+                "copy files FAIL clipboard",
+            ),
+        ] {
+            let at = src.find(name).unwrap_or_else(|| panic!("找不到 {name}"));
+            let tail = &src[at..];
+            let body = match tail.find("\n}") {
+                Some(i) => &tail[..i + 2],
+                None => tail,
+            };
+            assert!(body.contains("log_runtime_opt"), "{name} 必须留痕：{body}");
+            assert!(body.contains(ok), "{name} 成功也要留痕：{body}");
+            assert!(body.contains(bad), "{name} 失败要留痕：{body}");
+        }
     }
 
     /* ---------------- 板窗 LRU 上限（`BOARD_MAX_WINDOWS = 6`） ----------------
@@ -13747,5 +14326,123 @@ mod tests {
         // ④ 屏幕比窗口还小（极端）：至少左上角在屏内，不许出负坐标
         let (x, y, _, _) = super::peek_fit_in((-200.0, -300.0, 6000.0, 6000.0), screen);
         assert!(x >= 0.0 && y >= 0.0, "极端情形下左上角也要贴住屏幕，实际 {x},{y}");
+    }
+
+    /* ---------------- AM-0042：插件中心面板的 5 个 ui-prefs 键 ---------------- */
+
+    /// 坑 #191 的四条同步点全走一遍：struct 字段 / Default / 补丁分派 / 宽容反序列化。
+    ///
+    /// - 默认：`pluginCenterAutoUpdate` **必须 true**，其余 false / None / 0；
+    /// - 老 json 缺这 5 个键 → 不回默认、不崩，且自动更新仍是 true；
+    /// - 落盘 → 读回一致（`workshopPanelVersion` 落盘前 trim）；
+    /// - 逐键补丁只带 `pluginCenterAutoUpdate` 时**不许冲掉**另外 4 个键；
+    /// - 脏值（`workshopPanelVersion: 123`）不能让整份偏好回默认；
+    /// - 坏值补丁必须 Err 且**磁盘保持原样**。
+    #[test]
+    fn ui_prefs_workshop_keys_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "am0042-prefs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // ① 默认值
+        let d = super::UiPrefs::default();
+        assert!(d.plugin_center_auto_update, "面板自动更新默认必须开");
+        assert!(!d.workshop_installed);
+        assert_eq!(d.workshop_panel_version, None);
+        assert_eq!(d.panel_update_checked_at, 0);
+        assert!(!d.workshop_tour_done);
+
+        // ② 老 json 缺这 5 个键：别的键照读，自动更新仍是 true
+        let old: super::UiPrefs =
+            serde_json::from_str(r#"{"closeToTray":true,"undoSteps":20}"#).expect("老 json 必须能解析");
+        assert!(old.close_to_tray);
+        assert_eq!(old.undo_steps, 20);
+        assert!(old.plugin_center_auto_update, "缺键 → 默认 true（不是 false）");
+        assert!(!old.workshop_installed);
+
+        // ③ 写入 → 读回
+        super::update_ui_prefs(&dir, |p| {
+            p.workshop_installed = true;
+            p.workshop_panel_version = Some(" 1.0.0 ".to_string());
+            p.panel_update_checked_at = 1234;
+            p.plugin_center_auto_update = false;
+            p.workshop_tour_done = true;
+            Ok(())
+        })
+        .unwrap();
+        let got = super::read_ui_prefs_at(&dir);
+        assert!(got.workshop_installed);
+        assert_eq!(got.workshop_panel_version.as_deref(), Some("1.0.0"), "落盘前归一 trim");
+        assert_eq!(got.panel_update_checked_at, 1234);
+        assert!(!got.plugin_center_auto_update);
+        assert!(got.workshop_tour_done);
+
+        // json 键名与前端约定一致（camelCase）
+        let text = std::fs::read_to_string(dir.join("ui-prefs.json")).unwrap();
+        for key in [
+            "workshopInstalled",
+            "workshopPanelVersion",
+            "panelUpdateCheckedAt",
+            "pluginCenterAutoUpdate",
+            "workshopTourDone",
+        ] {
+            assert!(text.contains(key), "落盘 json 缺键 {key}：{text}");
+        }
+
+        // ④ 逐键补丁：只带 pluginCenterAutoUpdate → 另外 4 个键必须原样保留
+        let patch: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"pluginCenterAutoUpdate":true}"#).unwrap();
+        super::update_ui_prefs(&dir, |cur| super::apply_ui_prefs_patch(cur, &patch)).unwrap();
+        let got2 = super::read_ui_prefs_at(&dir);
+        assert!(got2.plugin_center_auto_update, "补丁要生效");
+        assert!(got2.workshop_installed, "逐键补丁不能冲掉 workshopInstalled");
+        assert_eq!(
+            got2.workshop_panel_version.as_deref(),
+            Some("1.0.0"),
+            "逐键补丁不能冲掉 workshopPanelVersion"
+        );
+        assert_eq!(got2.panel_update_checked_at, 1234);
+        assert!(got2.workshop_tour_done);
+
+        // 补丁里显式 null → 置 None（面板卸载走的就是这条路）
+        let null_patch: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"workshopPanelVersion":null,"workshopInstalled":false}"#)
+                .unwrap();
+        super::update_ui_prefs(&dir, |cur| {
+            super::apply_ui_prefs_patch(cur, &null_patch)
+        })
+        .unwrap();
+        let got3 = super::read_ui_prefs_at(&dir);
+        assert_eq!(got3.workshop_panel_version, None);
+        assert!(!got3.workshop_installed);
+
+        // ⑤ 坏值补丁 → Err 且磁盘不动
+        let before = std::fs::read_to_string(dir.join("ui-prefs.json")).unwrap();
+        let bad_patch: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"workshopInstalled":"yes"}"#).unwrap();
+        assert!(super::update_ui_prefs(&dir, |cur| super::apply_ui_prefs_patch(cur, &bad_patch)).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ui-prefs.json")).unwrap(),
+            before,
+            "坏值不许落盘（磁盘保持原样）"
+        );
+
+        // ⑥ 宽容反序列化：数字 / 数组填进 workshopPanelVersion 不能让整份偏好回默认
+        let dirty: super::UiPrefs =
+            serde_json::from_str(r#"{"workshopPanelVersion":123,"closeToTray":true}"#)
+                .expect("脏值也不能整份失败");
+        assert_eq!(dirty.workshop_panel_version, None);
+        assert!(dirty.close_to_tray, "一个脏键不许把别的键也拖回默认");
+        let blank: super::UiPrefs =
+            serde_json::from_str(r#"{"workshopPanelVersion":"   "}"#).expect("空白也照收");
+        assert_eq!(blank.workshop_panel_version, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2313,6 +2313,126 @@
   font-weight: 500;
 }
 
+/* ── 插件卡片（设置 → 插件 · AM-0039）
+   只用 tokens.css 的变量：卡片 --r-8 / 控件 --ctl-radius / 运行点 --accent /
+   错误 --danger；不新增裸色值、不新增表外圆角。行本体复用 `.set-row`
+   （发丝线由 `.set-row + .set-row` 给，所以 `plugin-rows` 里的行必须是兄弟）。 */
+.plugin-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px 10px;
+}
+.plugin-trust {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: var(--fs-11);
+  line-height: 1.5;
+  color: var(--text-3);
+}
+.plugin-trust svg {
+  flex: none;
+  margin-top: 2px;
+}
+.plugin-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.plugin-count {
+  margin-right: auto;
+  font-size: var(--fs-11);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.plugin-empty {
+  margin: 0;
+  padding: 2px 14px 14px;
+}
+.plugin-row {
+  align-items: flex-start;
+}
+.plugin-row > .switch {
+  margin-top: 1px;
+}
+.plugin-name {
+  gap: 8px;
+  min-width: 0;
+}
+.plugin-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-14);
+  font-weight: 500;
+  color: var(--text-1);
+}
+.plugin-ver {
+  flex: none;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--fs-9);
+  color: var(--text-3);
+}
+.plugin-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--ui-line);
+  background: var(--e1);
+  font-size: var(--fs-9);
+  font-weight: 500;
+  line-height: 1;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+/* 缺运行时才用 --danger（错误色只给错误；正常徽标走 --text-2） */
+.plugin-badge.warn {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+/* 运行点：照 `.set-nav-dot` 的光晕（深色下 6px 纯点几乎看不见） */
+.plugin-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-glow-soft);
+}
+.plugin-err {
+  margin-top: 3px;
+  font-size: var(--fs-10);
+  line-height: 1.5;
+  color: var(--danger);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.plugin-err-sub {
+  margin-top: 2px;
+  font-size: var(--fs-10);
+  line-height: 1.5;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.plugin-icon-btn {
+  width: var(--ctl-h);
+  padding: 0;
+  justify-content: center;
+}
+/* 给 `disabled` 的齿轮当悬停锚点（disabled 的按钮本身不派发鼠标事件） */
+.plugin-ctl-wrap {
+  display: inline-flex;
+}
+
 /* 整块内容（数据文件夹卡片）：不套「左标签右控件」，自己带标题。
    分界由 `.set-row + .set-row` 统一给，这里只管内距 —— 以前自己再画一条
    上边线，非首行就会和兄弟规则叠成双线。 */

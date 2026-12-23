@@ -25,7 +25,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
-const UA: &str = concat!(
+/// UA 唯一出处：本文件的检查更新 / 下载安装包与 `workshop.rs` 的面板下载共用
+/// （别在调用方另起一份 reqwest 自带 UA —— 那等于把「我们是谁」拆成两份）。
+pub(crate) const UA: &str = concat!(
     "AssetManager/",
     env!("CARGO_PKG_VERSION"),
     " (+https://github.com/706972745/AssetManager)"

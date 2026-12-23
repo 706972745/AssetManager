@@ -1,0 +1,1000 @@
+/*
+ * 插件中心面板样式（**独立产物，自带 CSS**，AM-0042 · M3）。
+ *
+ * 面板不加载主包的 `tokens.css` / `app.css`（它可能被单独更新，样式必须跟着面板走），
+ * 但**数值必须与主包逐条相同**（design §6.8）：否则同一个软件里「主窗口一个样、
+ * 插件中心另一个样」。
+ *
+ * 纪律（硬约束，改之前先看 design §6.8 与 AC-42-29）：
+ * - 裸 hex **只能**出现在下面两个 token 块里；其余选择器一律 `var(--ws-*)`
+ *   （或 `color-mix(in srgb, var(--ws-*) …)` / `transparent`）；
+ * - 圆角只有 6 档：`--ws-r-2 / -4 / -8 / -12 / --ws-pill / --ws-ctl-r` ——
+ *   **不引表外圆角**（3px / 5px / 10px 一个都不许有）；
+ * - 不引绿、不引蓝（主包那套蓝色的旧值一个都不许出现）：「官方 / 已安装 / 可更新」
+ *   全部走紫系（`--ws-accent` / `--ws-accent-soft`）；
+ * - 错误只用 `--ws-danger`；
+ * - `--ws-fs-11` 是 **12px**（照主包 `--fs-11` 的命名陷阱，别按名字猜像素）；
+ * - 不写标准滚动条属性（Chromium 里一写就会把 `::-webkit-scrollbar` 系列整体禁用）；
+ * - `prefers-reduced-motion: reduce` 把所有 `--ws-t-*` 压到 `1ms`。
+ */
+
+/* ═══ 令牌 · 深（默认；面板没拿到 ?theme 时就是这一套）══════════════════ */
+:root {
+  color-scheme: dark;
+
+  /* 字阶（`--ws-fs-11` = 12px，别按名字猜） */
+  --ws-fs-9: 9px;
+  --ws-fs-10: 10px;
+  --ws-fs-11: 12px;
+  --ws-fs-13: 13px;
+  --ws-fs-14: 14px;
+  --ws-fs-16: 16px;
+
+  /* 纸墨平色（= 主包 --canvas / --ui-panel / --e1..--e4 / --ui-line / --text-1..3） */
+  --ws-bg: #111110;
+  --ws-panel: #171715;
+  --ws-e1: #1a1a18;
+  --ws-e2: #1f1f1d;
+  --ws-e3: #242422;
+  --ws-e4: #2a2a28;
+  --ws-line: #2a2a27;
+  --ws-text: #f2f2ef;
+  --ws-text-2: #9a9a94;
+  --ws-text-3: #666660;
+
+  /* 强调色（= --accent-a / --accent-b / --accent-soft）；压在强调底上的字 */
+  --ws-accent: #A78BFA;
+  --ws-accent-b: #8B5CF6;
+  --ws-accent-soft: rgba(167, 139, 250, 0.14);
+  --ws-on-accent: #ffffff;
+
+  /* 语义 */
+  --ws-danger: #e05a4a;
+  --ws-scrim: rgba(0, 0, 0, 0.6);
+  --ws-skeleton: rgba(242, 242, 239, 0.05);
+
+  /* 阴影三级（detail 弹层用三层叠） */
+  --ws-shadow-ground: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --ws-shadow-mass: 0 4px 12px rgba(0, 0, 0, 0.3);
+  --ws-shadow-ambient: 0 12px 32px rgba(0, 0, 0, 0.34);
+
+  /* 圆角（6 档，表外圆角一律不许） */
+  --ws-r-2: 2px;
+  --ws-r-4: 4px;
+  --ws-r-8: 8px;
+  --ws-r-12: 12px;
+  --ws-pill: 999px;
+  --ws-ctl-r: 6px;
+
+  /* 动效（与主包 --t-micro / -quick / -state 逐条相同） */
+  --ws-t-micro: 100ms;
+  --ws-t-quick: 180ms;
+  --ws-t-state: 260ms;
+  --ws-ease-std: cubic-bezier(0.4, 0, 0.2, 1);
+  --ws-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ws-ease-in: cubic-bezier(0.4, 0, 1, 1);
+
+  /* 字体（= 主包 --font-ui / --font-mono） */
+  --ws-font-ui: "Inter Variable", "Inter", system-ui, "Segoe UI", "Microsoft YaHei",
+    "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC",
+    "Source Han Sans SC", "WenQuanYi Micro Hei", sans-serif;
+  --ws-font-mono: "JetBrains Mono Variable", "JetBrains Mono", monospace;
+}
+
+/* ═══ 令牌 · 浅（`?theme=light` → `html[data-theme="light"]`）═════════════ */
+html[data-theme="light"] {
+  color-scheme: light;
+
+  --ws-bg: #fafaf8;
+  --ws-panel: #ffffff;
+  --ws-e1: #f2f2ee;
+  --ws-e2: #eaeae5;
+  --ws-e3: #ffffff;
+  --ws-e4: #f7f7f3;
+  --ws-line: #e2e2dd;
+  --ws-text: #141412;
+  --ws-text-2: #6b6b66;
+  --ws-text-3: #9b9b95;
+
+  --ws-accent: #6C3FD1;
+  --ws-accent-b: #4C2A9E;
+  --ws-accent-soft: rgba(108, 63, 209, 0.12);
+  --ws-on-accent: #ffffff;
+
+  --ws-danger: #c0392b;
+  --ws-scrim: rgba(20, 20, 18, 0.24);
+  --ws-skeleton: rgba(20, 20, 18, 0.04);
+
+  --ws-shadow-ground: 0 1px 2px rgba(20, 20, 18, 0.06);
+  --ws-shadow-mass: 0 4px 12px rgba(20, 20, 18, 0.08);
+  --ws-shadow-ambient: 0 12px 32px rgba(20, 20, 18, 0.1);
+}
+
+/* ═══ 基础 ══════════════════════════════════════════════════════════════ */
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--ws-bg);
+  color: var(--ws-text);
+  font-family: var(--ws-font-ui);
+  font-size: var(--ws-fs-13);
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font-family: inherit;
+}
+
+.ws-view {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 18px 20px;
+  gap: 12px;
+  overflow: hidden;
+}
+
+/* ═══ 页头 ══════════════════════════════════════════════════════════════ */
+.ws-head {
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--ws-line);
+}
+
+.ws-head-icon {
+  color: var(--ws-accent);
+  flex: none;
+}
+
+.ws-head-title {
+  margin: 0;
+  font-size: var(--ws-fs-13);
+  font-weight: 600;
+  color: var(--ws-text);
+  letter-spacing: 0.01em;
+}
+
+.ws-spacer {
+  flex: 1;
+}
+
+/* 顶栏图标按钮（重看导览）：只要图标、不要方框 */
+.ws-head-help {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  color: var(--ws-text-3);
+  background: none;
+  border: none;
+  border-radius: var(--ws-ctl-r);
+  cursor: pointer;
+  transition:
+    color var(--ws-t-micro) var(--ws-ease-std),
+    background-color var(--ws-t-micro) var(--ws-ease-std);
+}
+
+.ws-head-help:hover {
+  color: var(--ws-text);
+  background: color-mix(in srgb, var(--ws-text) 9%, transparent);
+}
+
+/* ═══ 工具条：搜索 + 筛选 chips ════════════════════════════════════════ */
+.ws-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.ws-search {
+  position: relative;
+  flex: 1 1 220px;
+  min-width: 180px;
+  display: flex;
+  align-items: center;
+}
+
+.ws-search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--ws-text-3);
+  pointer-events: none;
+}
+
+.ws-search-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 30px;
+  font-size: var(--ws-fs-13);
+  font-family: inherit;
+  color: var(--ws-text);
+  background: var(--ws-e1);
+  border: 1px solid var(--ws-line);
+  border-radius: var(--ws-ctl-r);
+  outline: none;
+}
+
+.ws-search-input:focus {
+  border-color: var(--ws-accent);
+  background: var(--ws-accent-soft);
+}
+
+.ws-clear {
+  position: absolute;
+  right: 6px;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ws-text-3);
+  background: transparent;
+  border: none;
+  border-radius: var(--ws-ctl-r);
+  cursor: pointer;
+}
+
+.ws-clear:hover {
+  color: var(--ws-text);
+  background: color-mix(in srgb, var(--ws-text) 9%, transparent);
+}
+
+/* 详情弹层 / 导览里的关闭按钮：**不能**吃 `.ws-clear` 的 `position: absolute`
+   （那是给搜索框里的 × 用的，放进弹层会按视口定位飞到窗口右缘） */
+.ws-detail-close {
+  position: static;
+  flex: none;
+  width: 26px;
+  height: 26px;
+}
+
+.ws-chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 筛选 chip：高 28、**矩形**（圆角走 --ws-ctl-r = 6px，不是胶囊） */
+.ws-chip {
+  height: 28px;
+  padding: 0 10px;
+  font-size: var(--ws-fs-11);
+  font-weight: 500;
+  color: var(--ws-text-2);
+  background: var(--ws-e1);
+  border: 1px solid var(--ws-line);
+  border-radius: var(--ws-ctl-r);
+  cursor: pointer;
+  transition:
+    background var(--ws-t-micro) var(--ws-ease-std),
+    color var(--ws-t-micro) var(--ws-ease-std),
+    border-color var(--ws-t-micro) var(--ws-ease-std);
+}
+
+.ws-chip:hover {
+  color: var(--ws-text);
+  background: var(--ws-panel);
+}
+
+.ws-chip-on,
+.ws-chip-on:hover {
+  color: var(--ws-on-accent);
+  background: var(--ws-accent);
+  border-color: transparent;
+}
+
+.ws-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--ws-fs-11);
+  color: var(--ws-text-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.ws-toggle input {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--ws-accent);
+}
+
+/* ═══ 信息行 ════════════════════════════════════════════════════════════ */
+.ws-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: var(--ws-fs-11);
+  color: var(--ws-text-3);
+}
+
+.ws-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.ws-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  font-size: var(--ws-fs-11);
+  color: var(--ws-text-2);
+  background: var(--ws-e1);
+  border: 1px solid var(--ws-line);
+  border-radius: var(--ws-ctl-r);
+  cursor: pointer;
+}
+
+.ws-refresh:hover {
+  color: var(--ws-text);
+}
+
+.ws-refresh:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.ws-notice {
+  color: var(--ws-text-2);
+  overflow-wrap: anywhere;
+}
+
+/* ═══ 社区提示横幅 ══════════════════════════════════════════════════════ */
+.ws-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 12px;
+  background: var(--ws-accent-soft);
+  border: 1px solid color-mix(in srgb, var(--ws-accent) 30%, transparent);
+  border-radius: var(--ws-ctl-r);
+}
+
+.ws-banner-text {
+  flex: 1;
+  font-size: var(--ws-fs-11);
+  line-height: 16px;
+  color: var(--ws-text-2);
+}
+
+.ws-banner-close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ws-text-3);
+  background: transparent;
+  border: none;
+  border-radius: var(--ws-ctl-r);
+  cursor: pointer;
+}
+
+.ws-banner-close:hover {
+  color: var(--ws-text);
+}
+
+/* ═══ 卡片网格 ═════════════════════════════════════════════════════════ */
+.ws-grid {
+  flex: 1;
+  /* flex 子项的 min-height 默认 auto：不给 0，网格会被内容撑高再被 .ws-view 裁掉
+     —— 表现就是「插件一多，后面的看不到也滚不动」 */
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-auto-rows: max-content;
+  gap: 12px;
+  align-content: start;
+  padding-bottom: 20px;
+}
+
+.ws-card {
+  padding: 12px 13px;
+  background: var(--ws-panel);
+  border: 1px solid var(--ws-line);
+  /* 卡片圆角 8（表内：--r-8），不是 0 也不是 12 */
+  border-radius: var(--ws-r-8);
+  cursor: pointer;
+  transition:
+    border-color var(--ws-t-micro) var(--ws-ease-std),
+    background var(--ws-t-micro) var(--ws-ease-std);
+}
+
+.ws-card:hover {
+  border-color: color-mix(in srgb, var(--ws-accent) 45%, transparent);
+}
+
+.ws-card:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ws-accent) 70%, transparent);
+  outline-offset: 2px;
+}
+
+.ws-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ws-card-name {
+  font-size: var(--ws-fs-13);
+  font-weight: 600;
+  color: var(--ws-text);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 作者徽标（社区件） */
+.ws-author {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  max-width: 120px;
+  height: 18px;
+  padding: 0 7px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--ws-fs-9);
+  font-weight: 500;
+  line-height: 1;
+  border-radius: var(--ws-pill);
+  color: var(--ws-text-2);
+  background: var(--ws-e2);
+  border: 1px solid var(--ws-line);
+}
+
+/* 「官方」徽标：pill 999 + 实底强调色 + 压在强调底上的字 */
+.ws-author-official {
+  color: var(--ws-on-accent);
+  background: var(--ws-accent);
+  border-color: transparent;
+}
+
+/* 「已安装 / 可更新」徽标：**紫系**（底 --ws-accent-soft，边 32% 紫，字 --ws-accent）
+   —— 不引绿、不引蓝（design §6.8） */
+.ws-installed {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  font-size: var(--ws-fs-9);
+  font-weight: 500;
+  line-height: 1;
+  border-radius: var(--ws-pill);
+  color: var(--ws-accent);
+  background: var(--ws-accent-soft);
+  border: 1px solid color-mix(in srgb, var(--ws-accent) 32%, transparent);
+}
+
+.ws-installed-update {
+  color: var(--ws-accent);
+  background: var(--ws-accent-soft);
+  border-color: color-mix(in srgb, var(--ws-accent) 46%, transparent);
+}
+
+.ws-card-brief {
+  margin: 6px 0 0;
+  font-size: var(--ws-fs-11);
+  line-height: 15px;
+  color: var(--ws-text-2);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.ws-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  font-size: var(--ws-fs-10);
+  color: var(--ws-text-3);
+}
+
+.ws-runtime-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  font-family: var(--ws-font-mono);
+  font-size: var(--ws-fs-9);
+  line-height: 1;
+  border-radius: var(--ws-r-4);
+  color: var(--ws-text-2);
+  border: 1px solid var(--ws-line);
+  background: var(--ws-e1);
+}
+
+/* 卡片底部的「更新」小按钮（点它必须拦住冒泡，卡片本身是「点开详情」） */
+.ws-card-update {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  margin-left: auto;
+  padding: 0 8px;
+  font-size: var(--ws-fs-10);
+  font-weight: 500;
+  color: var(--ws-accent);
+  background: var(--ws-accent-soft);
+  border: 1px solid color-mix(in srgb, var(--ws-accent) 38%, transparent);
+  border-radius: var(--ws-ctl-r);
+  cursor: pointer;
+  transition: background var(--ws-t-micro) var(--ws-ease-std);
+}
+
+.ws-card-update:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ws-accent) 22%, transparent);
+}
+
+.ws-card-update:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* ═══ 详情弹层 ═════════════════════════════════════════════════════════ */
+.ws-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--ws-scrim);
+}
+
+.ws-detail {
+  width: min(560px, 100%);
+  max-height: min(80vh, 720px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 22px;
+  background: var(--ws-panel);
+  border: 1px solid var(--ws-line);
+  /* 弹层圆角 12（表内：--r-12） */
+  border-radius: var(--ws-r-12);
+  box-shadow: var(--ws-shadow-ground), var(--ws-shadow-mass), var(--ws-shadow-ambient);
+  overflow: hidden;
+}
+
+.ws-detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ws-detail-name {
+  margin: 0;
+  font-size: var(--ws-fs-16);
+  font-weight: 650;
+}
+
+.ws-detail-sub {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+  font-size: var(--ws-fs-11);
+  color: var(--ws-text-2);
+}
+
+/* 内容区自己滚：头（标题）与尾（安装/卸载）固定 —— 长插件光权限就十几行 */
+.ws-detail-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-right: 2px;
+}
+
+.ws-detail-desc {
+  margin: 0;
+  font-size: var(--ws-fs-13);
+  line-height: 20px;
+  color: var(--ws-text-2);
+  overflow-wrap: anywhere;
+}
+
+.ws-runtime-note {
+  margin: 0;
+  padding: 8px 12px;
+  font-size: var(--ws-fs-11);
+  line-height: 16px;
+  color: var(--ws-text);
+  background: color-mix(in srgb, var(--ws-danger) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ws-danger) 30%, transparent);
+  border-radius: var(--ws-ctl-r);
+}
+
+.ws-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ws-section-label {
+  font-size: var(--ws-fs-10);
+  font-weight: 500;
+  color: var(--ws-text-3);
+}
+
+/* 权限：一行一条「权限名 + 它到底能做什么」（只列出来，不授予） */
+.ws-perms {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ws-perm-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.ws-perm-name {
+  flex: none;
+  padding: 1px 6px;
+  font-family: var(--ws-font-mono);
+  font-size: var(--ws-fs-10);
+  line-height: 16px;
+  color: var(--ws-text-2);
+  background: var(--ws-e1);
+  border: 1px solid var(--ws-line);
+  border-radius: var(--ws-r-4);
+}
+
+.ws-perm-desc {
+  font-size: var(--ws-fs-11);
+  line-height: 16px;
+  color: var(--ws-text-2);
+}
+
+.ws-perm-none {
+  margin: 0;
+  font-size: var(--ws-fs-11);
+  color: var(--ws-text-3);
+}
+
+.ws-files {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.ws-files li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--ws-fs-11);
+  color: var(--ws-text-2);
+}
+
+.ws-file-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ws-file-size {
+  flex: none;
+  font-size: var(--ws-fs-10);
+  color: var(--ws-text-3);
+}
+
+.ws-detail-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 4px;
+}
+
+.ws-source {
+  font-size: var(--ws-fs-10);
+  color: var(--ws-text-3);
+}
+
+.ws-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ws-uptodate {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--ws-fs-11);
+  color: var(--ws-text-3);
+}
+
+/* 按钮：主按钮 = 强调底 + 压在强调底上的字，高 32 / 圆角 6 */
+.ws-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 14px;
+  font-family: inherit;
+  font-size: var(--ws-fs-13);
+  font-weight: 500;
+  border-radius: var(--ws-ctl-r);
+  cursor: pointer;
+}
+
+.ws-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.ws-btn-primary {
+  color: var(--ws-on-accent);
+  background: var(--ws-accent);
+  border: 1px solid transparent;
+}
+
+.ws-btn-primary:hover:not(:disabled) {
+  background: var(--ws-accent-b);
+}
+
+.ws-btn-ghost {
+  color: var(--ws-text-2);
+  background: var(--ws-e1);
+  border: 1px solid var(--ws-line);
+}
+
+.ws-btn-ghost:hover:not(:disabled) {
+  color: var(--ws-text);
+}
+
+/* ═══ 空态 / 错误态 / 加载态 ════════════════════════════════════════════ */
+.ws-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 48px 0;
+  text-align: center;
+}
+
+.ws-empty h2 {
+  margin: 0;
+  font-size: var(--ws-fs-16);
+  font-weight: 600;
+}
+
+.ws-empty p {
+  margin: 0;
+  font-size: var(--ws-fs-13);
+  color: var(--ws-text-2);
+}
+
+.ws-empty-tile {
+  width: 48px;
+  height: 48px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--ws-r-12);
+  background: var(--ws-e1);
+  color: var(--ws-text-3);
+}
+
+.ws-cta {
+  margin-top: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 16px;
+  font-family: inherit;
+  font-size: var(--ws-fs-13);
+  font-weight: 500;
+  color: var(--ws-on-accent);
+  background: var(--ws-accent);
+  border: none;
+  border-radius: var(--ws-ctl-r);
+  cursor: pointer;
+}
+
+.ws-cta:hover {
+  background: var(--ws-accent-b);
+}
+
+.ws-mono {
+  font-family: var(--ws-font-mono);
+  overflow-wrap: anywhere;
+}
+
+.ws-footer {
+  margin: 0;
+  padding-bottom: 4px;
+  text-align: center;
+  font-size: var(--ws-fs-10);
+  color: var(--ws-text-3);
+}
+
+/* ═══ 首次导览 ═════════════════════════════════════════════════════════ */
+.ws-tour-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--ws-scrim);
+}
+
+.ws-tour {
+  width: min(460px, calc(100vw - 64px));
+  padding: 16px 18px 14px;
+  background: var(--ws-panel);
+  border: 1px solid var(--ws-line);
+  border-radius: var(--ws-r-12);
+  box-shadow: var(--ws-shadow-ground), var(--ws-shadow-mass), var(--ws-shadow-ambient);
+}
+
+.ws-tour-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ws-tour-count {
+  flex: 1;
+  font-size: var(--ws-fs-10);
+  font-variant-numeric: tabular-nums;
+  color: var(--ws-text-3);
+}
+
+.ws-tour-title {
+  margin: 6px 0 0;
+  font-size: var(--ws-fs-14);
+  font-weight: 600;
+  color: var(--ws-text);
+}
+
+.ws-tour-body {
+  margin: 8px 0 0;
+  font-size: var(--ws-fs-11);
+  line-height: 18px;
+  color: var(--ws-text-2);
+}
+
+.ws-tour-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+/* ═══ 动作结果提示条 ═══════════════════════════════════════════════════ */
+.ws-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  z-index: 80;
+  transform: translateX(-50%);
+  max-width: min(520px, calc(100vw - 48px));
+  padding: 9px 14px;
+  background: var(--ws-e3);
+  border: 1px solid var(--ws-line);
+  border-radius: var(--ws-r-8);
+  box-shadow: var(--ws-shadow-ground), var(--ws-shadow-mass);
+}
+
+.ws-toast-err {
+  border-color: color-mix(in srgb, var(--ws-danger) 45%, transparent);
+}
+
+.ws-toast-text {
+  font-size: var(--ws-fs-13);
+  color: var(--ws-text);
+}
+
+.ws-toast-err .ws-toast-text {
+  color: var(--ws-danger);
+}
+
+.ws-toast-detail {
+  margin-top: 3px;
+  font-size: var(--ws-fs-10);
+  line-height: 1.5;
+  color: var(--ws-text-3);
+}
+
+/* ═══ 动效 ═════════════════════════════════════════════════════════════ */
+.ws-spin {
+  animation: ws-spin 900ms linear infinite;
+}
+
+@keyframes ws-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* 减弱动效：时长压到 1ms（与主包同一手法）。
+     **别写 `* { transition: none }`** —— 那会把载入提示一起干掉，界面看起来像卡死。 */
+  :root {
+    --ws-t-micro: 1ms;
+    --ws-t-quick: 1ms;
+    --ws-t-state: 1ms;
+  }
+
+  .ws-spin {
+    animation: none;
+  }
+}
+
+/* ═══ 全局滚动条（与主包 tokens.css 同一套：1px 发丝线，靠近变 6px）══════
+   槽位固定 10px，视觉宽度靠透明 border 收细。
+   ⚠️ 这里**不能**声明标准滚动条属性：Chromium 里只要声明了它们，
+   `::-webkit-scrollbar` 系列会被整体禁用（主包那边踩过）。 */
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--ws-text-3);
+  background-clip: padding-box;
+  border: 4.5px solid transparent;
+  border-radius: var(--ws-pill);
+  min-height: 36px;
+}
+
+*::-webkit-scrollbar-thumb:hover,
+*::-webkit-scrollbar-thumb:active {
+  border-width: 2px;
+  background-color: color-mix(in srgb, var(--ws-text) 40%, transparent);
+  background-clip: padding-box;
+}

@@ -1,6 +1,6 @@
 [package]
 name = "assetmanager"
-version = "0.8.3"
+version = "0.8.4"
 description = "AssetManager · 百万级素材管理器"
 authors = ["AssetManager"]
 edition = "2021"
@@ -30,6 +30,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 am-core = { path = "../core" }
 rfd = "0.17.2"
+# AM-0039：从 zip 安装插件（只读、只用 deflate；与 FontManager 同口径版本线）。
+# 不开默认特性：默认会把 aes / bzip2 / zstd / 时间库全部拉进来，我们只解自己的插件包。
+zip = { version = "2", default-features = false, features = ["deflate"] }
 # F1/F3/Alt+F1 是**系统级**快捷键（软件不在前台也要能截），必须走系统注册
 tauri-plugin-global-shortcut = "2"
 # 开机自动启动：官方插件直接写注册表 HKCU\...\Run，比手写 Win32 稳（卸载时也能清干净）

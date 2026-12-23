@@ -410,6 +410,23 @@ export function Peek() {
 
   const cur = boot.items[idx];
 
+  /**
+   * 「复制原图文件」（右键菜单与 Ctrl+C **同一条路**）。
+   *
+   * AM-0038：原来这两处都各自 `void` 调一遍、还都 `.catch(() => {})` 吞掉错误 ——
+   * 后端拒绝（路径不在信任白名单 / 剪贴板正被别的程序占着）时**一点动静都没有**。
+   * 用户看到的就是「点了没反应、快捷键也没用」。两处还各写了一遍，改一处漏一处。
+   * 现在收成一个入口：成功 flash 一句人话，失败把后端的原话显示出来（后端这时已经
+   * 写了 runtime.log 一行 `peek copy FAIL …`），不再静默。
+   */
+  const copyFile = useCallback(() => {
+    if (!cur?.path) return;
+    void source
+      .peekCopyFile([cur.path])
+      .then(() => flash(t("app.toast.copied_file")))
+      .catch((e: unknown) => flash(String((e as Error)?.message ?? e)));
+  }, [cur?.path, flash, t]);
+
   /* 外阴影色：贴图是独立 webview，从后端读当前值 + 订阅主窗改色。 */
   useEffect(() => source.initShadowColor(), [source]);
 
@@ -574,7 +591,7 @@ export function Peek() {
       const k = e.key.toLowerCase();
       if ((e.ctrlKey || e.metaKey) && k === "c") {
         e.preventDefault();
-        if (cur) void source.peekCopyFile([cur.path]).catch(() => {});
+        copyFile();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && k === "s") {
@@ -623,7 +640,8 @@ export function Peek() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [close, cur, goto, idx, menu, view.s, rot, applyRot]);
+    /* `copyFile` 必须在依赖里：它的身份随 `cur.path` 变，漏了就会拿着上一张图的路径去复制 */
+  }, [close, cur, goto, idx, menu, view.s, rot, applyRot, copyFile]);
 
   /* 窗口尺寸变了（滚轮缩放窗口 / 换图 / 旋转换比例）→ 位移必须**重新 clamp**。
      残留的 x/y 会把图顶到窗口外，用户看到的就是"图没了、还拖不回来"。 */
@@ -689,7 +707,7 @@ export function Peek() {
       label: t("peek.copyFile"),
       icon: "copy",
       shortcut: "Ctrl+C",
-      action: () => cur && void source.peekCopyFile([cur.path]).catch(() => {}),
+      action: copyFile,
     },
     {
       label: t("peek.copyDisplay"),

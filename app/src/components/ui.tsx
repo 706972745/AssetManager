@@ -44,8 +44,10 @@ import {
   Minus,
   MoreHorizontal,
   Music,
+  PackageOpen,
   Plus,
   Power,
+  Puzzle,
   Redo2,
   RefreshCw,
   Search,
@@ -242,6 +244,18 @@ const ICONS: Record<string, Glyph> = {
   ),
   minimize: ({ size, stroke, className }) => (
     <Minus size={size} strokeWidth={stroke} className={className} />
+  ),
+  /* 插件（AM-0039）：设置 → 插件 的导航项 / 素材右键「插件 ›」/ 插件行右键菜单。
+     拼图块是插件最通用的形状；`package-open` 留给「打开插件包 / 安装 zip」，
+     `file-text` 给「查看日志」（和 `file` 同一枚 lucide，只是不想让调用方记混语义）。 */
+  puzzle: ({ size, stroke, className }) => (
+    <Puzzle size={size} strokeWidth={stroke} className={className} />
+  ),
+  "package-open": ({ size, stroke, className }) => (
+    <PackageOpen size={size} strokeWidth={stroke} className={className} />
+  ),
+  "file-text": ({ size, stroke, className }) => (
+    <FileText size={size} strokeWidth={stroke} className={className} />
   ),
 };
 

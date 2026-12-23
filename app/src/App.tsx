@@ -16,6 +16,8 @@ import { hotkeyBindings, loadHotkeys } from "./lib/hotkeys";
 import { clearProgress, setProgress, useProgress } from "./lib/progressStore";
 import { useEvent } from "./lib/useEvent";
 import { useWindowMaxed } from "./lib/useWindowMaxed";
+/* AM-0042：插件中心面板的自动更新常驻节拍（首次 60s / 之后 1h；闸门全在后端） */
+import { useWorkshopPanelAutoUpdate } from "./lib/useWorkshopPanel";
 import { UPDATE_RECHECK_TICK_MS, dueForUpdateCheck } from "./lib/updateGate";
 import {
   applyMainBorder,
@@ -260,16 +262,53 @@ const inPath = (child: string, parent: string) => {
 /**
  * 现在是不是「用户想复制文字」的语境。
  *
- * 有文字选区、或焦点在输入框里时，Ctrl+C 必须原样交给浏览器 ——
+ * 有文字选区、或焦点在**文本**输入框里时，Ctrl+C 必须原样交给浏览器 ——
  * 否则会出现「我想复制一段文字，结果它把 10 张原图塞进了剪贴板」。
  * 这条闸先于「复制原文件」生效（0.4.25）。
+ *
+ * ⚠️ AM-0038：判据必须是 `isTextEntry`，**不是**「tagName 是 INPUT」。
+ * 以前写成 `tag === "INPUT"`，于是顶栏那根 `<input type="range">`（缩略图尺寸滑杆）
+ * 和 checkbox 也被算成文本框：点过滑杆之后焦点留在它身上，Ctrl+C 被这条闸判成
+ * 「在复制文字」→ 静默 return，用户看到的就是「选中素材按 Ctrl+C 用不了」。
  */
 function textCopyContext(): boolean {
-  const el = document.activeElement as HTMLElement | null;
-  const tag = (el?.tagName || "").toUpperCase();
-  if (el && (tag === "INPUT" || tag === "TEXTAREA" || el.isContentEditable)) return true;
+  if (isTextEntry(document.activeElement as HTMLElement | null)) return true;
   const sel = window.getSelection();
   return !!sel && !sel.isCollapsed && sel.toString().trim().length > 0;
+}
+
+/** `<input>` 里「能敲字」的 type（不写 type 时浏览器默认就是 text）。 */
+const TEXT_INPUT_TYPES = new Set([
+  "",
+  "text",
+  "search",
+  "url",
+  "tel",
+  "email",
+  "password",
+  "number",
+  "date",
+  "datetime-local",
+  "month",
+  "week",
+  "time",
+]);
+
+/**
+ * 焦点是不是在这个「能编辑文字」的控件里（文本 input / textarea / contenteditable）。
+ *
+ * 只认文本控件，**不认** range / checkbox / radio / file / color / button 这些
+ * 「只是个控件、没有文字可复制」的 input —— 它们不该把全局快捷键（Ctrl+C / Ctrl+Z /
+ * Ctrl+A…）一起按死（AM-0038）。
+ */
+function isTextEntry(el: HTMLElement | null): boolean {
+  if (!el) return false;
+  const tag = (el.tagName || "").toUpperCase();
+  if (tag === "TEXTAREA") return true;
+  if (el.isContentEditable) return true;
+  if (tag !== "INPUT") return false;
+  const ty = ((el as HTMLInputElement).type || "text").toLowerCase();
+  return TEXT_INPUT_TYPES.has(ty);
 }
 
 let toastSeq = 1;
@@ -370,6 +409,11 @@ function snapPromptProps(p: SnapPromptState, snaps: SnapshotRow[]) {
     canCreate: true,
   };
 }
+
+/** 素材右键「插件 ›」最多列这么多项（AM-0039）。
+ *  二级面板（`.ctx-sub`）只贴边不滚动 —— 再多就会顶出窗口下缘；插件太多是
+ *  插件中心（M3）要解决的问题，不是右键菜单。 */
+const MAX_PLUGIN_MENUS = 12;
 
 export default function App() {
   const t = useT();
@@ -684,6 +728,57 @@ export default function App() {
     commit(next.slice(-4));
     arm(id);
   }, []);
+
+  /* ---------------- 插件中心面板自动更新（AM-0042 · M3） ----------------
+     后端**没有定时器**（design D-09）：进程不重启就再也不查 = 等于没有自动更新，
+     所以这条常驻节拍挂在这里（首次 60 秒、之后每 1 小时）。三道闸（开关关 / 面板没装 /
+     6 小时 TTL）与 in-flight 互斥全在后端，多调只会拿回 `checked:false`。
+     只有 `updated === true` 才会走到回调 —— 那时候后端已经把旧面板窗口关了。 */
+  useWorkshopPanelAutoUpdate((version) => {
+    toast(t("app.toast.pluginCenterUpdated", { version }));
+  });
+
+  /* ---------------- 插件事件桥（AM-0039） ----------------
+     `plugin:toast` → 主窗 toast（插件发来的是人话，不贴堆栈）；
+     `plugin:progress` → 底部进度条（复用 `progressStore` 的 batch 槽，不另造一条）。
+     结束（`running=false`）时文字要在条上停 5 秒再收 —— 定时器存 ref，新进度先清旧的，
+     免得定时器到点把真实搬迁进度的 `batch` 擦掉。 */
+  const pluginProgTimer = useRef<number | null>(null);
+  useEffect(() => {
+    const offToast = onAppEvent<{ pluginId: string; message: string }>("plugin:toast", (p) => {
+      if (p?.message) toast(p.message);
+    });
+    const offProg = onAppEvent<{
+      pluginId: string;
+      text: string;
+      percent: number | null;
+      running: boolean;
+    }>("plugin:progress", (p) => {
+      if (pluginProgTimer.current !== null) {
+        window.clearTimeout(pluginProgTimer.current);
+        pluginProgTimer.current = null;
+      }
+      const label = p?.text ?? "";
+      const done = Math.max(0, Math.min(100, Math.round(p?.percent ?? 0)));
+      if (p?.running) {
+        setProgress("batch", { done, total: 100, label });
+      } else {
+        setProgress("batch", { done: 100, total: 100, label });
+        pluginProgTimer.current = window.setTimeout(() => {
+          pluginProgTimer.current = null;
+          clearProgress("batch");
+        }, 5000);
+      }
+    });
+    return () => {
+      offToast();
+      offProg();
+      if (pluginProgTimer.current !== null) {
+        window.clearTimeout(pluginProgTimer.current);
+        pluginProgTimer.current = null;
+      }
+    };
+  }, [toast]);
 
   useEffect(() => {
     let alive = true;
@@ -4644,6 +4739,44 @@ export default function App() {
     }
   };
 
+  /* ---------------- 插件菜单（AM-0039 · M1） ----------------
+     素材右键「插件 ›」只列**确实能接活**的插件项：开关开着 + 进程活着 + 没有 error
+     （后端的 `running` 已经是「开关开着且进程活着」的合并真相，崩了会被摘掉）。
+     总开关关掉 / 插件停用 / 没起来 → 这个二级菜单整个不出现（不给"点了没反应"的入口）。
+     `plugins:changed` 是后端在装 / 启停 / 崩溃后广播的；这里只存菜单，不碰启停。
+     最多 12 项（超出的截断）：二级面板只贴边不滚动，再多会顶出窗口。 */
+  const [pluginMenus, setPluginMenus] = useState<{ id: string; title: string }[]>([]);
+  useEffect(() => {
+    if (!source.desktop) return;
+    let alive = true;
+    const reload = () => {
+      void source
+        .pluginsList()
+        .then((list) => {
+          if (!alive) return;
+          const items: { id: string; title: string }[] = [];
+          for (const p of list) {
+            if (!p.enabled || !p.running || p.error) continue;
+            for (const m of p.menus) {
+              if (m.on !== "asset") continue;
+              items.push({ id: p.id, title: m.title });
+            }
+          }
+          setPluginMenus(items.slice(0, MAX_PLUGIN_MENUS));
+        })
+        .catch(() => {
+          /* 拿不到清单就当没有插件菜单 —— 右键菜单不该因为插件系统报错而消失 */
+          if (alive) setPluginMenus([]);
+        });
+    };
+    reload();
+    const off = onAppEvent<null>("plugins:changed", reload);
+    return () => {
+      alive = false;
+      off();
+    };
+  }, []);
+
   /* ---------------- 右键菜单 ----------------
      一处接管全窗口：
      · 页面任意处右键都 preventDefault，WebView2 那套「返回/刷新/另存为/打印」不再出现；
@@ -4813,6 +4946,44 @@ export default function App() {
             ],
             action: () => {},
           },
+          /* 插件（AM-0039）：只在有「开关开着 + 进程活着 + 声明了 on:"asset" 菜单」的插件时
+             才出现这一项（`pluginMenus` 的过滤见上方 effect）。payload 见 docs/plugins.md §6.2：
+             `asset` 是右键点中的那一张，`selectedIds` 是当前多选（单张时也是 `[a.id]`）。 */
+          ...(pluginMenus.length
+            ? [
+                {
+                  label: t("ctx.plugins"),
+                  icon: "puzzle",
+                  /* 有子菜单时点击只负责展开，动作都在子项里（同「加入分组」） */
+                  action: () => {},
+                  sub: pluginMenus.map((pm) => ({
+                    label: pm.title,
+                    icon: "puzzle",
+                    action: () =>
+                      void source
+                        .pluginInvoke(pm.id, "context-menu", {
+                          menu: pm.title,
+                          source: n > 1 ? "asset-multi" : "asset",
+                          asset: {
+                            id: a.id,
+                            name: a.name,
+                            path: a.path,
+                            ext: a.ext,
+                            kind: a.kind,
+                            width: a.width ?? 0,
+                            height: a.height ?? 0,
+                            size: a.size,
+                            rating: a.rating,
+                            note: a.note,
+                            sourceUrl: a.sourceUrl,
+                          },
+                          selectedIds: idsAll,
+                        })
+                        .catch((err) => toast(String(err), true)),
+                  })),
+                } as CtxItem,
+              ]
+            : []),
           {
             label: t("app.menu.reveal"),
             icon: "reveal",
@@ -5093,6 +5264,8 @@ export default function App() {
     /* p15：主界面右键「新建分组 / 新建快照」（useEvent 稳定引用） */
     startCollCreate,
     startSnapCreate,
+    /* AM-0039：素材右键「插件 ›」的菜单项（插件启停 / 崩溃后变了要重建菜单） */
+    pluginMenus,
   ]);
 
   // 键盘：空格预览、方向键切换、Esc、Ctrl+Z、Ctrl+,
@@ -5137,10 +5310,19 @@ export default function App() {
         }
         return;
       }
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || (e.target as HTMLElement)?.isContentEditable) {
-        if (e.key === "Escape") (e.target as HTMLElement).blur();
-        return;
+      const el = e.target as HTMLElement | null;
+      const elTag = el?.tagName || "";
+      if (el && (elTag === "INPUT" || elTag === "TEXTAREA" || el.isContentEditable)) {
+        /* AM-0038：文本输入框 → 键盘整块让路（原生编辑 / 原生复制）。
+           非文本控件（顶栏缩略图尺寸的 `<input type="range">`、各处 checkbox）：
+           只有**不带 Ctrl/⌘ 的键**归它自己（空格 / 方向键 / 回车），Ctrl 组合照走全局。
+           以前这里是「只要 tagName 是 INPUT 就 return」，点过滑杆之后整个 Ctrl+C 就哑了 ——
+           而且 `e.target` 一直是那个 range，所以**永远**不会再走到下面那条分支。 */
+        if (isTextEntry(el)) {
+          if (e.key === "Escape") el.blur();
+          return;
+        }
+        if (!(e.ctrlKey || e.metaKey)) return;
       }
       /* AM081-520：侧栏底栏那颗 `?` 键帽以前是**假**的（广告了键位但没有监听）。
          接在这里：已在输入框判定之后，所以输入框里打 `?` 不触发；也不带 ctrl/meta/alt，
@@ -5260,16 +5442,37 @@ export default function App() {
            （`am_key_recent` → `keywatch::real_key_matches`，截图覆盖层早就靠它挡过同一件事）。
            三道闸依次是：
              ① `e.repeat`：长按自动重复不复制 —— 按住 1 秒连弹 10 次 toast 就是这么来的；
-             ② 手上有文字选区 / 焦点在输入框：**不劫持**，让浏览器原生复制；
+             ② 手上有文字选区 / 焦点在**文本**输入框：**不劫持**，让浏览器原生复制
+                （AM-0038：判据是 `isTextEntry`，别把 `<input type="range">` 那种滑杆
+                 也算成文本框 —— 那样点过滑杆之后 Ctrl+C 就被这条闸永久按死）；
              ③ 最近 1.2s 内真人按的确实是 C（注入的键不进 keywatch 的记录）。
-           任何一道没过都**静默**：不弹提示、不写剪贴板、不 preventDefault 后的副作用。 */
-        if (e.repeat || textCopyContext()) return;
+           任何一道没过都**不弹提示、不写剪贴板、不 preventDefault 后的副作用**；
+           AM-0038 起，「被前置闸挡下」会在 runtime.log 留一行 `ctrl+c skipped：…`
+           （只留痕，不改变放行口径 —— 否则下次再报「用不了」，日志里与「没按」一样）。 */
+        if (e.repeat) return;
+        /* AM-0038：下面两处 return 以前是**纯静默**的 —— 事后连「按过 Ctrl+C」都查不出来。
+           现在各留一行痕（只写 runtime.log，不影响放行），下次再出「用不了」能一眼定位。 */
+        if (textCopyContext()) {
+          const ae = document.activeElement as HTMLElement | null;
+          void source
+            .copyTrace(
+              `text-context tag=${ae?.tagName || "-"} type=${(ae as HTMLInputElement | null)?.type || "-"} sel=${window.getSelection()?.toString().trim().length ?? 0}`
+            )
+            .catch(() => {});
+          return;
+        }
         const ids = selectedIds.size ? [...selectedIds] : selected ? [selected.id] : [];
-        if (!ids.length) return;
+        if (!ids.length) {
+          void source.copyTrace("no-selection").catch(() => {});
+          return;
+        }
         const paths = ids
           .map((id) => items.find((x) => x.id === id)?.path)
           .filter((p): p is string => !!p);
-        if (!paths.length) return;
+        if (!paths.length) {
+          void source.copyTrace(`no-path ids=${ids.length}`).catch(() => {});
+          return;
+        }
         e.preventDefault();
         void (async () => {
           try {
@@ -6159,6 +6362,8 @@ export default function App() {
         onSettings={() => setSettingsOpen(true)}
         onUndo={onUndo}
         busy={busy}
+        /* AM-0042：标题栏里的插件中心入口（未装面板时那个按钮自己不渲染） */
+        onToast={toast}
       />
 
       {/* 布局骨架照 FontManager：标题栏通栏 → 侧栏通栏 → 右侧「顶栏 + 内容」两行。

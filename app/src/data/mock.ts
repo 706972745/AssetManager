@@ -550,8 +550,9 @@ export const mockSource: Source = {
     /* 浏览器预览没有后端：托盘/自启/缩放都只在前端记住，不报错 */
   },
   async uiPrefsGet() {
-    /* 没有后端：给默认撤销步数（10），板窗预览照常能开 */
-    return { undoSteps: 10, shadowColor: null };
+    /* 没有后端：给默认撤销步数（10），板窗预览照常能开；
+       AM-0042：插件中心面板自动更新开关默认开（与后端 `plugin_center_auto_update: true` 同口径） */
+    return { undoSteps: 10, shadowColor: null, pluginCenterAutoUpdate: true };
   },
   initShadowColor() {
     return () => {};
@@ -588,6 +589,8 @@ export const mockSource: Source = {
   async keyRecent() {
     return true;
   },
+  /* 预览没有 runtime.log，留痕直接丢掉 */
+  async copyTrace() {},
   async rename(_p, name) {
     const a = assets.find((x) => x.path === _p);
     if (!a) throw new Error(t("mock.file_missing"));
@@ -1193,4 +1196,43 @@ export const mockSource: Source = {
   async updateInstall() {
     throw new Error(t("mock.update_install"));
   },
+
+  /* ---------------- 插件系统（AM-0039） ----------------
+     浏览器预览里没有插件运行时：清单恒空（设置页显示空态），其余是空实现。 */
+  async pluginsList() {
+    return [];
+  },
+  async pluginSetEnabled() {
+    throw new Error("浏览器预览里没有插件运行时");
+  },
+  async pluginPickZip() {
+    return null;
+  },
+  async pluginInstallZip() {
+    throw new Error("浏览器预览里没有插件运行时");
+  },
+  async pluginOpenDir() {},
+  async pluginOpenOneDir() {},
+  async pluginInvoke() {},
+  async pluginOpenLog() {},
+
+  /* ---------------- 插件中心面板（AM-0042 · M3） ----------------
+     浏览器预览里没有 Tauri 后端、没有面板窗口：
+     - 状态恒「未装」（设置页显示「下载插件中心面板」，标题栏 Puzzle 不渲染）；
+     - 下载 / 卸载直接抛一句人话（预览里确实干不了这件事，不能假装成功）；
+     - 自动更新节拍回「没查」（`checked:false`，不会弹任何 toast）；
+     - 打开面板是空实现（预览里没有独立窗口）。 */
+  async workshopPanelStatus() {
+    return { installed: false, version: null, dir: "" };
+  },
+  async workshopPanelDownload() {
+    throw new Error("浏览器预览里没有插件中心");
+  },
+  async workshopPanelUninstall() {
+    throw new Error("浏览器预览里没有插件中心");
+  },
+  async workshopPanelAutoUpdate() {
+    return { checked: false, updated: false, from: null, to: null, version: null, error: null };
+  },
+  async workshopOpenPanel() {},
 };

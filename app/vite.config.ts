@@ -39,6 +39,11 @@ export default defineConfig({
            （src-tauri/src/setup_ui.rs）直接用 `WebviewUrl::App("setup.html")` 打开它；
            少了这一项，dist/ 里没有 setup.html，装卸界面会 404 成白屏。 */
         setup: resolve(root, "setup.html"),
+        /* AM-0042：插件中心面板 —— **独立产物**（`workshop.html` + `assets/`），
+           由主程序下载装到 `<data>/workshop/`，开在本机回环服务上的独立窗口里。
+           它不进主 bundle：主入口 `index.html` **不得**引用这里的任何资源
+           （AC-42-25 就按 `grep -c workshop app/dist/index.html` 为 0 判）。 */
+        workshop: resolve(root, "workshop.html"),
       },
     },
   },
