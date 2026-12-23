@@ -2413,34 +2413,36 @@ mod tests {
         let tmp = TempDir::new("unok");
         let data = tmp.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
+        // 用独立 ID（不复用 AM-DEMO-HELLO）：全局运行表会被并行测试（uninstall_stops_running_plugin）占用，
+        // 共用同一 ID 在 CI 多线程下会互相污染（AM-0043 发布轮首次暴露）。
         let target = make_installed(
             &data,
-            "AM-DEMO-HELLO",
-            GOOD_MANIFEST,
+            "AM-UNIN-ONE",
+            r#"{"id":"AM-UNIN-ONE","name":"卸载目标","entry":"main.py"}"#,
             &[("main.py", "print(1)")],
         );
         let other = make_installed(
             &data,
-            "AM-OTHER-ONE",
-            r#"{"id":"AM-OTHER-ONE","name":"别人","entry":"main.py"}"#,
+            "AM-UNIN-TWO",
+            r#"{"id":"AM-UNIN-TWO","name":"别人","entry":"main.py"}"#,
             &[("main.py", "print(2)")],
         );
         std::fs::write(data.join("keep.txt"), b"keep").unwrap();
         // 启用列表里有它
         crate::update_ui_prefs(&data, |p| {
-            p.plugins_enabled = vec!["AM-DEMO-HELLO".into(), "AM-OTHER-ONE".into()];
+            p.plugins_enabled = vec!["AM-UNIN-ONE".into(), "AM-UNIN-TWO".into()];
             Ok(())
         })
         .unwrap();
 
-        uninstall_in(&data, "AM-DEMO-HELLO").expect("卸载应成功");
+        uninstall_in(&data, "AM-UNIN-ONE").expect("卸载应成功");
         assert!(!target.exists(), "目标插件目录要删掉");
         assert!(other.join("plugin.json").is_file(), "别的插件目录不许动");
         assert!(data.join("keep.txt").is_file(), "数据目录里别的文件不许动");
         let prefs = crate::read_ui_prefs_at(&data);
-        assert!(!prefs.plugins_enabled.contains(&"AM-DEMO-HELLO".to_string()));
-        assert!(prefs.plugins_enabled.contains(&"AM-OTHER-ONE".to_string()));
-        assert!(!is_running("AM-DEMO-HELLO"));
+        assert!(!prefs.plugins_enabled.contains(&"AM-UNIN-ONE".to_string()));
+        assert!(prefs.plugins_enabled.contains(&"AM-UNIN-TWO".to_string()));
+        assert!(!is_running("AM-UNIN-ONE"));
     }
 
     /// 运行中的插件被卸载：进程要停掉（用 `cmd /C ping` 造一个假运行时）。
@@ -2452,8 +2454,8 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let target = make_installed(
             &data,
-            "AM-DEMO-HELLO",
-            GOOD_MANIFEST,
+            "AM-UNRUN-ONE",
+            r#"{"id":"AM-UNRUN-ONE","name":"运行中卸载","entry":"main.py"}"#,
             &[("main.py", "print(1)")],
         );
         // 假运行时：ping 自己 30 次（约 30 秒），足够活着被我们 kill
@@ -2468,16 +2470,16 @@ mod tests {
         runtimes()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert("AM-DEMO-HELLO".to_string(), Runtime { child, stdin });
-        assert!(is_running("AM-DEMO-HELLO"));
+            .insert("AM-UNRUN-ONE".to_string(), Runtime { child, stdin });
+        assert!(is_running("AM-UNRUN-ONE"));
 
-        uninstall_in(&data, "AM-DEMO-HELLO").expect("卸载运行中的插件应成功");
-        assert!(!is_running("AM-DEMO-HELLO"), "卸载后运行表里不能再有它");
+        uninstall_in(&data, "AM-UNRUN-ONE").expect("卸载运行中的插件应成功");
+        assert!(!is_running("AM-UNRUN-ONE"), "卸载后运行表里不能再有它");
         assert!(!target.exists(), "目录要删掉");
         assert!(
             !crate::read_ui_prefs_at(&data)
                 .plugins_enabled
-                .contains(&"AM-DEMO-HELLO".to_string()),
+                .contains(&"AM-UNRUN-ONE".to_string()),
             "pluginsEnabled 要摘掉"
         );
     }
