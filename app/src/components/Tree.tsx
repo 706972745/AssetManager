@@ -866,7 +866,7 @@ function TreeImpl({
           </span>
           <span className="tree-name">{t("tree.reveal_lib")}</span>
         </div>
-        <div className="tree-row" onClick={onTrash} title={t("tree.trash_tip")}>
+        <div className="tree-row" data-drop-trash="" onClick={onTrash} title={t("tree.trash_tip")}>
           <span className="nav-icon">
             <Icon name="trash" size={15} stroke={1.5} />
           </span>

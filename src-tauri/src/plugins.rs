@@ -109,6 +109,8 @@ pub(crate) fn redirect_policy_for(allowed: &'static [&'static str]) -> reqwest::
 struct Runtime {
     child: Child,
     stdin: ChildStdin,
+    /// 这次运行签发的插件受限令牌（AM-0046）；停用 / 自己退出 / 退出软件时要撤回
+    token: Option<String>,
 }
 
 fn runtimes() -> &'static Mutex<HashMap<String, Runtime>> {
@@ -737,6 +739,12 @@ pub(crate) fn resolve_interpreter_uncached(
     find_installed(kind)
 }
 
+/// 系统里探测到的解释器（不含托管目录，也不看手动路径）—— 只给「运行时管理」报
+/// 「系统：Python 3.13.x」用（AM-0045）；解释器解析顺序本身仍只在 `resolve_interpreter_uncached`。
+pub(crate) fn system_interpreter(kind: &str) -> Option<PathBuf> {
+    find_installed(kind)
+}
+
 fn resolve_interpreter(kind: &str, data: &Path, manual: Option<&str>) -> Option<PathBuf> {
     let key = format!("{kind}\u{1}{}\u{1}{}", data.to_string_lossy(), manual.unwrap_or(""));
     if let Some(Some(hit)) = resolve_cache()
@@ -1162,9 +1170,20 @@ fn command_for(dir: &Path, m: &PluginManifest, data: &Path) -> Result<(Command, 
     Ok((cmd, how))
 }
 
-fn init_message(id: &str) -> Value {
-    // M1 没有本地 API：**不发** apiBase / apiToken（docs/plugins.md §5.1）。
-    json!({ "type": "init", "pluginId": id, "apiLevel": API_LEVEL })
+fn init_message(id: &str, api: Option<(u16, &str)>) -> Value {
+    let mut v = json!({ "type": "init", "pluginId": id, "apiLevel": API_LEVEL });
+    // AM-0046（M2 插件令牌）：本地 API 正在监听时才补 apiBase / apiToken；
+    // 没开就只有上面三个字段（旧插件按 docs/plugins.md §5.1 用 .get() 兜底，不受影响）。
+    if let Some((port, token)) = api {
+        if let Some(o) = v.as_object_mut() {
+            o.insert(
+                "apiBase".into(),
+                json!(format!("http://127.0.0.1:{port}/api/v1")),
+            );
+            o.insert("apiToken".into(), json!(token));
+        }
+    }
+    v
 }
 
 fn invoke_message(hook: &str, payload: &Value) -> Value {
@@ -1319,6 +1338,9 @@ fn retire_if_present(data: &Path, id: &str, reason: &str) {
     }
     let Some(mut rt) = taken else { return };
     let _ = rt.child.wait();
+    if let Some(t) = rt.token.as_deref() {
+        crate::api::revoke_token(t);
+    }
     let detail = match how {
         Some(h) if !h.is_empty() => format!("（{h}）"),
         _ => String::new(),
@@ -1355,17 +1377,41 @@ fn enable_in(data: &Path, id: &str) -> Result<(), String> {
             m.api_level
         ));
     }
-    // 权限清洗（AC-39-2）：`*` 与未知权限丢进日志；M1 不签发令牌，
-    // 生效集合只体现在 `PluginInfo.permissions`（list() 里同口径再过一遍）。
-    let (_perms, dropped) = crate::perms::sanitize_plugin_perms(&m.permissions);
+    // 权限清洗（AC-39-2）：`*` 与未知权限丢进日志；清洗结果就是这枚插件令牌的作用域
+    // （AM-0046 M2 补全：本地 API 正在监听时按它签发插件受限令牌）。
+    let (eff_perms, dropped) = crate::perms::sanitize_plugin_perms(&m.permissions);
     if !dropped.is_empty() {
         log_line(
             data,
             &m.id,
             &format!(
-                "申报了不受支持的权限 {dropped:?}，已忽略（M1 不接受任何权限，见 docs/plugins.md §8）"
+                "申报了不受支持的权限 {dropped:?}，已忽略（可用权限见 docs/plugins.md 第 8 节）"
             ),
         );
+    }
+    // 本地 API 正在监听才发令牌（地址/端口/令牌都在 `init` 里给）；没开就不发、只记一行提示。
+    let api_port = crate::api::listening_port();
+    let token = api_port.and_then(|_| crate::api::issue_plugin_token(&m.id, &eff_perms));
+    match (&token, api_port) {
+        (Some(_), Some(_)) => log_line(
+            data,
+            &m.id,
+            &format!(
+                "已签发受限令牌（{} 项权限：{}）",
+                eff_perms.len(),
+                if eff_perms.is_empty() {
+                    "无".to_string()
+                } else {
+                    eff_perms.join(", ")
+                }
+            ),
+        ),
+        _ if api_port.is_none() => log_line(
+            data,
+            &m.id,
+            "本地 API 未开启：本次启动不签发令牌（到 设置 → 插件与集成 → 本地 API 打开后重启插件即可）",
+        ),
+        _ => {}
     }
 
     let (mut cmd, how) = command_for(&dir, &m, data)?;
@@ -1379,7 +1425,10 @@ fn enable_in(data: &Path, id: &str) -> Result<(), String> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     // 先握手再入表：init 写不出去就别让界面显示「运行中」
-    if let Err(e) = send_line(&mut stdin, &init_message(&m.id)) {
+    if let Err(e) = send_line(&mut stdin, &init_message(&m.id, api_port.zip(token.as_deref()))) {
+        if let Some(t) = token.as_deref() {
+            crate::api::revoke_token(t);
+        }
         let _ = child.kill();
         let _ = child.wait();
         return Err(format!("给插件进程发 init 失败：{e}"));
@@ -1391,7 +1440,7 @@ fn enable_in(data: &Path, id: &str) -> Result<(), String> {
     runtimes()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(m.id.clone(), Runtime { child, stdin });
+        .insert(m.id.clone(), Runtime { child, stdin, token });
     log_line(data, &m.id, &format!("已启动（{how}）"));
     if let Some(out) = stdout {
         spawn_stdout_reader(data.to_path_buf(), m.id.clone(), out);
@@ -1404,7 +1453,15 @@ fn enable_in(data: &Path, id: &str) -> Result<(), String> {
 }
 
 fn stop_one(rt: Runtime, grace_ms: u64) -> bool {
-    let Runtime { mut child, stdin } = rt;
+    let Runtime {
+        mut child,
+        stdin,
+        token,
+    } = rt;
+    // 停了就撤回这枚受限令牌（AM-0046）：留着的话旧进程/抄走的令牌还能继续调 API
+    if let Some(t) = token.as_deref() {
+        crate::api::revoke_token(t);
+    }
     // 先断开 stdin：插件读到 EOF 会自己退；读不动的再 kill
     drop(stdin);
     let mut waited = 0u64;
@@ -1473,6 +1530,31 @@ pub fn stop_all() {
     }
 }
 
+/// 本地 API 刚开启 / 换了端口：重启正在运行的插件，让它们重新领取受限令牌（AM-0046）。
+///
+/// 为什么必须重发：API 关闭或重启时旧令牌全部作废、`apiBase` 端口也可能变了 ——
+/// 不重启的话插件手里是一枚死令牌（或指向旧端口的地址，照样调不通）。
+/// 只动正在运行的插件；重启失败只记日志，不拦 API 开启。返回重启的个数。
+pub fn refresh_api_tokens(data: &Path) -> usize {
+    let ids: Vec<String> = runtimes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    for id in &ids {
+        let _ = disable_in(data, id);
+        if let Err(e) = enable_in(data, id) {
+            log_line(
+                data,
+                id,
+                &format!("领取令牌时重启失败（开关仍是关的，手动打开即可）：{e}"),
+            );
+        }
+    }
+    ids.len()
+}
+
 /// 插件重装后，正在跑的那一份自动重启（停 → 起）。
 pub fn restart_if_running(data: &Path, id: &str) -> bool {
     if !is_running(id) {
@@ -1501,14 +1583,20 @@ fn remember(data: &Path, id: &str, on: bool) -> Result<(), String> {
 /// 打开 / 关掉某个插件并落盘偏好，返回最新的 `PluginInfo`。
 pub fn set_enabled(id: &str, on: bool) -> Result<PluginInfo, String> {
     let data = data_dir().ok_or_else(|| "应用还没准备好（拿不到数据目录）".to_string())?;
+    set_enabled_in(&data, id, on)
+}
+
+/// 与 `set_enabled` 同一套逻辑，但数据目录显式传入（本地 API 的 `/plugins/{id}/enable`
+/// 与单测走这条，不依赖全局 AppHandle —— AM-0045 M2）。
+pub(crate) fn set_enabled_in(data: &Path, id: &str, on: bool) -> Result<PluginInfo, String> {
     if on {
-        enable_in(&data, id)?; // 起不来就别落盘（否则下次启动会再试一遍还报同样的错）
-        remember(&data, id, true)?;
+        enable_in(data, id)?; // 起不来就别落盘（否则下次启动会再试一遍还报同样的错）
+        remember(data, id, true)?;
     } else {
-        disable_in(&data, id)?;
-        remember(&data, id, false)?;
+        disable_in(data, id)?;
+        remember(data, id, false)?;
     }
-    list_in(&data)
+    list_in(data)
         .into_iter()
         .find(|p| p.id == id)
         .ok_or_else(|| format!("插件「{id}」不见了 —— 点「重新扫描」看看"))
@@ -2233,15 +2321,26 @@ mod tests {
         );
     }
 
-    /// `init` 里**没有** apiBase / apiToken（M1 无本地 API，docs §5.1）。
+    /// 本地 API 没开：`init` 里**没有** apiBase / apiToken（旧插件不受影响）。
     #[test]
     fn init_message_has_no_api_fields() {
-        let v = init_message("AM-A-B");
+        let v = init_message("AM-A-B", None);
         assert_eq!(v["type"], "init");
         assert_eq!(v["pluginId"], "AM-A-B");
         assert_eq!(v["apiLevel"], 1);
-        assert!(v.get("apiBase").is_none(), "M1 不许发 apiBase");
-        assert!(v.get("apiToken").is_none(), "M1 不许发 apiToken");
+        assert!(v.get("apiBase").is_none(), "API 没开不许发 apiBase");
+        assert!(v.get("apiToken").is_none(), "API 没开不许发 apiToken");
+    }
+
+    /// 本地 API 开着：`init` 带 apiBase（`/api/v1`）与 apiToken（AM-0046 插件受限令牌）。
+    #[test]
+    fn init_message_with_api_fields() {
+        let v = init_message("AM-API-PROBE", Some((52332, "plugin-abc")));
+        assert_eq!(v["type"], "init");
+        assert_eq!(v["pluginId"], "AM-API-PROBE");
+        assert_eq!(v["apiLevel"], 1);
+        assert_eq!(v["apiBase"], "http://127.0.0.1:52332/api/v1");
+        assert_eq!(v["apiToken"], "plugin-abc");
     }
 
     /// `invoke` 行的形状：`{type, hook, payload}`（hook 与 payload 原样带过去）。
@@ -2470,7 +2569,7 @@ mod tests {
         runtimes()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert("AM-UNRUN-ONE".to_string(), Runtime { child, stdin });
+            .insert("AM-UNRUN-ONE".to_string(), Runtime { child, stdin, token: None });
         assert!(is_running("AM-UNRUN-ONE"));
 
         uninstall_in(&data, "AM-UNRUN-ONE").expect("卸载运行中的插件应成功");

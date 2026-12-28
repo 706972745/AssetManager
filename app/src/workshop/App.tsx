@@ -25,12 +25,15 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import {
   applyWorkshopFilters,
+  communityDirFor,
   hasUpdate,
   humanBytes,
+  meetsMinAppVersion,
   parseWorkshopIndex,
   parseWorkshopIndexStrict,
   type WorkshopEntry,
@@ -38,33 +41,51 @@ import {
   type WorkshopKindFilter,
   type WorkshopStatusFilter,
 } from "./registry";
+import { shouldAutoRefresh } from "./refreshBackoff";
 import {
   BadRegistryDirError,
   PanelSessionExpired,
   fetchIndexText,
   installRequestFor,
   panelApi,
+  probePluginDir,
   type InstalledPlugin,
   type PanelRuntimes,
 } from "./api";
 import { getPanelLocale, t } from "./i18n";
+import { UploadDialog } from "./UploadDialog";
+import { probePluginDirApi } from "./upload";
+import { dropTakedown, pendingCount, readStore } from "./submissions";
 
-/** 本地时区的「更新于」时间（`updatedAt` 的 `{time}` 位） */
-function fmtUpdatedAt(ms: number): string {
-  try {
-    return new Date(ms).toLocaleString(getPanelLocale(), {
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  } catch {
-    return new Date(ms).toISOString().slice(5, 16).replace("T", " ");
-  }
+/** `generatedAt`（UTC 字符串）→ ms；解析不出来就当没有，回落本机拉取时间（老数据不白屏） */
+function manifestTime(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * 「更新于」显示的是**清单自身的生成时间**（`generatedAt`），不是本机拉取时间（AM-0051 对齐 FontManager）。
+ *
+ * 为什么：清单的 `generatedAt` 由仓库里的聚合脚本写，聚合要等 `chore(index):` PR 落地；
+ * 只拿本机拉取时间上屏，永远是「刚刚」，等于把「清单陈旧」藏起来 —— 用户看到「刚刚更新」却装到 404。
+ * 拿不到 `generatedAt`（老缓存 / 坏数据）才回落 `fetchedAt`，且不许报错。
+ * 1 分钟内说「刚刚更新」，否则刚点完刷新就显示「1 分钟前更新」会让人以为按钮没反应。
+ */
+function fmtAgo(iso: string | null | undefined, fetchedAt: number): string {
+  const secs = Math.max(0, Math.floor((Date.now() - (manifestTime(iso) ?? fetchedAt)) / 1000));
+  if (secs < 45) return t("updatedJustNow");
+  if (secs < 3600) return t("updatedMinutes", { count: Math.max(1, Math.floor(secs / 60)) });
+  if (secs < 86400) return t("updatedHours", { count: Math.floor(secs / 3600) });
+  return t("updatedDays", { count: Math.floor(secs / 86400) });
 }
 
 /** 主动提示条的存活时长 */
 const TOAST_MS = 4200;
+/** 清单超过这个时长没被重算 → 在「更新于」后提示「上游还没重算清单」（30 分钟；对齐 FontManager） */
+const STALE_HINT_MS = 30 * 60_000;
+/** 面板一直开着时的兜底刷新间隔（5 分钟；与 FontManager 一致） */
+const IDLE_REFRESH_MS = 5 * 60_000;
 /** 引导横幅的「知道了」记忆键（面板每次打开 origin 都不同 —— 这只是同一次打开内的记忆，
  *  真正要跨窗口记住的是 `workshopTourDone`，那份在主程序 prefs 里） */
 const BANNER_KEY = "am.workshop.bannerAck";
@@ -75,11 +96,65 @@ interface Toast {
   err: boolean;
 }
 
+/* ── 下架本地先藏（AM-0050）：清单重算前先把已提交下架的条目藏起来 ─────────── */
+
+const REMOVED_KEY = "assetmanager.workshop.removed.v1";
+/** 下架宽限期：超过它目录还在仓库里 = 这次没生效，把条目放回列表并提示 */
+const REMOVED_TTL_MS = 30 * 60_000;
+
+function readRemoved(): Record<string, number> {
+  try {
+    const v = JSON.parse(localStorage.getItem(REMOVED_KEY) ?? "{}") as Record<string, number>;
+    const now = Date.now();
+    const out: Record<string, number> = {};
+    for (const [id, ts] of Object.entries(v ?? {})) {
+      if (typeof ts === "number" && now - ts < REMOVED_TTL_MS) out[id] = ts;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveRemoved(map: Record<string, number>) {
+  try {
+    localStorage.setItem(REMOVED_KEY, JSON.stringify(map));
+  } catch {
+    // 写不进去只影响「重开面板后还藏不藏」，不影响本次
+  }
+}
+
+/**
+ * 「宽限期到了、raw 探测还说目录在」→ 再问一次 GitHub API 才敢把它放回列表。
+ *
+ * raw 那条链路常被 hosts 指到本地加速器（忽略查询串照缓存回 200），据此放回列表
+ * 就会出现「下架了，过一会儿又能点下架」。API 的 contents 端点不做缓存，404 才算没了；
+ * 问不到（限流/断网）就维持隐藏。
+ */
+async function stillInRepo(
+  ids: string[],
+  dirOf: (id: string) => string | null,
+): Promise<string[]> {
+  const out: string[] = [];
+  for (const id of ids) {
+    const dir = dirOf(id);
+    if (!dir) continue;
+    try {
+      if (!(await probePluginDirApi(dir))) out.push(id);
+    } catch {
+      // 限流 / 断网：宁可继续藏着，也别把用户已经下架的东西放回来
+    }
+  }
+  return out;
+}
+
 export function WorkshopPanel() {
   /** 清单（缓存 / 网络） */
   const [index, setIndex] = useState<WorkshopIndex | null>(null);
-  /** 这份清单是什么时候拉到的（ms；`updatedAt` 显示它） */
+  /** 这份清单是什么时候拉到的（ms） */
   const [fetchedAt, setFetchedAt] = useState<number | null>(null);
+  /** 清单自身的生成时间（ms，来自 `generatedAt`）；null = 没有/解析不出 → 回落 fetchedAt */
+  const [generatedAt, setGeneratedAt] = useState<number | null>(null);
   /** 已装集合（`/api/plugins`；没拿到之前**不显示**「已安装」徽标 —— 不猜） */
   const [installed, setInstalled] = useState<InstalledPlugin[] | null>(null);
   const [runtimes, setRuntimes] = useState<PanelRuntimes>({ python: false, node: false });
@@ -100,6 +175,31 @@ export function WorkshopPanel() {
   const [busy, setBusy] = useState<{ id: string; what: "install" | "uninstall" | "update" } | null>(null);
   /** 首次导览（-1 = 不显示）。状态在主程序 prefs 里（`tourDone`），不在面板的 localStorage */
   const [tourStep, setTourStep] = useState(-1);
+  /** 上传弹窗（AM-0048 · M4 + AM-0050 下架）：面板里直接完成，不跳网页 */
+  const [uploadOpen, setUploadOpen] = useState(false);
+  /**
+   * 本机已知「刚下架、清单还没重算」的插件（id → 提交时间）。
+   *
+   * 下架是作者点一下就生效的，但 `by-app/am.json` 要等仓库里的聚合脚本重算
+   * （实测 10 秒到 2 分半），这中间中心里还挂着那个插件。既然面板**确定**这次提交
+   * 成功了，就先在本地把它藏掉，等新清单确认它真的没了再把标记清掉。
+   */
+  const [removed, setRemoved] = useState<Record<string, number>>(() => {
+    const base = readRemoved();
+    // 持久的下架记录也参与「先藏起来」：同一窗口里重开弹窗、重渲染都必须还认得它，
+    // 否则灰条会变回「可以下架」。
+    for (const rec of readStore().takedowns) {
+      if (base[rec.id] === undefined) base[rec.id] = rec.at;
+    }
+    return base;
+  });
+  /**
+   * 「我提交了、但还没落地」的条数（上传等合并 + 下架等生效）—— 只影响一件事：
+   * **要不要持续强拉清单**（有未落地动作时每 15 秒拉一次）。
+   */
+  const [subsVersion, setSubsVersion] = useState(0);
+  const pendingSubs = useMemo(() => pendingCount(), [subsVersion]);
+  const onSubsChanged = useCallback(() => setSubsVersion((n) => n + 1), []);
   const [toast, setToast] = useState<Toast | null>(null);
   const [bannerSeen, setBannerSeen] = useState(() => {
     try {
@@ -112,6 +212,11 @@ export function WorkshopPanel() {
   const alive = useRef(true);
   const toastTimer = useRef<number | null>(null);
   const tourInit = useRef(false);
+  /**
+   * 上一次拉清单失败的时间（ms；0 = 没失败过或已恢复）。兜底刷新靠它退避：
+   * 只记布尔（有 error 就跳过）会让一次断网把自动刷新永久打死；记时间则退避期一过就再试，成功自愈。
+   */
+  const lastFailAt = useRef(0);
 
   useEffect(() => {
     alive.current = true;
@@ -165,6 +270,9 @@ export function WorkshopPanel() {
       const now = Date.now();
       setIndex(parsed);
       setFetchedAt(now);
+      setGeneratedAt(manifestTime(parsed.generatedAt));
+      // 这一拍成功：清掉失败时间，兜底刷新回到正常节拍（自愈）
+      lastFailAt.current = 0;
       // 回写主程序的清单缓存（跨窗口 / 跨重启）：失败不影响本次显示
       let raw: unknown = null;
       try {
@@ -178,7 +286,12 @@ export function WorkshopPanel() {
         if (alive.current) setSessionDead(true);
         return;
       }
-      if (alive.current) setError(e instanceof Error ? e.message : String(e));
+      lastFailAt.current = Date.now();
+      if (alive.current) {
+        setError(
+          e instanceof BadRegistryDirError ? t("badDir") : e instanceof Error ? e.message : String(e),
+        );
+      }
     } finally {
       if (alive.current) {
         setLoading(false);
@@ -200,6 +313,8 @@ export function WorkshopPanel() {
           if (parsed.entries.length > 0) {
             setIndex(parsed);
             setFetchedAt(c.fetchedAt);
+            const g = (c.index as { generatedAt?: unknown } | null)?.generatedAt;
+            setGeneratedAt(manifestTime(typeof g === "string" ? g : null));
             hadCache = true;
           }
         }
@@ -237,9 +352,152 @@ export function WorkshopPanel() {
     [installed],
   );
 
+  /**
+   * 下架提交成功 → 立刻从中心里藏掉（不等聚合脚本重算）。
+   * 详情层正开着这一条的话一并关掉，否则会看到「详情还在、列表没了」。
+   */
+  const markRemoved = useCallback((id: string) => {
+    setRemoved((prev) => {
+      if (prev[id] !== undefined) return prev;
+      const next = { ...prev, [id]: Date.now() };
+      saveRemoved(next);
+      return next;
+    });
+    setDetailId((cur) => (cur === id ? null : cur));
+  }, []);
+
+  /** 只认「有哪些 id」，避免每次 tick 都把定时器重置一遍 */
+  const removedKey = useMemo(() => Object.keys(removed).sort().join(","), [removed]);
+  const entriesRef = useRef<WorkshopEntry[]>([]);
+  entriesRef.current = index?.entries ?? [];
+  const removedRef = useRef(removed);
+  removedRef.current = removed;
+
+  /**
+   * 盯着「到底删掉了没有」，直到确认：
+   * 1. **目录探测为准**（raw 404 = 真没了）—— 清单要等聚合脚本重算；
+   * 2. 清单本身也继续定时强拉（聚合完这一行会自然消失）；
+   * 3. 宽限期（30 分钟）到点目录还在仓库里 → 说明这次下架**没生效**，
+   *    放回列表、撤掉持久记录并提示（`takedownFailed`）。
+   */
+  useEffect(() => {
+    if (!removedKey) return;
+    let alive = true;
+    /** 已确认目录没了的 id：保持隐藏（清单迟早跟上），不用再探 */
+    const confirmed = new Set<string>();
+
+    const dirOf = (id: string): string | null => {
+      const e = entriesRef.current.find((x) => x.id === id);
+      return e ? communityDirFor(e) : null;
+    };
+
+    const probe = async () => {
+      for (const id of Object.keys(removedRef.current)) {
+        if (!alive || confirmed.has(id)) continue;
+        const dir = dirOf(id);
+        if (!dir) continue;
+        try {
+          if (await probePluginDir(dir)) {
+            confirmed.add(id);
+            // 一次探一个就够：探测是串行的，别把并行请求打满
+            return;
+          }
+        } catch {
+          // 网络抖动 / 加速器抽风：下一轮再试
+        }
+      }
+    };
+
+    const firstProbe = window.setTimeout(() => void probe(), 4_000);
+    const probeTimer = window.setInterval(() => void probe(), 8_000);
+    const firstLoad = window.setTimeout(() => {
+      if (alive) void loadIndex(true);
+    }, 12_000);
+    const loadTimer = window.setInterval(() => {
+      if (alive) void loadIndex(true);
+    }, 20_000);
+
+    const giveUp = window.setTimeout(() => {
+      window.clearTimeout(firstProbe);
+      window.clearInterval(probeTimer);
+      window.clearTimeout(firstLoad);
+      window.clearInterval(loadTimer);
+      void (async () => {
+        const stillThere: string[] = [];
+        for (const id of Object.keys(removedRef.current)) {
+          if (confirmed.has(id)) continue;
+          const dir = dirOf(id);
+          if (!dir) continue;
+          try {
+            if (!(await probePluginDir(dir))) stillThere.push(id);
+          } catch {
+            // 探不到就维持现状（宁可继续藏着）
+          }
+        }
+        if (!alive || !stillThere.length) return;
+        // 只有 GitHub API 能避开本地加速器的缓存（见 stillInRepo）
+        const reallyThere = await stillInRepo(stillThere, dirOf);
+        if (!alive || !reallyThere.length) return;
+        const next = { ...removedRef.current };
+        for (const id of reallyThere) delete next[id];
+        saveRemoved(next);
+        setRemoved(next);
+        // 真没删掉：持久记录也要撤，否则弹窗里永远是灰条
+        for (const id of reallyThere) {
+          const dir = dirOf(id);
+          if (dir) dropTakedown(dir);
+        }
+        showToast(t("takedownFailed"), true);
+      })();
+    }, 180_000);
+
+    return () => {
+      alive = false;
+      window.clearTimeout(firstProbe);
+      window.clearInterval(probeTimer);
+      window.clearTimeout(firstLoad);
+      window.clearInterval(loadTimer);
+      window.clearTimeout(giveUp);
+    };
+  }, [removedKey, loadIndex, showToast]);
+
+  /**
+   * 有「已经提交、还没落地」的动作（等合并的 PR / 等生效的下架）时，每 15 秒强拉一次清单：
+   * PR 合并 / 下架生效后中心里就能自己反映出来，不用用户手动点刷新。
+   * 只在弹窗开着时轮询：关掉弹窗后，等清单一变，弹窗下次打开也会重新读盘。
+   */
+  useEffect(() => {
+    if (!uploadOpen || pendingSubs === 0) return;
+    const timer = window.setInterval(() => void loadIndex(true), 15_000);
+    return () => window.clearInterval(timer);
+  }, [uploadOpen, pendingSubs, loadIndex]);
+
+  /**
+   * 面板**一直开着**时的兜底刷新（5 分钟；对齐 FontManager「面板不会自动更新最新插件信息」的修复）：
+   * ① 只在可见时拉（失焦隐藏时不空转）；② 有更密的 pending 15 秒轮询时不叠加；
+   * ③ 失败后退避 15 分钟再试一次（`shouldAutoRefresh`）—— 一次断网不会把自动刷新永久打死。
+   */
+  useEffect(() => {
+    if (uploadOpen && pendingSubs > 0) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      if (!shouldAutoRefresh(Date.now(), lastFailAt.current, error !== null)) return;
+      void loadIndex(true);
+    }, IDLE_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [uploadOpen, pendingSubs, error, loadIndex]);
+
+  /** 已经确认下架、只是清单还没重算的那些先藏掉 */
+  const liveEntries = useMemo(() => {
+    if (!index) return [];
+    return Object.keys(removed).length
+      ? index.entries.filter((e) => removed[e.id] === undefined)
+      : index.entries;
+  }, [index, removed]);
+
   const visible = useMemo(() => {
     if (!index) return [];
-    return applyWorkshopFilters(index.entries, {
+    return applyWorkshopFilters(liveEntries, {
       query,
       kind,
       status,
@@ -247,11 +505,14 @@ export function WorkshopPanel() {
       installedIds,
       installedVersions,
     });
-  }, [index, query, kind, status, runtimeOnly, installedIds, installedVersions]);
+  }, [index, liveEntries, query, kind, status, runtimeOnly, installedIds, installedVersions]);
 
   const detail = useMemo(
-    () => (detailId && index ? index.entries.find((e) => e.id === detailId) ?? null : null),
-    [detailId, index],
+    () =>
+      detailId && index && removed[detailId] === undefined
+        ? index.entries.find((e) => e.id === detailId) ?? null
+        : null,
+    [detailId, index, removed],
   );
   /** 这个条目能不能更新；能则返回清单版本，不能返回 null */
   const updateTarget = useCallback(
@@ -294,14 +555,15 @@ export function WorkshopPanel() {
         return;
       }
       const detailText = e instanceof Error ? e.message : String(e);
+      const failTitle = mode === "update" ? t("updateFailed") : t("installFailed");
       if (e instanceof BadRegistryDirError) {
         // 清单的目录字段不合法：本地化标题 + 原文当 detail（原文是面板自己的中文，可读）
-        showToast(t("installFailed"), true, detailText);
+        showToast(t("badDir"), true, detailText);
       } else if (/sha256/.test(detailText)) {
         // 校验值对不上 = 清单刚更新过、面板手里还是旧清单
         showToast(t("staleRegistry"), true, detailText);
       } else {
-        showToast(t("installFailed"), true, detailText);
+        showToast(failTitle, true, detailText);
       }
     } finally {
       if (alive.current) setBusy(null);
@@ -391,16 +653,22 @@ export function WorkshopPanel() {
 
   return (
     <div className="ws-view">
-      {/* 页头：面板是独立窗口，得自己说清「这是什么」。**没有上传按钮**（M4 才做） */}
+      {/* 页头：面板是独立窗口，得自己说清「这是什么」。 */}
       <header className="ws-head">
         <Puzzle size={13} strokeWidth={1.5} className="ws-head-icon" />
         <h1 className="ws-head-title">{t("title")}</h1>
         <span className="ws-spacer" />
+        {/* 上传插件（AM-0048 · M4）：全流程在面板内完成（弹窗），不跳网页。
+            放在这里是因为它是**作用于整个中心**的动作，和刷新 / 帮助同级。 */}
+        <button className="ws-upload-btn" onClick={() => setUploadOpen(true)}>
+          <Upload size={13} strokeWidth={1.5} />
+          {t("upload")}
+        </button>
         <button
           className="ws-head-help"
           onClick={() => setTourStep(0)}
-          aria-label={t("tour1Title")}
-          title={t("tour1Title")}
+          aria-label={t("tourReplay")}
+          title={t("tourReplay")}
         >
           <CircleHelp size={13} strokeWidth={1.5} />
         </button>
@@ -487,7 +755,11 @@ export function WorkshopPanel() {
       <div className="ws-meta">
         <span className="ws-tabular">{t("count", { count: visible.length })}</span>
         {fetchedAt !== null && (
-          <span>· {t("updatedAt", { time: fmtUpdatedAt(fetchedAt) })}</span>
+          <span>· {fmtAgo(index?.generatedAt ?? null, fetchedAt)}</span>
+        )}
+        {/* 清单陈旧要看得见：聚合卡在 chore(index) PR 上时界面不该装没事 */}
+        {generatedAt !== null && Date.now() - generatedAt > STALE_HINT_MS && (
+          <span className="ws-notice">{t("updatedStaleHint")}</span>
         )}
         <button className="ws-refresh" onClick={() => void loadIndex(true)} disabled={refreshing}>
           <RefreshCw size={13} strokeWidth={1.5} className={refreshing ? "ws-spin" : undefined} />
@@ -581,6 +853,11 @@ export function WorkshopPanel() {
                   {t("runtimeMissing", {
                     runtime: detail.runtime === "python" ? "Python" : "Node",
                   })}
+                </p>
+              )}
+              {appVersion && !meetsMinAppVersion(appVersion, detail.minAppVersion) && (
+                <p className="ws-runtime-note">
+                  {t("minApp", { version: detail.minAppVersion ?? "" })}
                 </p>
               )}
 
@@ -693,6 +970,20 @@ export function WorkshopPanel() {
         </div>
       )}
 
+      {/* 上传弹窗（AM-0048 · M4）：连账号 → 选文件夹 / zip → 填清单 → 提交 PR，全在面板内 */}
+      {uploadOpen && (
+        <UploadDialog
+          t={t}
+          locale={getPanelLocale()}
+          entries={index?.entries ?? []}
+          removedIds={Object.keys(removed)}
+          onRemoved={markRemoved}
+          onRefresh={() => void loadIndex(true)}
+          onChanged={onSubsChanged}
+          onClose={() => setUploadOpen(false)}
+        />
+      )}
+
       {/* 首次导览（3 步）：讲清「这里能装 / 装完要自己开 / 有更新会亮」 */}
       {tourStep >= 0 && (
         <div className="ws-tour-mask">
@@ -727,6 +1018,11 @@ export function WorkshopPanel() {
                 {t("tourSkip")}
               </button>
               <span className="ws-spacer" />
+              {tourStep > 0 && (
+                <button className="ws-btn ws-btn-ghost" onClick={() => setTourStep(tourStep - 1)}>
+                  {t("tourPrev")}
+                </button>
+              )}
               <button
                 className="ws-btn ws-btn-primary"
                 onClick={() => (tourStep < 2 ? setTourStep(tourStep + 1) : endTour())}

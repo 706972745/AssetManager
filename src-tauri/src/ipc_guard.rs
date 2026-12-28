@@ -146,6 +146,19 @@ const MAIN_ONLY: &[&str] = &[
     "am_workshop_panel_uninstall",
     "am_workshop_panel_autoupdate",
     "am_workshop_open_panel",
+    /* ---- AM-0045 M5 运行时管理 + M2 本地 API：只准主窗 ----
+       下载/删除运行时、开关本地 API、重置令牌都是设置页专属操作；
+       贴图 / 板窗 / 命令面板 / 托盘不该碰。 */
+    "am_runtimes_status",
+    "am_runtimes_remote_versions",
+    "am_runtime_download",
+    "am_runtime_delete",
+    "am_api_get",
+    "am_api_set_enabled",
+    "am_api_set_port",
+    "am_api_reset_token",
+    "am_api_set_dangerous",
+    "am_api_set_allowed_clients",
 ];
 
 /// 贴图窗（label `peek-N`）

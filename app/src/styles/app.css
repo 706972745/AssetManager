@@ -2433,6 +2433,173 @@
   display: inline-flex;
 }
 
+/* ── 本地 API（AM-0045 · M2，设置 → 插件与集成 → 本地 API）──
+   只用 tokens：行本体 `.set-row api-row`，输入/按钮沿用 `.set-btn` / `--ctl-*` 规格。 */
+.api-card .api-rows {
+  display: flex;
+  flex-direction: column;
+}
+.api-row {
+  align-items: center;
+  gap: 12px;
+}
+.api-row-block {
+  align-items: flex-start;
+}
+.api-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.api-addr {
+  flex: none;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--fs-10);
+  color: var(--text-2);
+}
+.api-base {
+  font-family: var(--font-mono);
+  color: var(--text-3);
+}
+.api-warn {
+  color: var(--danger);
+}
+.api-input {
+  height: var(--ctl-h);
+  width: 130px;
+  padding: 0 10px;
+  border-radius: var(--ctl-radius);
+  border: 1px solid var(--ctl-border);
+  background: var(--ctl-bg);
+  color: var(--text-1);
+  font-size: var(--ctl-font);
+}
+.api-input:focus-visible {
+  outline: var(--focus-ring-w) solid var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+.api-port {
+  width: 96px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.api-token-line {
+  margin-top: 4px;
+}
+.api-token {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-2);
+  word-break: break-all;
+}
+.api-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.api-clients {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin: 6px 0 8px;
+}
+.api-client {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-11);
+  color: var(--text-2);
+  cursor: pointer;
+}
+.api-client input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+}
+.api-client-name {
+  color: var(--text-1);
+}
+.api-client-id {
+  font-family: var(--font-mono);
+  font-size: var(--fs-10);
+  color: var(--text-3);
+}
+.api-add-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+/* ── 插件运行时管理（AM-0045 · M5，设置 → 插件与集成 → 插件运行时）
+   行本体复用 `.set-row plugin-row`，这里只补运行时专属的细项；只用 tokens。 */
+.rt-card .plugin-head {
+  padding-bottom: 6px;
+}
+.rt-sub {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-11);
+  line-height: 1.5;
+  color: var(--text-3);
+}
+.rt-sub.is-err {
+  color: var(--danger);
+}
+.rt-row {
+  align-items: center;
+  gap: 12px;
+}
+.rt-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rt-ver {
+  font-size: var(--fs-10);
+  color: var(--text-2);
+}
+.rt-badge-missing {
+  color: var(--text-3);
+}
+.rt-badge-update {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  background: var(--accent-soft);
+}
+.rt-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.rt-btn {
+  gap: 6px;
+  white-space: nowrap;
+}
+.rt-progress {
+  margin-top: 6px;
+}
+.rt-track {
+  height: 4px;
+  border-radius: var(--r-pill);
+  background: var(--e2);
+  overflow: hidden;
+}
+.rt-fill {
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--accent-gradient);
+  transition: width var(--t-quick) var(--ease-std);
+}
+
 /* 整块内容（数据文件夹卡片）：不套「左标签右控件」，自己带标题。
    分界由 `.set-row + .set-row` 统一给，这里只管内距 —— 以前自己再画一条
    上边线，非首行就会和兄弟规则叠成双线。 */
@@ -9483,6 +9650,13 @@ html[data-motion="reduced"] .set-update-spin {
 .snap-heading[data-hot] {
   box-shadow: inset 0 0 0 1px var(--accent);
   background: var(--accent-soft);
+  color: var(--text-1);
+}
+/* 回收站行：拖素材到这里是「移到回收站」（owner 2026-12-25），高亮用危险色，
+   和标签 / 分组 / 快照 / 目录这些「添加」落点（accent）区分开 */
+.tree-row[data-drop-trash][data-hot] {
+  box-shadow: inset 0 0 0 1px var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
   color: var(--text-1);
 }
 .tag-dock-head.drop-hot,

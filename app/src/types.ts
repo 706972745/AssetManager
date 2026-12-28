@@ -1439,6 +1439,20 @@ export interface Source {
   /** 用系统默认程序打开插件日志（还没有日志会 reject） */
   pluginOpenLog(id: string): Promise<void>;
 
+  /* ---- 本地 API（AM-0045 · M2）---- */
+  apiGet(): Promise<ApiConfig>;
+  apiSetEnabled(enabled: boolean): Promise<ApiConfig>;
+  apiSetPort(port: number): Promise<ApiConfig>;
+  apiResetToken(): Promise<ApiConfig>;
+  apiSetDangerous(on: boolean): Promise<ApiConfig>;
+  apiSetAllowedClients(clients: string[]): Promise<ApiConfig>;
+
+  /* ---- 插件运行时管理（AM-0045 · M5）---- */
+  runtimesStatus(): Promise<RuntimeStatus[]>;
+  runtimesRemoteVersions(): Promise<Record<string, string>>;
+  runtimeDownload(kind: string): Promise<void>;
+  runtimeDelete(kind: string): Promise<void>;
+
   /* ---------------- 插件中心面板（AM-0042 · M3） ----------------
      5 条命令全部在主窗调用（`ipc_guard.rs` 的 MAIN_ONLY）；**面板（app/src/workshop/*）
      一条 IPC 都不调**，它只跟本机回环服务说话（见 design §8 第 2 条）。 */
@@ -1503,6 +1517,58 @@ export interface PluginInfo {
   requirements: PluginRequirements | null;
   /** 崩溃 / 失败时日志里最后一条像错误的行 */
   lastLog: string | null;
+}
+
+/* ---------------- 本地 API（AM-0045 · M2） ---------------- */
+
+/** 与 Rust `api::ApiConfig` 一一对应（camelCase）—— 也是 `<data>/api.json` 的形状 */
+export interface ApiConfig {
+  enabled: boolean;
+  /** 期望端口：0 = 自动 */
+  requestedPort: number;
+  token: string;
+  dangerous: boolean;
+  /** 允许谁做重大操作（小写）：api / mcp / api:名字 / mcp:名字 / 插件 id */
+  dangerousAllow: string[];
+  /** 实际监听端口（0 = 没在跑） */
+  port: number;
+  pid: number;
+  version: string;
+  running: boolean;
+  /** 指定端口被占用，已退回随机端口 */
+  portFallback: boolean;
+}
+
+/* ---------------- 插件运行时管理（AM-0045 · M5） ---------------- */
+
+/** 与 Rust `runtimes::RuntimeStatus` 一一对应（camelCase） */
+export interface RuntimeStatus {
+  /** `python` | `node` */
+  kind: string;
+  /** 界面显示名：`Python` / `Node.js` */
+  label: string;
+  /** 托管目录（`<data>/runtimes/<kind>`）；null = 没装 */
+  dir: string | null;
+  /** 托管运行时的真实版本（跑 `--version` 探活）；探不出为 null */
+  version: string | null;
+  /** 托管运行时占用（MB，一位小数） */
+  sizeMb: number | null;
+  /** 系统里另有的解释器版本（不含托管目录） */
+  systemVersion: string | null;
+  /** 用到这个运行时的插件名（不带自带解释器的） */
+  pluginsUsing: string[];
+  /** 其中正在运行的数量 */
+  pluginsRunning: number;
+}
+
+/** `runtime:progress`（AM-0045）事件载荷 */
+export interface RuntimeProgress {
+  kind: string;
+  phase: "download" | "extract" | "done" | "error";
+  received: number;
+  total: number;
+  percent?: number;
+  error?: string | null;
 }
 
 /* ---------------- 插件中心面板（AM-0042 · M3） ---------------- */

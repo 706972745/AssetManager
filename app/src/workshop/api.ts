@@ -94,6 +94,24 @@ export async function fetchIndexText(opts: { fresh?: boolean } = {}): Promise<st
   throw new Error(msg === "The user aborted a request." ? "清单请求超时" : msg);
 }
 
+const RAW_BASE = "https://raw.githubusercontent.com/706972745/Manager-Workshop/main";
+
+/**
+ * 探一个插件目录是否**已经不在上游**（true = 真的删掉了）。
+ *
+ * 为什么不用清单判断：清单会经过浏览器缓存 / CDN，甚至用户自己装的 GitHub 加速器
+ * （改 hosts 指到本地服务）。实测下架目录已经 404 了，清单还能旧好几分钟，而且
+ * 查询串常被忽略。探「某个具体文件在不在」更准：目录没了就是 404，还在就是 200。
+ * 它是下架后的**辅助判定**；宽限期兜底另走 GitHub API（`probePluginDirApi`，不吃这层缓存）。
+ */
+export async function probePluginDir(dir: string): Promise<boolean> {
+  const url = `${RAW_BASE}/plugins/${dir}/plugin.json?probe=${Date.now()}`;
+  const res = await fetch(url, { cache: "no-cache" });
+  if (res.status === 404) return true;
+  if (res.ok) return false;
+  throw new Error(`probe HTTP ${res.status}`);
+}
+
 /** 本机解释器探活结果（主程序侧查，面板只用来决定要不要提示） */
 export interface PanelRuntimes {
   python: boolean;
@@ -203,6 +221,49 @@ export interface IndexCachePayload {
   index: unknown;
 }
 
+/** 主程序读回来的一个文件（路径相对插件根，内容是 base64） */
+export interface RawPickedFile {
+  path: string;
+  size: number;
+  /** 超过 10MB / 累计超 20MB 的文件留空串（前端据 size 报「太大」） */
+  content: string;
+}
+
+/** `/api/pick-folders` 与 `/api/pick-packages` 的返回（同形：一个插件目录一个条目） */
+export interface PickFoldersResult {
+  cancelled: boolean;
+  dirs: { dirName: string; files: RawPickedFile[] }[];
+}
+
+/** `/api/github/session`：`configured=false` = 软件还没配 OAuth App，不是用户没登录 */
+export interface GithubSession {
+  configured: boolean;
+  login: string | null;
+}
+
+export interface GithubDeviceStart {
+  userCode: string;
+  verificationUri: string;
+  /** 带 `?user_code=` 的完整地址（浏览器打开时 GitHub 自动填好码） */
+  verificationUriComplete?: string;
+  expiresIn: number;
+  interval: number;
+}
+
+/**
+ * 轮询结果。`status` 的每个取值都对应界面上一句确定的话：
+ * - `none`：没有正在进行的登录（面板重开过）
+ * - `pending` / `slow_down`：继续等，后者要把间隔调大
+ * - `ok`：拿到令牌，`login` 可能为 null（读登录名失败，但令牌已落盘）
+ * - `expired` / `denied` / `error`：这条登录结束，要说清是什么原因
+ */
+export interface GithubDevicePoll {
+  status: "none" | "pending" | "slow_down" | "ok" | "expired" | "denied" | "error";
+  login?: string | null;
+  interval?: number;
+  message?: string;
+}
+
 export const panelApi = {
   /** 已装插件清单 + 本机解释器探活 + 主程序版本 + 首次导览是否看过 */
   plugins: () => panelFetch<PanelState>("/api/plugins"),
@@ -216,12 +277,54 @@ export const panelApi = {
       method: "POST",
       body: JSON.stringify({ id }),
     }),
-  /** 外链交给系统浏览器打开（面板是 webview，自己开不了外部页面） */
-  openUrl: (url: string) =>
-    panelFetch<{ ok: boolean }>("/api/open-url", {
+  /**
+   * 外链交给系统浏览器打开（面板是 webview，自己开不了外部页面）。
+   * 开浏览器会让面板失焦：先置守位（AM 面板是普通窗口不隐藏，守位是兼容面板沿用
+   * FontManager 的 `holdBlurGuard` 口径；将来若加「失焦即藏」这里不用再改）。
+   */
+  openUrl: (url: string) => {
+    void holdBlurGuard();
+    return panelFetch<{ ok: boolean }>("/api/open-url", {
       method: "POST",
       body: JSON.stringify({ url }),
+    });
+  },
+  /**
+   * 失焦守卫：`true` = 接下来的失焦不要藏窗口（选文件夹 / 选 zip 的系统对话框、开浏览器都靠它）
+   */
+  setBlurGuard: (locked: boolean) =>
+    panelFetch<{ ok: boolean; locked: boolean }>("/api/blur-guard", {
+      method: "POST",
+      body: JSON.stringify({ locked }),
     }),
+  /**
+   * 让主程序弹系统目录对话框（**可多选**）并**把文件内容读回来**（base64）。
+   * 面板不碰文件系统：目录遍历、读文件、体积限制全在 Rust 侧做。
+   */
+  pickFolders: () =>
+    panelFetch<PickFoldersResult>("/api/pick-folders", { method: "POST", body: "{}" }),
+  /**
+   * 选 zip 分发包。主程序在内存里解压、剥掉唯一的外层目录，
+   * 返回结构与 `pickFolders` **完全一致** —— 前端不用分两套草稿逻辑。
+   */
+  pickPackages: () =>
+    panelFetch<PickFoldersResult>("/api/pick-packages", { method: "POST", body: "{}" }),
+  /**
+   * 当前登录用户的 GitHub 令牌（M4）：主程序用 DPAPI 加密存在本机。
+   * 令牌**只有一个来源**：用户在本机走完一次 GitHub 设备码登录；面板不收粘贴的令牌、不内置任何令牌。
+   */
+  getUploadToken: () => panelFetch<{ token: string | null }>("/api/upload-token"),
+  /** 当前 GitHub 会话：`configured=false` = 软件还没配 OAuth App，不是用户没登录 */
+  githubSession: () => panelFetch<GithubSession>("/api/github/session"),
+  /** 发起一次设备码登录：返回 8 位码 + 浏览器地址 */
+  githubDeviceStart: () =>
+    panelFetch<GithubDeviceStart>("/api/github/device/start", { method: "POST", body: "{}" }),
+  /** 轮询一次（节奏由面板控制，用户关窗就停） */
+  githubDevicePoll: () =>
+    panelFetch<GithubDevicePoll>("/api/github/device/poll", { method: "POST", body: "{}" }),
+  /** 退出登录：删掉本机令牌 + 清会话缓存 */
+  githubLogout: () =>
+    panelFetch<{ ok: boolean }>("/api/github/logout", { method: "POST", body: "{}" }),
   /** 记下「导览看过了」（存主程序 prefs，跨面板窗口有效） */
   markTourDone: () => panelFetch<{ ok: boolean }>("/api/tour-done", { method: "POST", body: "{}" }),
   getIndexCache: () => panelFetch<{ cache: IndexCachePayload | null }>("/api/index-cache"),
@@ -254,4 +357,32 @@ export function installRequestFor(entry: WorkshopEntry): InstallRequest {
       size: f.size,
     })),
   };
+}
+
+/**
+ * 失焦守位（见 `panelApi.openUrl` 的说明）。
+ *
+ * 面板是「软件自己引发的失焦」不该被当成用户离开的时刻：置位并挂一个 60 秒兜底，
+ * `releaseBlurGuard()` 在窗口重新拿到焦点时清掉。
+ */
+let blurGuardTimer: number | undefined;
+
+export function holdBlurGuard(): Promise<void> {
+  if (blurGuardTimer !== undefined) window.clearTimeout(blurGuardTimer);
+  blurGuardTimer = window.setTimeout(() => {
+    blurGuardTimer = undefined;
+    void panelApi.setBlurGuard(false).catch(() => {});
+  }, 60_000);
+  return panelApi
+    .setBlurGuard(true)
+    .then(() => undefined)
+    .catch(() => undefined);
+}
+
+export function releaseBlurGuard(): void {
+  if (blurGuardTimer !== undefined) {
+    window.clearTimeout(blurGuardTimer);
+    blurGuardTimer = undefined;
+  }
+  void panelApi.setBlurGuard(false).catch(() => {});
 }

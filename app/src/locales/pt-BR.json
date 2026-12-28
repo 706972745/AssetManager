@@ -3,7 +3,7 @@
   "nav.libs": "Bibliotecas",
   "nav.appearance": "Aparência",
   "nav.cache": "Cache e índice",
-  "nav.plugins": "Plugins",
+  "nav.plugins": "Plugins e integrações",
   "nav.backup": "Dados da biblioteca e backup",
   "nav.shortcuts": "Atalhos",
   "nav.update": "Atualizações",
@@ -47,7 +47,7 @@
   "tree.reveal_lib": "Abrir a biblioteca de mídia no Explorador",
   "tree.reveal_lib_tip": "Abrir a pasta desta biblioteca de mídia no Explorador de Arquivos",
   "tree.trash": "Lixeira",
-  "tree.trash_tip": "Abrir a Lixeira do Windows (os itens excluídos vão para lá e podem ser restaurados)",
+  "tree.trash_tip": "Abrir a lixeira (os ativos excluídos vão para cá primeiro e podem ser restaurados); você também pode arrastar ativos para esta linha",
   "tree.about": "Sobre",
   "tree.shortcuts": "Atalhos",
   "tree.shortcuts_tip": "Lista de atalhos",
@@ -112,7 +112,6 @@
   "topbar.rating_at_least": "{n} estrelas ou mais",
   "topbar.format": "Formato",
   "topbar.all_formats": "Todos os formatos",
-
   "app.batch.title": "Ações em lote",
   "app.batch.selected": "{count} selecionados",
   "app.batch.tag": "Tag",
@@ -126,7 +125,6 @@
   "app.batch.move_tip": "Mover para a pasta que você está navegando",
   "app.batch.clear": "Limpar seleção",
   "app.batch.clear_tip": "Limpar a seleção (Esc)",
-
   "app.cmd.settings": "Abrir preferências",
   "app.cmd.add_lib": "Adicionar biblioteca…",
   "app.cmd.snap_new": "Novo snapshot",
@@ -193,7 +191,6 @@
   "app.cmd.kw_export": "exportar backup dados do usuário por biblioteca",
   "app.cmd.kw_export_zip": "exportar zip compactar backup empacotar biblioteca",
   "app.cmd.kw_recycle": "lixeira excluir",
-
   "app.common.cancel": "Cancelar",
   "app.common.delete": "Excluir",
   "app.common.delete_coll": "Excluir coleção",
@@ -217,7 +214,6 @@
   "app.common.snapshot": "Snapshot",
   "app.common.this_n_items": "estes {count} itens",
   "app.common.this_snapshot": "este snapshot",
-
   "app.dialog.snap_add_selected": "Adicionar as imagens selecionadas ao snapshot",
   "app.dialog.snap_add_selected_a": "As",
   "app.dialog.snap_add_selected_b": "imagens selecionadas serão registradas no snapshot: nada é movido ou copiado — ele apenas lembra quais imagens são.",
@@ -296,7 +292,6 @@
   "app.dialog.empty_trash_body": "Os arquivos na Lixeira são excluídos permanentemente (eles vão primeiro para a Lixeira do sistema, então você tem mais uma chance).",
   "app.dialog.purge_trash_title": "Excluir {count} itens permanentemente?",
   "app.dialog.purge_trash_body": "Eles saem da Lixeira de vez (primeiro vão para a Lixeira do sistema, então você tem mais uma chance).",
-
   "app.empty.no_collections": "Nenhuma coleção ainda",
   "app.empty.no_collections_hint": "Clique em + na seção “Coleções” da barra lateral para criar uma",
   "app.empty.no_colls_lib": "Nenhuma coleção nesta biblioteca ainda — clique em “+ Coleção” no painel Coleções",
@@ -309,7 +304,6 @@
   "app.empty.filtered_body": "Tente outra condição ou limpe o filtro para ver tudo nesta pasta.",
   "app.empty.clear_filter": "Limpar filtro",
   "app.empty.clear_search": "Limpar busca",
-
   "app.filter.clear": "Limpar filtro",
   "app.filter.dominant_color": "Cor dominante: {color}",
   "app.filter.rating": "Avaliação: {n}+",
@@ -320,7 +314,6 @@
   "app.filter.remove_one": "Remover filtro: {name}",
   "app.shelf.source": "De {libs}",
   "app.shelf.snap_missing": "{n} item(ns) não encontrado(s)",
-
   "app.lightbox.prev": "Anterior (←)",
   "app.lightbox.next": "Próxima (→)",
   "app.lightbox.close": "Fechar (Esc)",
@@ -328,7 +321,6 @@
   "app.lightbox.zoom_hint": "Arraste para panorâmica · clique duplo para redefinir · arraste o minimapa para pular",
   "app.lightbox.zoom_hint_plain": "Role para ampliar · clique duplo para redefinir",
   "app.lightbox.mini_hint": "Arraste para navegar",
-
   "app.menu.add_folder": "Adicionar pasta à biblioteca",
   "app.menu.add_to_coll": "Adicionar à coleção…",
   "app.menu.add_to_coll_n": "Adicionar à coleção… ({count} itens)",
@@ -405,15 +397,12 @@
   "app.menu.trash_n": "Mover {count} itens para a Lixeira",
   "app.menu.undo": "Desfazer o último passo",
   "app.menu.redo": "Refazer",
-
   "app.progress.batch": "Lote",
   "app.progress.loading": "Carregando · {count} carregados",
   "app.progress.scanning": "Verificando · {dirs} pastas / {files} arquivos",
-
   "app.tag_edit.board": "Mural de inspiração",
   "app.tag_edit.only_this_tag": "Mostrar apenas esta tag",
   "app.tag_edit.remove_from_assets": "Remover dos recursos",
-
   "app.toast.auto_tag_denied": "Não sugerir mais “{tag}”",
   "app.toast.auto_tag_denied_detail": "Para restaurar: Configurações → Geral → Restaurar sugestões de tags automáticas",
   "app.toast.auto_tags_restored": "Todas as sugestões de tags automáticas foram restauradas",
@@ -548,7 +537,6 @@
   "app.toast.zip_oversized": "{count} arquivos excedem o limite por pacote compactado",
   "app.toast.zip_parts": "Dividido em {count} partes",
   "app.toast.zip_skipped": "{count} imagens não estavam no lugar e ficaram de fora",
-
   "settings.title": "Configurações",
   "settings.dialogAria": "Preferências",
   "settings.clearSearch": "Limpar",
@@ -689,7 +677,6 @@
   "settings.effectiveDir": "Em vigor agora: ",
   "settings.pendingRestart": " · Alterado — entra em vigor após reiniciar",
   "settings.relaunch": "Reiniciar agora",
-
   "shortcuts.closeEsc": "Fechar (Esc)",
   "shortcuts.footer": "Arrastar para fora / mover sempre age nos arquivos originais no disco; as miniaturas são só para exibição.",
   "shortcuts.hkSnipHint": "Em todo o sistema: funciona mesmo quando o app não está em foco",
@@ -798,7 +785,6 @@
   "shortcuts.grpWindow": "Janela",
   "shortcuts.r.toggleMain": "Mostrar / ocultar a janela principal",
   "shortcuts.h.toggleMain": "Em todo o sistema: oculta quando está na frente; traz de volta quando coberta ou recolhida",
-
   "update.blockedSystem": "Esta versão é uma instalação para todo o sistema (MSI) e uma atualização silenciosa exigiria um prompt do UAC. Clique em “Abrir página da versão”, baixe o novo instalador e instale manualmente.",
   "update.blockedPortable": "Esta cópia roda direto de uma pasta sem registro de instalação, então não pode sobrescrever a si mesma. Clique em “Abrir página da versão” para baixar o novo instalador.",
   "update.blockedNoAsset": "Esta versão não tem instalador NSIS, então só pode ser baixada manualmente.",
@@ -831,7 +817,6 @@
   "update.skippedNote": " · Você ignorou esta versão, então ela não será mencionada de novo",
   "update.neverChecked": "Ainda não verificado. Clique em “Verificar agora” para consultar o número da versão remota.",
   "update.desktopOnly": "A prévia no navegador não pode verificar atualizações nem baixar instaladores — use o app para desktop.",
-
   "tools.title": "Ferramentas",
   "tools.closeEsc": "Fechar (Esc)",
   "tools.tabDupes": "Recursos duplicados",
@@ -886,7 +871,6 @@
   "tools.toast.renamePreviewBad": "Prévia: {count} entradas, {bad} não podem ser renomeadas",
   "tools.toast.renamed": "{ok} renomeados",
   "tools.toast.renamedSome": "{ok} renomeados, {bad} falharam",
-
   "lib.exportZipTip": "Exportar esta biblioteca como zip (o nome leva a data, só esta biblioteca)",
   "lib.exportDataTip": "Exportar apenas os dados do usuário desta biblioteca (avaliações / notas / tags / grupos, .D-AssetManager)",
   "lib.addDesktopOnly": "Não é possível adicionar bibliotecas na prévia do navegador",
@@ -902,7 +886,6 @@
   "lib.emptyTitle": "Você ainda não adicionou sua própria biblioteca",
   "lib.emptyHint": "Clique em “Adicionar pasta…” no canto superior direito e escolha uma pasta para seus recursos. O app só a lê e monta um índice, nunca toca nos arquivos. A biblioteca de capturas integrada acima pertence ao app e não conta nas suas 3 vagas.",
   "lib.foot": "Uma biblioteca é “onde suas pastas estão”; o índice e o cache de miniaturas ficam em outro lugar (veja a página Cache e índice) — são coisas diferentes.",
-
   "board.shift_pan_unavailable": "Shift+rolagem para mover a janela não está disponível (esta janela não tem permissões de janela)",
   "board.group_need_two": "Shift+clique em pelo menos dois itens primeiro, depois pressione Ctrl+G para agrupar",
   "board.group_done": "{n} itens agrupados: arrastar qualquer membro move o grupo inteiro",
@@ -1012,7 +995,6 @@
   "board.close_tip": "Fechar (Esc)",
   "board.unit_image": " imagens",
   "board.missing_count": " · {n} não encontradas",
-
   "dock.pin": "Fixar",
   "dock.pinned": "Fixado",
   "dock.pin_tip_on": "Desafixar (recolhe de novo quando o ponteiro sai)",
@@ -1069,7 +1051,6 @@
   "dock.snap.row_tip": "{name} | {n} imagens | clique para filtrar, clique duplo para renomear, botão direito para mais",
   "dock.snap.empty": "Crie seu primeiro snapshot",
   "dock.snap.empty_tip": "Snapshots só registram imagens, nunca movem arquivos; você também pode clicar com o botão direito em qualquer tag → adicionar suas imagens a um snapshot",
-
   "chrome.undo": "Desfazer o último passo (Ctrl+Z)",
   "chrome.add_folder": "Adicionar pasta de recursos",
   "chrome.rescan": "Verificar novamente",
@@ -1168,7 +1149,6 @@
   "chrome.add_n_tags": "Adicionar {n} tags",
   "chrome.add_tag": "Adicionar tag",
   "chrome.tags_empty": "Nenhuma tag ainda. Digite um nome acima e pressione Enter, ou escolha entre as tags existentes.",
-
   "tag.edit_tag": "Editar tag",
   "tag.edit_rule": "Editar etiqueta automática",
   "tag.edit_group": "Editar grupo",
@@ -1208,7 +1188,6 @@
   "tag.ns_place": "Pixels",
   "tag.ns_orient": "Proporção",
   "tag.ns_size": "Tamanho",
-
   "types.kind_image": "Imagem",
   "types.kind_video": "Vídeo",
   "types.kind_audio": "Áudio",
@@ -1216,7 +1195,6 @@
   "types.kind_other": "Outro",
   "types.num_wan": "{n} ×10⁴",
   "types.num_yi": "{n} ×10⁸",
-
   "snip.group_shape": "Forma",
   "snip.group_brush": "Pincel",
   "snip.group_text": "Texto",
@@ -1300,7 +1278,6 @@
   "snip.keys_undo": "Desfazer / refazer (adicione Shift)",
   "snip.keys_copy": "Copiar / salvar na biblioteca",
   "snip.keys_nudge": "Ajustar seleção (Shift redimensiona)",
-
   "about.version": "Versão {version} · GPL-3.0",
   "about.desc": "Um gerenciador de recursos baseado em índice: lê suas pastas e nunca move os originais. Encontre imagens, marque com tags, monte murais e arraste para seus apps de design, tudo em uma janela.",
   "about.featuresAria": "O que ele faz",
@@ -1324,7 +1301,6 @@
   "about.stillEarly.disclaimer": "“Acionista original” é só um nome. Não envolve nenhuma participação, propriedade, dividendo ou poder de decisão. Este projeto é de código aberto sob a GPL-3.0, e o código pertence a todos que seguem essa licença. Mantenho minha autoria e mantenho minha promessa de que ele continua aberto.",
   "about.stillEarly.alipay": "Alipay",
   "about.stillEarly.wechat": "WeChat",
-
   "mock.scan": "A verificação não é suportada na prévia do navegador; use o app para desktop",
   "mock.drag_out": "Arrastar para fora não é suportado na prévia do navegador; use o app para desktop",
   "mock.rebuild_index": "Reconstruir o índice não é suportado na prévia do navegador; use o app para desktop",
@@ -1366,11 +1342,9 @@
   "mock.resize": "Redimensionar não é suportado na prévia do navegador",
   "mock.update_download": "Não é possível baixar o instalador na prévia do navegador; use o app para desktop",
   "mock.update_install": "Não é possível instalar atualizações na prévia do navegador; use o app para desktop",
-
   "hotkey.unset": "Não definido",
   "hotkey.hint": "Clique e pressione um novo atalho. Esc cancela, Backspace limpa",
   "hotkey.recording": "Pressione seu atalho…",
-
   "peek.copyFile": "Copiar arquivo original",
   "peek.copyDisplay": "Copiar tamanho exibido atual",
   "peek.saveLib": "Salvar em tamanho original nas capturas",
@@ -1394,13 +1368,11 @@
   "receipt.board_fail": "A imagem foi salva no caminho abaixo, mas não pôde ser adicionada a “{where}”",
   "receipt.show_in_board": "Ver no quadro",
   "receipt.dismiss": "Dispensar aviso",
-
   "snapPrompt.title": "Adicionar ao snapshot",
   "snapPrompt.picksHint": "Snapshots existentes (clique para adicionar na hora)",
   "snapPrompt.namePlaceholder": "Nome do novo snapshot — Enter para criar e adicionar",
   "snapPrompt.nameAria": "Nome do snapshot",
   "snapPrompt.createAndAdd": "Criar “{name}” e adicionar",
-
   "settings.kw.language": "idioma local inglês chinês japonês alemão espanhol francês russo português",
   "settings.kw.translate": "tradução contribuir idioma",
   "settings.kw.closeTray": "bandeja minimizar fechar sair segundo plano botão X",
@@ -1439,7 +1411,6 @@
   "settings.kw.undo": "desfazer ctrl z",
   "settings.kw.updateAuto": "atualização versão upgrade automático verificar lembrar",
   "settings.kw.updateRun": "atualização versão upgrade verificar baixar instalar instalador ignorar versão",
-
   "trash.count": "Lixeira: {count} itens",
   "trash.exit": "Sair da lixeira",
   "trash.empty": "Esvaziar lixeira",
@@ -1652,5 +1623,58 @@
   "app.toast.pluginCenterPanelUninstalled": "Painel Central de Plugins desinstalado",
   "app.toast.pluginCenterPanelFailed": "Não foi possível instalar o painel Central de Plugins",
   "app.toast.pluginCenterOpenFailed": "Não foi possível abrir a Central de Plugins",
-  "app.toast.pluginCenterUpdated": "Painel Central de Plugins atualizado para v{version}"
+  "app.toast.pluginCenterUpdated": "Painel Central de Plugins atualizado para v{version}",
+  "settings.pluginsRuntime": "Runtimes de plugins",
+  "settings.runtimesSub": "Runtimes de plugins (Python / Node.js). Não vêm incluídos — baixe quando um plugin precisar e exclua quando não precisar mais.",
+  "settings.rtUsing": "em uso por: {plugins}",
+  "settings.rtUsingNone": "nenhum plugin usa",
+  "settings.rtRunning": "{count} em execução",
+  "settings.rtMissing": "não instalado",
+  "settings.rtMissingHint": "Não instalado — os plugins usarão o interpretador do sistema",
+  "settings.rtDownload": "Baixar runtime",
+  "settings.rtDownloadHint": "Baixado do GitHub e instalado na pasta de dados do aplicativo (Python ~19 MB, Node ~32 MB)",
+  "settings.rtDelete": "Excluir runtime",
+  "settings.rtDeleteHint": "Libera espaço; pode baixar de volta com um clique quando quiser",
+  "settings.rtConfirmDelete": "Excluir {label}?\nOs plugins que o usam ({plugins}) usarão o interpretador do sistema — sem um, não poderão ser ativados.\nSempre pode baixar de volta aqui com um clique.",
+  "settings.rtDownloading": "baixando… {percent} %",
+  "settings.rtExtracting": "extraindo e instalando…",
+  "settings.rtBundled": "Instalado · {size} MB",
+  "settings.rtSystemFound": "sistema: {version}",
+  "settings.rtUpdateAvailable": "Atualização disponível: {version}",
+  "settings.rtUpdateHint": "ao desinstalar e baixar de novo, você recebe a versão mais recente",
+  "settings.rtDlFailed": "falha no download: {error}",
+  "settings.api": "API local",
+  "settings.apiSub": "Uma porta para scripts, outros programas ou agentes de IA: escuta apenas em 127.0.0.1; desligada por padrão.",
+  "settings.apiEnable": "Ativar API local",
+  "settings.apiEnableHint": "Ligada, serve HTTP em loopback; desligada, não ocupa nenhuma porta.",
+  "settings.apiOff": "Desligada: programas externos não conseguem conectar",
+  "settings.apiPort": "Porta",
+  "settings.apiPortAuto": "Automático",
+  "settings.apiPortHint": "Deixe vazio para escolher uma porta livre automaticamente; as mudanças valem na hora",
+  "settings.apiPortFallback": "{port} está ocupada — usando uma porta aleatória",
+  "settings.apiToken": "Token de acesso",
+  "settings.apiCopy": "Copiar",
+  "settings.apiCopyDone": "Copiado",
+  "settings.apiReset": "Redefinir token",
+  "settings.apiReveal": "Mostrar",
+  "settings.apiHide": "Ocultar",
+  "settings.apiDangerous": "Permitir operações perigosas",
+  "settings.apiDangerousHint": "Operações que alteram dados ou estado — ativar plugins, mudar configurações — são recusadas por padrão. Ligue isto e marque abaixo quem pode fazê-las.",
+  "settings.apiDangerousAllow": "Quem pode executar operações críticas",
+  "settings.apiDangerousAllowHint": "Marcar api / mcp libera a categoria inteira (incluindo clientes nomeados); para liberar só um, adicione mcp:nome separadamente.",
+  "settings.apiClientApi": "API local (scripts)",
+  "settings.apiClientMcp": "MCP",
+  "settings.apiClientAdd": "Adicionar",
+  "settings.apiClientAddHint": "mcp:claude",
+  "settings.apiClientAddBad": "Formato como mcp:claude ou api:backup (o prefixo antes dos dois-pontos é api / mcp)",
+  "settings.toast.apiOn": "API local ativada, porta {port}",
+  "settings.toast.apiOff": "API local desligada",
+  "settings.toast.apiPortChanged": "Porta de escuta atualizada",
+  "settings.toast.apiPortInvalid": "A porta deve ficar entre 1024 e 65535",
+  "settings.toast.apiResetDone": "Token redefinido — o token antigo não funciona mais",
+  "shortcuts.r.deleteAsset": "Excluir os ativos selecionados",
+  "shortcuts.h.deleteAsset": "Vão para a lixeira (restaure em Lixeira, à esquerda)",
+  "app.toast.drop_folder_on_trash": "A lixeira só aceita ativos, não pastas",
+  "app.toast.drop_folder_on_trash_detail": "Para excluir uma pasta inteira: clique com o botão direito na pasta → Excluir pasta",
+  "app.toast.drop_ext_on_trash": "A lixeira só aceita ativos da biblioteca: arraste os arquivos primeiro para uma pasta da biblioteca e depois para a lixeira"
 }

@@ -325,6 +325,8 @@ type DropTarget =
   | { kind: "coll"; id: number }
   | { kind: "snap"; id: number }
   | { kind: "dir"; path: string }
+  /* 侧栏「回收站」行：拖素材到这里 = 移到回收站（和右键「移到回收站」同一个确认框） */
+  | { kind: "trash" }
   | { kind: "titlebar" }
   /* 明确「这里不能放」的落点：`reason` 是给用户看的那句话选哪一条用的
      （目前只有 `auto`：自动标签由规则推导，手工塞不进去）。 */
@@ -3295,8 +3297,18 @@ export default function App() {
     [tagFilter, tags, collFilter, colls, snapFilter, snaps, applyTag, addToColl, dropToSnapshot, toast]
   );
 
-  const dragDropRef = useRef({ tag: applyTag, coll: addToColl, snap: dropToSnapshot, head: dropOnHead });
-  dragDropRef.current = { tag: applyTag, coll: addToColl, snap: dropToSnapshot, head: dropOnHead };
+  /** 拖到侧栏「回收站」行松手（owner 2026-12-25）：走和右键「移到回收站」同一个 `doDelete`
+      （确认框 → `source.remove` 进 Windows 回收站 + 摘索引 → toast → 刷新）。 */
+  const dropOnTrash = useCallback(
+    (paths: string[]) => {
+      if (!paths.length) return;
+      void doDelete(paths, t("app.common.n_assets", { count: paths.length }));
+    },
+    [doDelete, t]
+  );
+
+  const dragDropRef = useRef({ tag: applyTag, coll: addToColl, snap: dropToSnapshot, head: dropOnHead, trash: dropOnTrash });
+  dragDropRef.current = { tag: applyTag, coll: addToColl, snap: dropToSnapshot, head: dropOnHead, trash: dropOnTrash };
 
   /* ---------------- 窗口内拖拽：自己画浮层、自己判落点 ----------------
      为什么不用系统拖放做窗口内的拖动（owner 2026-11-19 连着两次反馈的根因）：
@@ -3381,7 +3393,7 @@ export default function App() {
 
     const hit =
       el?.closest<HTMLElement>(
-        "[data-drop-tag],[data-drop-coll],[data-drop-snap],[data-drop-head],[data-dir-path]"
+        "[data-drop-tag],[data-drop-coll],[data-drop-snap],[data-drop-head],[data-dir-path],[data-drop-trash]"
       ) ?? null;
     if (hit !== hotRef.current) {
       hotRef.current?.removeAttribute("data-hot");
@@ -3552,6 +3564,8 @@ export default function App() {
     if (denyEl?.dataset.dropDeny) return { kind: "deny", reason: denyEl.dataset.dropDeny };
     const row = el.closest<HTMLElement>("[data-dir-path]");
     if (row?.dataset.dirPath) return { kind: "dir", path: row.dataset.dirPath };
+    /* 侧栏底栏「回收站」行（Tree.tsx `data-drop-trash`）：拖素材到这里 = 移到回收站 */
+    if (el.closest<HTMLElement>("[data-drop-trash]")) return { kind: "trash" };
     /* 标题栏没有 data-* 标记（属于 Chrome 组件，不给拖拽开洞），
        只读 class 就够：它整条都是窗口拖动区，不会和别的落点重叠 */
     if (el.closest(".titlebar")) return { kind: "titlebar" };
@@ -3600,6 +3614,15 @@ export default function App() {
         else {
           toast(t("app.toast.drop_folder_on_shelf"), true, t("app.toast.drop_folder_on_shelf_detail"));
         }
+        return;
+      }
+      /* 回收站只收素材条目：拖的是目录树里的文件夹（ids === null）就明说删文件夹该走右键 */
+      if (hit.kind === "trash") {
+        if (!ids?.length) {
+          toast(t("app.toast.drop_folder_on_trash"), true, t("app.toast.drop_folder_on_trash_detail"));
+          return;
+        }
+        void dragDropRef.current.trash(paths);
         return;
       }
       /* 标题栏对窗口内拖拽没有语义（标题栏是"导入到库根"，只有外部文件才谈得上导入） */
@@ -3676,6 +3699,11 @@ export default function App() {
         /* 标题栏 = 导入到当前库根；其余区域（含拖到某个目录行）= 当前打开的文件夹。
            外部文件的语义是"放进我正在看的这里"，不按目录行改写目标（那还会让人以为文件被移走了）。 */
         const dest = hit?.kind === "titlebar" ? currentLibRootPath() : cur?.path ?? null;
+        if (hit?.kind === "trash") {
+          /* 回收站只收「已经在库里的素材」：外部文件先入库，才能再拖进回收站 */
+          toast(t("app.toast.drop_ext_on_trash"), true);
+          return;
+        }
         if (!dest) {
           /* 静默失败最气人：用户松手看不到任何反应，只会以为功能坏了 */
           toast(t("app.toast.import_need_folder"), true);
@@ -3859,7 +3887,7 @@ export default function App() {
          面板展开/收起有动画，松手那一刻行可能刚滑走几像素 —— 命中不到任何落点时，
          退回"最后一次高亮的那一行"（只在不远处才认，避免误投到隔壁行）。 */
       const hitEl = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
-      const within = "[data-drop-tag],[data-drop-coll],[data-drop-snap],[data-drop-head],[data-dir-path]";
+      const within = "[data-drop-tag],[data-drop-coll],[data-drop-snap],[data-drop-head],[data-dir-path],[data-drop-trash]";
       let el = hitEl;
       const hot = hotRef.current;
       if (hot && !hitEl?.closest(within)) {
@@ -5357,6 +5385,30 @@ export default function App() {
         pickMany(items.map((v) => v.id), false);
         return;
       }
+      /* Delete / Backspace = 删除选中的素材（进回收站）。
+         owner 2026-12-25 报「Delete 删不了素材」：主窗以前根本没绑这两个键（只有灵感板/截图
+         标注面板里才有），右键菜单和命令面板里删除是通的。现在和右键「移到回收站」同一条路：
+         `doDelete` → 确认框（写明文件数/大小、说清进回收站）→ `source.remove`（Windows 回收站 +
+         摘索引）→ toast → 刷新。边界：
+           · 只认素材页（`page === "assets"`）：回收站页里 Delete 不该删库里的素材；
+           · 文本输入框 / 文本框里不触发（上面的 isTextEntry 早退，原生删除照旧）；
+           · 长按不连发（`e.repeat`）：一次确认框只对应一次删除；
+           · 没选中就什么都不做（不 preventDefault，让键照常冒泡）。 */
+      if (
+        (e.key === "Delete" || e.key === "Backspace") &&
+        page === "assets" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        const paths = selPaths.length ? selPaths : selected ? [selected.path] : [];
+        if (paths.length) {
+          e.preventDefault();
+          if (e.repeat) return;
+          void doDelete(paths, t("app.common.n_assets", { count: paths.length }));
+          return;
+        }
+      }
       if (e.key === " " && (lightbox !== null || selected)) {
         /* 空格 = 大图开关（owner 2026-11-22）：已经开着就关，不再「重新打开 / 翻页」。
            长按的自动重复会变成疯狂开合，直接丢掉 repeat。 */
@@ -5500,7 +5552,7 @@ export default function App() {
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected, items, lightbox, settingsOpen, shortcutsOpen, tools, ctx, selectedIds, openPeek, detailPop, page, trashShown, cmdkOpen, tagPrompt, snapPrompt, snapFilter, collFilter, tagFilter, toast, t]);
+  }, [selected, items, lightbox, settingsOpen, shortcutsOpen, tools, ctx, selectedIds, openPeek, detailPop, page, trashShown, cmdkOpen, tagPrompt, snapPrompt, snapFilter, collFilter, tagFilter, toast, t, doDelete, selPaths]);
 
   /* Ctrl + 滚轮 = 缩略图大小（owner 2026-11-21）。
      顶栏那根滑杆（120 / 176 / 260）的另一种按法：手停在网格上就能调，不用去够滑杆。

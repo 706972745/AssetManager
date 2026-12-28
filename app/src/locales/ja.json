@@ -3,7 +3,7 @@
   "nav.libs": "ライブラリ",
   "nav.appearance": "外観",
   "nav.cache": "キャッシュとインデックス",
-  "nav.plugins": "プラグイン",
+  "nav.plugins": "プラグインと連携",
   "nav.backup": "ライブラリデータとバックアップ",
   "nav.shortcuts": "ショートカット",
   "nav.update": "アップデート",
@@ -47,7 +47,7 @@
   "tree.reveal_lib": "エクスプローラーでメディアライブラリを開く",
   "tree.reveal_lib_tip": "このメディアライブラリのフォルダーをエクスプローラーで開く",
   "tree.trash": "ごみ箱",
-  "tree.trash_tip": "Windows のごみ箱を開く（削除したものはここに入り、復元できます）",
+  "tree.trash_tip": "ゴミ箱を開く（削除した素材はまずここに入り、元に戻せます）。素材をこの行へ直接ドラッグすることもできます",
   "tree.about": "このアプリについて",
   "tree.shortcuts": "ショートカット",
   "tree.shortcuts_tip": "ショートカット一覧",
@@ -112,7 +112,6 @@
   "topbar.rating_at_least": "{n} 以上",
   "topbar.format": "形式",
   "topbar.all_formats": "すべての形式",
-
   "app.batch.title": "一括操作",
   "app.batch.selected": "{count} 件を選択中",
   "app.batch.tag": "タグ付け",
@@ -126,7 +125,6 @@
   "app.batch.move_tip": "表示中のフォルダーへ移動",
   "app.batch.clear": "選択を解除",
   "app.batch.clear_tip": "選択を解除 (Esc)",
-
   "app.cmd.settings": "環境設定を開く",
   "app.cmd.add_lib": "ライブラリを追加…",
   "app.cmd.snap_new": "新しいスナップショット",
@@ -161,7 +159,6 @@
   "app.cmd.export": "ユーザーデータを書き出す (.D-AssetManager、ライブラリごと)",
   "app.cmd.export_zip": "ライブラリ全体を ZIP で書き出す（日付付き）",
   "app.cmd.recycle": "システムのごみ箱を開く",
-
   "app.common.cancel": "キャンセル",
   "app.common.delete": "削除",
   "app.common.delete_coll": "コレクションを削除",
@@ -185,7 +182,6 @@
   "app.common.snapshot": "スナップショット",
   "app.common.this_n_items": "この {count} 件",
   "app.common.this_snapshot": "このスナップショット",
-
   "app.cmd.kw_settings": "設定 環境設定 オプション",
   "app.cmd.kw_add_lib": "ライブラリ フォルダー 追加",
   "app.cmd.kw_snap_new": "スナップショット コレクション ブックマーク 新規",
@@ -218,7 +214,6 @@
   "app.cmd.kw_export": "書き出し バックアップ ユーザーデータ ライブラリごと",
   "app.cmd.kw_export_zip": "書き出し zip 圧縮 バックアップ まとめる ライブラリ",
   "app.cmd.kw_recycle": "ごみ箱 削除",
-
   "app.dialog.snap_add_selected": "選択した画像をスナップショットに追加",
   "app.dialog.snap_add_selected_a": "選択した",
   "app.dialog.snap_add_selected_b": "画像がスナップショットに記録されます。移動もコピーもされず、どの画像かを覚えておくだけです。",
@@ -297,7 +292,6 @@
   "app.dialog.empty_trash_body": "ごみ箱内のファイルは完全に削除されます（まずシステムのごみ箱に入るので、もう一度チャンスがあります）。",
   "app.dialog.purge_trash_title": "{count} 件を完全に削除しますか？",
   "app.dialog.purge_trash_body": "ごみ箱から完全に消えます（先にシステムのごみ箱へ入るので、もう一度だけ取り戻せます）。",
-
   "app.empty.no_collections": "コレクションはまだありません",
   "app.empty.no_collections_hint": "サイドバーのコレクション欄で + をクリックすると作成できます",
   "app.empty.no_colls_lib": "このライブラリにはまだコレクションがありません — コレクション欄の「+ コレクション」をクリック",
@@ -310,7 +304,6 @@
   "app.empty.filtered_body": "条件を変えるか、絞り込みを解除するとこの場所のすべてが表示されます。",
   "app.empty.clear_filter": "絞り込みを解除",
   "app.empty.clear_search": "検索をクリア",
-
   "app.filter.clear": "フィルターを解除",
   "app.filter.dominant_color": "主要な色：{color}",
   "app.filter.rating": "評価：{n} 以上",
@@ -321,7 +314,6 @@
   "app.filter.remove_one": "絞り込みを解除：{name}",
   "app.shelf.source": "{libs} から",
   "app.shelf.snap_missing": "{n} 件が見つかりません",
-
   "app.lightbox.prev": "前へ (←)",
   "app.lightbox.next": "次へ (→)",
   "app.lightbox.close": "閉じる (Esc)",
@@ -329,7 +321,6 @@
   "app.lightbox.zoom_hint": "ドラッグで移動 · ダブルクリックでリセット · ミニマップをドラッグでジャンプ",
   "app.lightbox.zoom_hint_plain": "スクロールで拡大 · ダブルクリックでリセット",
   "app.lightbox.mini_hint": "ドラッグで移動",
-
   "app.menu.add_folder": "ライブラリにフォルダーを追加",
   "app.menu.add_to_coll": "コレクションに追加…",
   "app.menu.add_to_coll_n": "コレクションに追加…（{count} 件）",
@@ -406,15 +397,12 @@
   "app.menu.trash_n": "{count} 件をごみ箱へ移動",
   "app.menu.undo": "直前の操作を元に戻す",
   "app.menu.redo": "やり直す",
-
   "app.progress.batch": "バッチ",
   "app.progress.loading": "読み込み中 · {count} 件読み込み済み",
   "app.progress.scanning": "スキャン中 · {dirs} フォルダー / {files} ファイル",
-
   "app.tag_edit.board": "ムードボード",
   "app.tag_edit.only_this_tag": "このタグだけを表示",
   "app.tag_edit.remove_from_assets": "アセットから外す",
-
   "app.toast.auto_tag_denied": "「{tag}」を提案しなくなりました",
   "app.toast.auto_tag_denied_detail": "元に戻すには：設定 → 一般 → 自動タグの提案を復元",
   "app.toast.auto_tags_restored": "自動タグの提案をすべて復元しました",
@@ -549,7 +537,6 @@
   "app.toast.zip_oversized": "{count} 個のファイルが 1 アーカイブの上限を超えています",
   "app.toast.zip_parts": "{count} 個に分割しました",
   "app.toast.zip_skipped": "{count} 枚が見つからず、除外しました",
-
   "settings.title": "設定",
   "settings.dialogAria": "設定",
   "settings.clearSearch": "クリア",
@@ -643,7 +630,6 @@
   "settings.exportPackageHint": "現在のライブラリのすべての元画像をまとめます（マニフェスト付き：パス / 評価 / メモ / 手動タグ）。別のマシンでパックをダブルクリックすると読み込めます",
   "settings.exportPackageHintLib": "「{name}」のすべての元画像をまとめます（マニフェスト付き：パス / 評価 / メモ / 手動タグ）。別のマシンでパックをダブルクリックすると読み込めます",
   "settings.toast.packageExported": "{count} 枚を書き出しました → {file}",
-
   "settings.exportZip": "ライブラリ全体を書き出す (ZIP)",
   "settings.exportZipHint": "現在のライブラリの元画像とライブラリデータを通常の zip にまとめます。ファイル名に日付が入り、フォルダー構造は保持され、アプリのデータは _AssetManager/ に入ります。4 GB を超えると自動で分割します。ライブラリが複数ある場合は先にどれかを尋ねます",
   "settings.exportZipHintLib": "「{name}」の元画像とライブラリデータを通常の zip にまとめます。ファイル名に日付が入り、フォルダー構造は保持され、アプリのデータは _AssetManager/ に入ります。4 GB を超えると自動で分割し、一般的な解凍ツールで開けます。ライブラリが複数ある場合は先にどれかを尋ねます",
@@ -691,7 +677,6 @@
   "settings.effectiveDir": "現在有効：",
   "settings.pendingRestart": " · 変更済み — 再起動後に反映されます",
   "settings.relaunch": "今すぐ再起動",
-
   "shortcuts.closeEsc": "閉じる (Esc)",
   "shortcuts.footer": "外へのドラッグ / 移動は常にディスク上の元ファイルに作用します。サムネイルは表示専用です。",
   "shortcuts.hkSnipHint": "システム全体：アプリがフォーカスされていなくても動作します",
@@ -800,7 +785,6 @@
   "shortcuts.grpWindow": "ウィンドウ",
   "shortcuts.r.toggleMain": "メインウィンドウを表示 / 非表示",
   "shortcuts.h.toggleMain": "システム全体：前面にあるときは隠し、隠れているときは呼び戻します",
-
   "update.blockedSystem": "このリリースはシステム全体へのインストール (MSI) のため、サイレント更新には UAC の確認が必要です。「リリースページを開く」をクリックし、新しいインストーラーをダウンロードして手動でインストールしてください。",
   "update.blockedPortable": "このコピーはインストール記録のないフォルダーから直接実行されているため、自己上書きできません。「リリースページを開く」をクリックして新しいインストーラーをダウンロードしてください。",
   "update.blockedNoAsset": "このリリースには NSIS インストーラーがないため、手動でダウンロードするしかありません。",
@@ -833,7 +817,6 @@
   "update.skippedNote": " · このバージョンはスキップ済みのため、再度通知しません",
   "update.neverChecked": "まだ確認していません。「今すぐ確認」をクリックしてリモートのバージョン番号を取得してください。",
   "update.desktopOnly": "ブラウザプレビューではアップデートの確認やインストーラーのダウンロードができません。デスクトップ版をご利用ください。",
-
   "tools.title": "ツール",
   "tools.closeEsc": "閉じる (Esc)",
   "tools.tabDupes": "重複アセット",
@@ -888,7 +871,6 @@
   "tools.toast.renamePreviewBad": "プレビュー：{count} 件、{bad} 件はリネームできません",
   "tools.toast.renamed": "{ok} 件をリネームしました",
   "tools.toast.renamedSome": "{ok} 件をリネーム、{bad} 件失敗",
-
   "lib.exportZipTip": "このライブラリを zip で書き出す（ファイル名に日付、このライブラリのみ）",
   "lib.exportDataTip": "このライブラリのユーザーデータのみを書き出す（評価 / メモ / タグ / グループ、.D-AssetManager）",
   "lib.addDesktopOnly": "ブラウザプレビューではライブラリを追加できません",
@@ -904,7 +886,6 @@
   "lib.emptyTitle": "まだ自分のライブラリを追加していません",
   "lib.emptyHint": "右上の「フォルダーを追加…」をクリックし、アセットのフォルダーを選んでください。アプリは読むだけで索引を作り、ファイルには一切触れません。上の内蔵スクリーンショットライブラリはアプリのもので、3 つの枠には含まれません。",
   "lib.foot": "ライブラリは「フォルダーがある場所」です。索引とサムネイルキャッシュは別の場所にあります（「キャッシュとインデックス」ページ参照）— この 2 つは別物です。",
-
   "board.shift_pan_unavailable": "Shift+スクロールでのウィンドウ移動は利用できません（このウィンドウにウィンドウ権限がありません）",
   "board.group_need_two": "先に Shift クリックで 2 つ以上選択し、Ctrl+G でグループ化します",
   "board.group_done": "{n} 件をグループ化しました。メンバーをドラッグするとグループ全体が移動します",
@@ -1014,7 +995,6 @@
   "board.close_tip": "閉じる (Esc)",
   "board.unit_image": " 枚",
   "board.missing_count": " · {n} 件見つかりません",
-
   "dock.pin": "ピン留め",
   "dock.pinned": "ピン留め済み",
   "dock.pin_tip_on": "解除（ポインターが離れると再び折りたたみます）",
@@ -1071,7 +1051,6 @@
   "dock.snap.row_tip": "{name} | {n} 枚 | クリックで絞り込み、ダブルクリックで名前を変更、右クリックでその他",
   "dock.snap.empty": "最初のスナップショットを作成",
   "dock.snap.empty_tip": "スナップショットは画像を記録するだけでファイルは移動しません。タグを右クリック → その画像をスナップショットに追加することもできます",
-
   "chrome.undo": "直前の操作を元に戻す (Ctrl+Z)",
   "chrome.add_folder": "アセットフォルダーを追加",
   "chrome.rescan": "再スキャン",
@@ -1170,7 +1149,6 @@
   "chrome.add_n_tags": "{n} 個のタグを追加",
   "chrome.add_tag": "タグを追加",
   "chrome.tags_empty": "タグはまだありません。上に名前を入力して Enter を押すか、既存のタグから選んでください。",
-
   "tag.edit_tag": "タグを編集",
   "tag.edit_rule": "自動タグを編集",
   "tag.edit_group": "グループを編集",
@@ -1217,7 +1195,6 @@
   "types.kind_other": "その他",
   "types.num_wan": "{n} ×10⁴",
   "types.num_yi": "{n} ×10⁸",
-
   "snip.group_shape": "図形",
   "snip.group_brush": "ブラシ",
   "snip.group_text": "テキスト",
@@ -1301,7 +1278,6 @@
   "snip.keys_undo": "元に戻す / やり直す（Shift を追加）",
   "snip.keys_copy": "コピー / ライブラリに保存",
   "snip.keys_nudge": "選択範囲を微調整（Shift でサイズ変更）",
-
   "about.version": "バージョン {version} · GPL-3.0",
   "about.desc": "インデックス方式のアセットマネージャー。フォルダーを読み取るだけで、元ファイルは移動しません。画像を探し、タグを付け、ムードボードを作り、デザインアプリへドラッグ — すべて 1 つのウィンドウで。",
   "about.featuresAria": "できること",
@@ -1325,7 +1301,6 @@
   "about.stillEarly.disclaimer": "「原始株主」は呼び名にすぎません。株式、所有権、配当、議決権のいずれも伴いません。このプロジェクトは GPL-3.0 でオープンソース化されており、コードはこのライセンスに従うすべての人のものです。作者であることは保ちますし、オープンソースであり続ける約束も保ちます。",
   "about.stillEarly.alipay": "Alipay",
   "about.stillEarly.wechat": "WeChat",
-
   "mock.scan": "ブラウザプレビューではスキャンできません。デスクトップ版をご利用ください",
   "mock.drag_out": "ブラウザプレビューでは外へのドラッグに対応していません。デスクトップ版をご利用ください",
   "mock.rebuild_index": "ブラウザプレビューではインデックスの再構築に対応していません。デスクトップ版をご利用ください",
@@ -1648,5 +1623,58 @@
   "app.toast.pluginCenterPanelUninstalled": "プラグインセンターパネルをアンインストールしました",
   "app.toast.pluginCenterPanelFailed": "プラグインセンターパネルのダウンロードに失敗しました",
   "app.toast.pluginCenterOpenFailed": "プラグインセンターを開けませんでした",
-  "app.toast.pluginCenterUpdated": "プラグインセンターパネルを v{version} に更新しました"
+  "app.toast.pluginCenterUpdated": "プラグインセンターパネルを v{version} に更新しました",
+  "settings.pluginsRuntime": "プラグインランタイム",
+  "settings.runtimesSub": "プラグインのランタイム（Python / Node.js）。同梱されていません。プラグインが必要とするときだけダウンロードし、不要になったら削除できます。",
+  "settings.rtUsing": "使用中: {plugins}",
+  "settings.rtUsingNone": "使用中のプラグインなし",
+  "settings.rtRunning": "{count} 個が実行中",
+  "settings.rtMissing": "未インストール",
+  "settings.rtMissingHint": "未インストール — 依存するプラグインはシステムのインタプリタにフォールバックします",
+  "settings.rtDownload": "ランタイムをダウンロード",
+  "settings.rtDownloadHint": "GitHub からダウンロードし、アプリのデータフォルダーにインストールします（Python 約 19 MB、Node 約 32 MB）",
+  "settings.rtDelete": "ランタイムを削除",
+  "settings.rtDeleteHint": "容量を解放します。いつでもワンクリックで再ダウンロードできます",
+  "settings.rtConfirmDelete": "{label} を削除しますか？\n使用中のプラグイン（{plugins}）はシステムのインタプリタにフォールバックし、なければ有効化できません。\nいつでもここからワンクリックで再ダウンロードできます。",
+  "settings.rtDownloading": "ダウンロード中… {percent}%",
+  "settings.rtExtracting": "展開とインストール中…",
+  "settings.rtBundled": "インストール済み · {size} MB",
+  "settings.rtSystemFound": "システム: {version}",
+  "settings.rtUpdateAvailable": "更新があります: {version}",
+  "settings.rtUpdateHint": "アンインストール後に再ダウンロードすると最新版になります",
+  "settings.rtDlFailed": "ダウンロード失敗: {error}",
+  "settings.api": "ローカル API",
+  "settings.apiSub": "スクリプト・他のプログラム・AI エージェントのための窓口。127.0.0.1 のみで待ち受け、既定ではオフです。",
+  "settings.apiEnable": "ローカル API を有効にする",
+  "settings.apiEnableHint": "オンにするとループバックで HTTP を提供し、オフではどのポートも占有しません。",
+  "settings.apiOff": "オフ：外部プログラムは接続できません",
+  "settings.apiPort": "ポート",
+  "settings.apiPortAuto": "自動",
+  "settings.apiPortHint": "空欄なら空きポートを自動選択します。変更は即時反映されます",
+  "settings.apiPortFallback": "{port} は使用中のため、ランダムポートに切り替えました",
+  "settings.apiToken": "アクセストークン",
+  "settings.apiCopy": "コピー",
+  "settings.apiCopyDone": "コピーしました",
+  "settings.apiReset": "トークンをリセット",
+  "settings.apiReveal": "表示",
+  "settings.apiHide": "隠す",
+  "settings.apiDangerous": "危険な操作を許可",
+  "settings.apiDangerousHint": "プラグインの有効化・設定変更など、データや状態を変える操作は既定で一律拒否されます。オンにしたうえで、下のリストで誰に許可するかもチェックしてください。",
+  "settings.apiDangerousAllow": "重大な操作を許可する相手",
+  "settings.apiDangerousAllowHint": "api / mcp をチェックするとそのカテゴリ全体（名前付きクライアントを含む）を許可します。個別に許可するには mcp:名前 を追加してください。",
+  "settings.apiClientApi": "ローカル API（スクリプト）",
+  "settings.apiClientMcp": "MCP",
+  "settings.apiClientAdd": "追加",
+  "settings.apiClientAddHint": "mcp:claude",
+  "settings.apiClientAddBad": "mcp:claude や api:backup の形式（コロンの前は api / mcp）",
+  "settings.toast.apiOn": "ローカル API を有効にしました（ポート {port}）",
+  "settings.toast.apiOff": "ローカル API をオフにしました",
+  "settings.toast.apiPortChanged": "待ち受けポートを更新しました",
+  "settings.toast.apiPortInvalid": "ポートは 1024 から 65535 の間で指定してください",
+  "settings.toast.apiResetDone": "トークンをリセットしました。旧トークンは無効になりました",
+  "shortcuts.r.deleteAsset": "選択した素材を削除",
+  "shortcuts.h.deleteAsset": "ゴミ箱へ移動（左の「ゴミ箱」から元に戻せます）",
+  "app.toast.drop_folder_on_trash": "ゴミ箱に入れられるのは素材だけで、フォルダーは対象外です",
+  "app.toast.drop_folder_on_trash_detail": "フォルダーごと削除するには：フォルダーを右クリック → フォルダーを削除",
+  "app.toast.drop_ext_on_trash": "ゴミ箱に入れられるのはライブラリ内の素材だけです：先にファイルをライブラリのフォルダーへドラッグし、それからゴミ箱へドラッグしてください"
 }

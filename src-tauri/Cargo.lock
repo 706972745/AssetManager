@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "assetmanager"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "am-core",
  "base64 0.22.1",
@@ -120,6 +120,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-autostart",
  "tauri-plugin-global-shortcut",
+ "windows-sys 0.59.0",
  "zip",
 ]
 

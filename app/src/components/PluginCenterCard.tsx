@@ -86,19 +86,26 @@ export function PluginCenterCard({
     return () => window.removeEventListener("workshop-panel-changed", refresh);
   }, [refresh]);
 
-  /* 自动更新开关的初值：后端 `ui-prefs.json` 那份（字段缺省 = 默认开） */
+  /* 自动更新开关：初值来自后端 `ui-prefs.json`（字段缺省 = 默认开）。
+     AM-0046：本地 API 用 `PUT /settings` 改了这个偏好 → 后端广播 `ui-prefs:changed`，
+     这里跟着重读一次 —— 不监听的话，API 改了开关，设置页还停在旧值上，用户以为没改成。 */
   useEffect(() => {
     let live = true;
-    void source
-      .uiPrefsGet()
-      .then((p) => {
-        if (live) setAuto(p.pluginCenterAutoUpdate !== false);
-      })
-      .catch(() => {
-        if (live) setAuto(true);
-      });
+    const load = () => {
+      void source
+        .uiPrefsGet()
+        .then((p) => {
+          if (live) setAuto(p.pluginCenterAutoUpdate !== false);
+        })
+        .catch(() => {
+          if (live) setAuto(true);
+        });
+    };
+    load();
+    const off = onAppEvent<null>("ui-prefs:changed", load);
     return () => {
       live = false;
+      off();
     };
   }, []);
 

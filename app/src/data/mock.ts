@@ -1216,6 +1216,57 @@ export const mockSource: Source = {
   async pluginInvoke() {},
   async pluginOpenLog() {},
 
+  /* ---------------- 本地 API（AM-0045 · M2） ----------------
+     浏览器预览里没有本地 API 后端：状态恒「未开启」，改配置抛一句人话。 */
+  async apiGet() {
+    return {
+      enabled: false,
+      requestedPort: 0,
+      token: "",
+      dangerous: false,
+      dangerousAllow: [],
+      port: 0,
+      pid: 0,
+      version: "0.0.0",
+      running: false,
+      portFallback: false,
+    };
+  },
+  async apiSetEnabled() {
+    throw new Error("浏览器预览里没有本地 API");
+  },
+  async apiSetPort() {
+    throw new Error("浏览器预览里没有本地 API");
+  },
+  async apiResetToken() {
+    throw new Error("浏览器预览里没有本地 API");
+  },
+  async apiSetDangerous() {
+    throw new Error("浏览器预览里没有本地 API");
+  },
+  async apiSetAllowedClients() {
+    throw new Error("浏览器预览里没有本地 API");
+  },
+
+  /* ---------------- 插件运行时管理（AM-0045 · M5） ----------------
+     浏览器预览里没有运行时管理后端：状态给两个「未安装」占位行，
+     下载/删除抛一句人话（预览里确实干不了），远端版本回空表。 */
+  async runtimesStatus() {
+    return [
+      { kind: "python", label: "Python", dir: null, version: null, sizeMb: null, systemVersion: null, pluginsUsing: [], pluginsRunning: 0 },
+      { kind: "node", label: "Node.js", dir: null, version: null, sizeMb: null, systemVersion: null, pluginsUsing: [], pluginsRunning: 0 },
+    ];
+  },
+  async runtimesRemoteVersions() {
+    return {};
+  },
+  async runtimeDownload() {
+    throw new Error("浏览器预览里没有插件运行时");
+  },
+  async runtimeDelete() {
+    throw new Error("浏览器预览里没有插件运行时");
+  },
+
   /* ---------------- 插件中心面板（AM-0042 · M3） ----------------
      浏览器预览里没有 Tauri 后端、没有面板窗口：
      - 状态恒「未装」（设置页显示「下载插件中心面板」，标题栏 Puzzle 不渲染）；

@@ -8,6 +8,8 @@ import { DataFolderCard } from "./DataFolderCard";
 import { LibraryCard } from "./LibraryCard";
 import { UpdateSection } from "./UpdateSection";
 import { PluginsCard } from "./PluginsCard";
+import { RuntimeManager } from "./RuntimeManager";
+import { ApiCard } from "./ApiCard";
 import { PluginCenterCard } from "./PluginCenterCard";
 import { onAppEvent } from "../data/source";
 import { LangSelect } from "./LangSelect";
@@ -50,8 +52,8 @@ const NAV: { key: SettingsKey; label: string; tk: TKey; icon: string }[] = [
   { key: "libs", label: "素材库", tk: "nav.libs", icon: "folder" },
   { key: "appearance", label: "外观", tk: "nav.appearance", icon: "image" },
   { key: "cache", label: "缓存与索引", tk: "nav.cache", icon: "database" },
-  /* AM-0039：插件（放「缓存与索引」之后、「库数据与备份」之前） */
-  { key: "plugins", label: "插件", tk: "nav.plugins", icon: "puzzle" },
+  /* AM-0039：插件（放「缓存与索引」之后、「库数据与备份」之前）；AM-0045 起与 FM 同样叫「插件与集成」 */
+  { key: "plugins", label: "插件与集成", tk: "nav.plugins", icon: "puzzle" },
   { key: "backup", label: "库数据与备份", tk: "nav.backup", icon: "download" },
   { key: "shortcuts", label: "快捷键", tk: "nav.shortcuts", icon: "keyboard" },
   { key: "update", label: "更新", tk: "nav.update", icon: "refresh" },
@@ -1122,6 +1124,38 @@ export function Settings({
             kw: `${t("settings.pluginsInstallZip")} ${t("settings.pluginsOpenDir")}`,
             bare: true,
             node: <PluginsCard onToast={onToast} />,
+          },
+        ],
+      },
+      {
+        /* ---- 插件运行时管理（AM-0045 · M5）----
+           第二张 `key: "plugins"` 分组（tk 必须与前后两张不同，React key 是 `${g.key}:${g.tk}`）。
+           内容全是 `RuntimeManager` 自己（`bare` 行）：Python / Node.js 状态、下载、删除。 */
+        key: "plugins",
+        tk: "settings.pluginsRuntime",
+        rows: [
+          {
+            id: "runtimes",
+            label: t("settings.pluginsRuntime"),
+            kw: `${t("settings.rtDownload")} ${t("settings.rtDelete")} ${t("settings.rtMissing")}`,
+            bare: true,
+            node: <RuntimeManager onToast={onToast} />,
+          },
+        ],
+      },
+      {
+        /* ---- 本地 API（AM-0045 · M2）----
+           独立 `key: "plugins"` 分组（tk 与其它几张不同）。开关/端口/令牌/危险二道闸全在
+           `ApiCard` 里，后端 `src-tauri/src/api.rs` + `<data>/api.json`。 */
+        key: "plugins",
+        tk: "settings.api",
+        rows: [
+          {
+            id: "api",
+            label: t("settings.api"),
+            kw: `${t("settings.apiEnable")} ${t("settings.apiPort")} ${t("settings.apiToken")} ${t("settings.apiDangerous")}`,
+            bare: true,
+            node: <ApiCard onToast={onToast} />,
           },
         ],
       },

@@ -1,6 +1,6 @@
 [package]
 name = "assetmanager"
-version = "0.8.4"
+version = "0.8.5"
 description = "AssetManager · 百万级素材管理器"
 authors = ["AssetManager"]
 edition = "2021"
@@ -49,6 +49,11 @@ base64 = "0.22"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "blocking", "rustls"] }
 # 安装包校验：只信 GitHub Asset 的 digest，下完与安装前各算一次
 sha2 = "0.10"
+
+# AM-0048（M4 上传）：上传令牌用 Windows DPAPI（当前用户作用域）加密落盘。
+# 只在 Windows 目标上编：Linux CI 构建不需要它（`dpapi()` 有非 Windows 回退）。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [profile.release]
 codegen-units = 1

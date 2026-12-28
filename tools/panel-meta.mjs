@@ -15,9 +15,11 @@
  *   3. 产物里出现 GitHub 令牌前缀就拒绝（安全红线，见 {@link findToken}）。
  *
  * 与 FontManager 的差异（AM-0042 D-10）：
- * - `HIGHEST_PUBLISHED = "0.0.0"`：`Manager-Workshop` 里**现在还没有**
- *   `panel-am-meta.json`（R1），第一次发布没有基线可比；因此 `current`
- *   缺失时**不 fail closed**，只用历史最高已发布版本当下限（照样保证严格递增）。
+ * - `HIGHEST_PUBLISHED = "1.0.3"`：首个 AM 面板产物（version 1.0.0）于 2026-12-24 随
+ *   `Manager-Workshop` release v1 发布；1.0.1（M4 上传）由 `b7b8a51`、1.0.2（AM-0050 下架）由
+ *   `0b94850`、**1.0.3（AM-0051 体验对齐 FontManager）由 `e63dd16`** 经 `sync-panel-meta.yml`
+ *   同步到 release v1（sha256 `8e968f2d…be5f`，119180 B）。发布后把常量抬到已发版本；
+ *   下一版从 `1.0.4` 起（`1.0.3` 会被 not-increasing 拒）。
  * - `GITHUB_CLIENT_ID` 之类公开 client_id 不在黑名单里，绝不能加进来 ——
  *   那会让每次构建都假红。
  */
@@ -29,11 +31,11 @@ const VERSION_RE = /^\d+\.\d+\.\d+$/;
 /**
  * 历史**已发布**的最高面板版本 —— 版本闸门的硬下限。
  *
- * ⚠️ **每发布一版把这里抬到刚发的版本**（AM 面板起手 `1.0.0`）。
+ * ⚠️ **每发布一版把这里抬到刚发的版本**（AM 面板起手 `1.0.0`，现为 `1.0.3`）。
  * 忘了抬的后果不是「发错版本」，而是下一个版本号被旧基线挡住并当场报错
  * （`not-increasing`），不会静默发出死版本。
  */
-export const HIGHEST_PUBLISHED = "0.0.0";
+export const HIGHEST_PUBLISHED = "1.0.3";
 
 /**
  * GitHub 令牌的**特征前缀**（ghp_/gho_/ghu_/ghs_ = 各类 PAT/OAuth/App 令牌，

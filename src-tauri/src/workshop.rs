@@ -7,11 +7,16 @@
 //! 4. 面板请求装 / 卸插件时，由 Rust 侧下载、校验、落盘（面板自己碰不到文件系统）；
 //! 5. 面板自动更新（4 道闸 + 互斥）。
 //!
+//! M4（AM-0048）起另管上传相关的 8 条端点（全部先过 `x-workshop-key`）：
+//! `GET /api/upload-token`、`GET /api/github/session`、`POST /api/github/device/{start,poll}`、
+//! `POST /api/github/logout`、`POST /api/blur-guard`、`POST /api/pick-{folders,packages}`。
+//! 上传本身（fork → blob → tree → commit → PR）由**面板**拿用户的 GitHub 令牌直接调
+//! `api.github.com`（令牌只在登录成功那一刻由 Rust 写 DPAPI 文件，面板要用时凭会话 key 取一次）。
+//!
 //! 不做什么（写在这里防止后人加）：
-//! - **不做** M4 的上传/GitHub 相关端点（`/api/upload-token`、`/api/github/*`、
-//!   `/api/pick-*`、`/api/blur-guard` 一个都没有）；
-//! - **不返回** `apiEnabled`（AC-42-12；本轮没有本地 API，别让面板提示用户去开一个不存在的开关）；
-//! - **不做**老 ID 停旧起新（`plugins::LEGACY_ID_ALIASES` 为空）。
+//! - **不返回** `apiEnabled`（AC-42-12；这本是 M2 的开关，面板不提示用户去开一个不存在的开关）；
+//! - **不做**老 ID 停旧起新（`plugins::LEGACY_ID_ALIASES` 为空）；
+//! - **不做**下架 / 维护者直删的面板 UI（takedown 另卡；面板只有上传与「我的提交」）。
 //!
 //! 硬约束（踩过 / 设计给定）：
 //! - 面板窗 label 必须是 `plugin-*` 前缀 → `ipc_guard::win_of` 归 `Win::Plugin` → 恒拒 IPC。
@@ -1123,7 +1128,7 @@ pub(crate) fn next_session(state: PanelState) -> Result<(u16, String), String> {
 ///
 /// Windows 走 `BCryptGenRandom`（`Cargo.toml` 没有 `rand`，见 D-06）；失败或非 Windows
 /// 回退到「时间纳秒 + pid + 进程内计数 + 栈地址」的 sha256 前 16 字节。
-fn random_hex32() -> String {
+pub(crate) fn random_hex32() -> String {
     #[cfg(windows)]
     {
         if let Some(s) = win_random_hex32() {
@@ -1348,6 +1353,15 @@ pub(crate) enum Route {
     ApiTourDoneGet,
     ApiIndexCacheGet,
     ApiIndexCachePost,
+    /* ── M4 上传（AM-0048）── */
+    ApiUploadToken,
+    ApiGithubSession,
+    ApiGithubDeviceStart,
+    ApiGithubDevicePoll,
+    ApiGithubLogout,
+    ApiBlurGuard,
+    ApiPickFolders,
+    ApiPickPackages,
     NotFound,
     MethodNotAllowed,
 }
@@ -1408,6 +1422,63 @@ pub(crate) fn route_of(method: &str, path: &str) -> Route {
                 Route::ApiIndexCachePost
             }
         }
+        /* M4 上传（AM-0048）：读型 GET、动作型 POST，错方法一律 405 */
+        "/api/upload-token" => {
+            if m == "GET" {
+                Route::ApiUploadToken
+            } else {
+                Route::MethodNotAllowed
+            }
+        }
+        "/api/github/session" => {
+            if m == "GET" {
+                Route::ApiGithubSession
+            } else {
+                Route::MethodNotAllowed
+            }
+        }
+        "/api/github/device/start" => {
+            if m == "POST" {
+                Route::ApiGithubDeviceStart
+            } else {
+                Route::MethodNotAllowed
+            }
+        }
+        "/api/github/device/poll" => {
+            if m == "POST" {
+                Route::ApiGithubDevicePoll
+            } else {
+                Route::MethodNotAllowed
+            }
+        }
+        "/api/github/logout" => {
+            if m == "POST" {
+                Route::ApiGithubLogout
+            } else {
+                Route::MethodNotAllowed
+            }
+        }
+        "/api/blur-guard" => {
+            if m == "POST" {
+                Route::ApiBlurGuard
+            } else {
+                Route::MethodNotAllowed
+            }
+        }
+        "/api/pick-folders" => {
+            if m == "POST" {
+                Route::ApiPickFolders
+            } else {
+                Route::MethodNotAllowed
+            }
+        }
+        "/api/pick-packages" => {
+            if m == "POST" {
+                Route::ApiPickPackages
+            } else {
+                Route::MethodNotAllowed
+            }
+        }
         other => match other.strip_prefix("/assets/") {
             Some(rel) => {
                 if m == "GET" {
@@ -1463,6 +1534,15 @@ pub(crate) fn handle_request(state: &PanelState, req: &HttpRequest) -> HttpRespo
         Route::ApiTourDoneGet => with_key(state, req, || api_tour_done_get(state)),
         Route::ApiIndexCacheGet => with_key(state, req, || api_index_cache_get(state)),
         Route::ApiIndexCachePost => with_key(state, req, || api_index_cache_set(state, req)),
+        /* M4 上传（AM-0048）：8 条全部先鉴权（with_key）再处理 */
+        Route::ApiUploadToken => with_key(state, req, || api_upload_token(state)),
+        Route::ApiGithubSession => with_key(state, req, || api_github_session(state)),
+        Route::ApiGithubDeviceStart => with_key(state, req, || api_github_device_start()),
+        Route::ApiGithubDevicePoll => with_key(state, req, || api_github_device_poll(state)),
+        Route::ApiGithubLogout => with_key(state, req, || api_github_logout(state)),
+        Route::ApiBlurGuard => with_key(state, req, || api_blur_guard(req)),
+        Route::ApiPickFolders => with_key(state, req, || api_pick_folders()),
+        Route::ApiPickPackages => with_key(state, req, || api_pick_packages()),
     }
 }
 
@@ -1674,6 +1754,685 @@ fn api_index_cache_set(state: &PanelState, req: &HttpRequest) -> HttpResponse {
         return HttpResponse::err(500, format!("替换清单缓存失败：{e}"));
     }
     HttpResponse::ok_json(json!({ "ok": true }))
+}
+
+/* ───────────────────────────── M4 · 上传（GitHub 设备码登录 + 选插件 / 选 zip）───────────────────────────── */
+
+/// GitHub OAuth App 的 `client_id`（Device Flow 没有 `client_secret`，可安全内置）。
+///
+/// 与 FontManager 用**同一个** OAuth App（同一个设备码端点、同一个 `public_repo` scope）。
+/// 留空 = 未配置：面板显示「软件还没有配置 OAuth App」而不是让用户对着 400 猜。
+pub const GITHUB_CLIENT_ID: &str = "Ov23lirUWCuWuZ2B8MGY";
+
+const GITHUB_DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
+const GITHUB_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+const GITHUB_USER_URL: &str = "https://api.github.com/user";
+/// fork 自己的仓库 + 开 PR 只需要写自己的公开仓：`public_repo` 够用，碰不到私有仓。
+/// **不加 `workflow`**（上游 main 有 `.github/workflows/*`，缺它时 merge-upstream 会被拒 → 走 Sync fork 引导）。
+pub(crate) const GITHUB_SCOPE: &str = "public_repo";
+const GITHUB_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 上传令牌文件名（住在 `<data>/` 下；DPAPI 加密，别的账号 / 别的机器解不开）。
+const UPLOAD_TOKEN_FILE: &str = "workshop-upload-token.bin";
+
+fn upload_token_path(state: &PanelState) -> PathBuf {
+    state.data.join(UPLOAD_TOKEN_FILE)
+}
+
+/// DPAPI 加解密（`encrypt=false` 为解密）。非 Windows 平台退回原样存 —— 本项目只发 Windows 包，
+/// Linux 构建只为 CI 能过，不该因为缺 DPAPI 就编不过。
+#[cfg(windows)]
+fn dpapi(encrypt: bool, data: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB,
+    };
+    /// 不弹任何 UI：面板是后台窗口，弹框会让调用方一直等
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        if encrypt {
+            CryptProtectData(
+                &input as *const CRYPT_INTEGER_BLOB,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input as *const CRYPT_INTEGER_BLOB,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        }
+    };
+    if ok == 0 {
+        return Err(format!("DPAPI 失败：{}", std::io::Error::last_os_error()));
+    }
+    // 出参的缓冲区是系统分配的，拷出来之后必须 LocalFree
+    let out =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    unsafe {
+        LocalFree(output.pbData as *mut core::ffi::c_void);
+    }
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+fn dpapi(encrypt: bool, data: &[u8]) -> Result<Vec<u8>, String> {
+    let _ = encrypt;
+    Ok(data.to_vec())
+}
+
+fn read_upload_token_at(path: &Path) -> Option<String> {
+    let raw = std::fs::read(path).ok()?;
+    let plain = dpapi(false, &raw).ok()?;
+    let token = String::from_utf8(plain).ok()?.trim().to_string();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+fn write_upload_token_at(path: &Path, token: &str) -> Result<(), String> {
+    let sealed = dpapi(true, token.as_bytes())?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败：{e}"))?;
+    }
+    // 先写临时文件再 rename：中途失败也不会留下半截密文（解不开 = 令牌凭空丢了）
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, &sealed).map_err(|e| format!("写令牌失败：{e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("落盘令牌失败：{e}"))?;
+    Ok(())
+}
+
+/// 一轮设备码登录的中间状态。**只存 device_code，不存令牌** ——
+/// 令牌只在拿到那一刻写进 DPAPI 文件，之后连进程内都不保留副本。
+struct PendingDevice {
+    device_code: String,
+    /// 轮询间隔（秒）。GitHub 回 `slow_down` 时要往上加，见 [`apply_slow_down`]。
+    interval: u64,
+    expires_at: Instant,
+}
+
+static PENDING_DEVICE: OnceLock<Mutex<Option<PendingDevice>>> = OnceLock::new();
+/// 当前登录名缓存：面板每次打开都会问一次会话，缓存住就不必每次都打 GitHub。
+static SESSION_LOGIN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+/// 失焦守位（AM 面板是普通窗口不隐藏，这里保留状态以便将来若加失焦即藏时少改一处）。
+static BLUR_GUARD: AtomicBool = AtomicBool::new(false);
+
+fn pending_device() -> &'static Mutex<Option<PendingDevice>> {
+    PENDING_DEVICE.get_or_init(|| Mutex::new(None))
+}
+
+fn session_login() -> &'static Mutex<Option<String>> {
+    SESSION_LOGIN.get_or_init(|| Mutex::new(None))
+}
+
+fn clear_pending() {
+    if let Ok(mut g) = pending_device().lock() {
+        *g = None;
+    }
+}
+
+/// 认证专用客户端：与下载用的 `blocking_client` 分开（下载走白名单重定向策略，不含 api.github.com）。
+fn github_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .user_agent(concat!("AssetManager/", env!("CARGO_PKG_VERSION")))
+        .timeout(GITHUB_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// RFC 3986 percent-encoding（只放行 unreserved 集合）。表单与查询串共用一份。
+fn pct(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn form_encode(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", pct(k), pct(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// 一次轮询的结果。抽成纯函数是为了能单测 —— 这里每个分支都对应一句要给用户看的话。
+#[derive(Debug, PartialEq)]
+enum PollOutcome {
+    Token(String),
+    Pending,
+    SlowDown,
+    Expired,
+    Denied,
+    Failed(String),
+}
+
+fn parse_poll(v: &Value) -> PollOutcome {
+    if let Some(tok) = v.get("access_token").and_then(Value::as_str) {
+        if !tok.trim().is_empty() {
+            return PollOutcome::Token(tok.trim().to_string());
+        }
+    }
+    match v.get("error").and_then(Value::as_str).unwrap_or("") {
+        "authorization_pending" => PollOutcome::Pending,
+        "slow_down" => PollOutcome::SlowDown,
+        "expired_token" => PollOutcome::Expired,
+        "access_denied" => PollOutcome::Denied,
+        // 剩下这些是配置问题，不是用户操作问题：原样带出去，别让用户以为再试一次就好
+        "device_flow_disabled" => {
+            PollOutcome::Failed("这个 OAuth App 没启用 Device Flow（GitHub 应用设置里勾上）".into())
+        }
+        "unauthorized_client" | "incorrect_client_credentials" => {
+            PollOutcome::Failed("client_id 不对：填的是 OAuth App 的 client_id，不是 client_secret".into())
+        }
+        "" => PollOutcome::Failed(format!("GitHub 返回了看不懂的响应：{v}")),
+        other => PollOutcome::Failed(
+            v.get("error_description")
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty())
+                .map(|d| format!("{other}：{d}"))
+                .unwrap_or_else(|| other.to_string()),
+        ),
+    }
+}
+
+/// `slow_down` 之后 GitHub 要求至少多等 5 秒。夹一个 60 秒上限，
+/// 免得某个实现一直回 slow_down 把面板的轮询周期拖到分钟级。
+fn apply_slow_down(interval: u64) -> u64 {
+    (interval + 5).min(60)
+}
+
+fn github_whoami(token: &str) -> Result<String, String> {
+    let res = github_client()?
+        .get(GITHUB_USER_URL)
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("HTTP {}", res.status().as_u16()));
+    }
+    let v: Value = res.json().map_err(|e| e.to_string())?;
+    v.get("login")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub 没有返回登录名".to_string())
+}
+
+/// `GET /api/upload-token`：取回当前登录用户的令牌（没有就是 null）。
+///
+/// 把明文回给面板页面是没办法的事：调 api.github.com 的是页面里的 JS（Rust 侧代调等于
+/// 再写一遍 fork/PR 那套）。能读到它的前提是拿到本次会话的一次性 key。
+fn api_upload_token(state: &PanelState) -> HttpResponse {
+    HttpResponse::ok_json(json!({ "token": read_upload_token_at(&upload_token_path(state)) }))
+}
+
+/// `GET /api/github/session`：当前会话：`configured=false` 表示软件还没配 client_id（不是用户没登录）。
+fn api_github_session(state: &PanelState) -> HttpResponse {
+    if GITHUB_CLIENT_ID.is_empty() {
+        return HttpResponse::ok_json(json!({ "configured": false, "login": null }));
+    }
+    if let Some(login) = session_login().lock().ok().and_then(|g| g.clone()) {
+        return HttpResponse::ok_json(json!({ "configured": true, "login": login }));
+    }
+    let Some(token) = read_upload_token_at(&upload_token_path(state)) else {
+        return HttpResponse::ok_json(json!({ "configured": true, "login": null }));
+    };
+    // 网络抖动不该把用户踢下线：只报「没登录」，不删令牌
+    match github_whoami(&token) {
+        Ok(login) => {
+            if let Ok(mut g) = session_login().lock() {
+                *g = Some(login.clone());
+            }
+            HttpResponse::ok_json(json!({ "configured": true, "login": login }))
+        }
+        Err(_) => HttpResponse::ok_json(json!({ "configured": true, "login": null })),
+    }
+}
+
+/// `POST /api/github/device/start`：向 GitHub 要 8 位设备码 + 授权地址。
+fn api_github_device_start() -> HttpResponse {
+    if GITHUB_CLIENT_ID.is_empty() {
+        return HttpResponse::err(
+            503,
+            "软件还没有配置 OAuth App 的 client_id，暂时无法登录 GitHub",
+        );
+    }
+    let client = match github_client() {
+        Ok(c) => c,
+        Err(e) => return HttpResponse::err(500, e),
+    };
+    let res = client
+        .post(GITHUB_DEVICE_CODE_URL)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form_encode(&[
+            ("client_id", GITHUB_CLIENT_ID),
+            ("scope", GITHUB_SCOPE),
+        ]))
+        .send();
+    let res = match res {
+        Ok(r) => r,
+        Err(e) => return HttpResponse::err(502, format!("连不上 GitHub：{e}")),
+    };
+    if !res.status().is_success() {
+        return HttpResponse::err(
+            502,
+            format!("GitHub 拒绝发起登录（HTTP {}）", res.status().as_u16()),
+        );
+    }
+    let v: Value = match res.json() {
+        Ok(v) => v,
+        Err(e) => return HttpResponse::err(502, format!("GitHub 回了非 JSON：{e}")),
+    };
+    let (Some(code), Some(user_code), Some(uri)) = (
+        v.get("device_code").and_then(Value::as_str),
+        v.get("user_code").and_then(Value::as_str),
+        v.get("verification_uri").and_then(Value::as_str),
+    ) else {
+        return HttpResponse::err(
+            502,
+            "GitHub 的响应里缺 device_code / user_code / verification_uri",
+        );
+    };
+    let expires_in = v.get("expires_in").and_then(Value::as_u64).unwrap_or(900);
+    let interval = v.get("interval").and_then(Value::as_u64).unwrap_or(5).max(1);
+    if let Ok(mut g) = pending_device().lock() {
+        *g = Some(PendingDevice {
+            device_code: code.to_string(),
+            interval,
+            expires_at: Instant::now() + Duration::from_secs(expires_in),
+        });
+    }
+    // 「一按就进」的完整地址：把设备码带在查询串里，浏览器打开时 GitHub 会直接填好
+    let uri_complete = format!("{uri}?user_code={}", pct(user_code));
+    HttpResponse::ok_json(json!({
+        "userCode": user_code,
+        "verificationUri": uri,
+        "verificationUriComplete": uri_complete,
+        "expiresIn": expires_in,
+        "interval": interval,
+    }))
+}
+
+/// `POST /api/github/device/poll`：轮询一次（**由面板控制节奏**，用户关窗就停）。
+fn api_github_device_poll(state: &PanelState) -> HttpResponse {
+    let Some((code, interval, expired)) = pending_device().lock().ok().and_then(|g| {
+        g.as_ref().map(|p| {
+            (
+                p.device_code.clone(),
+                p.interval,
+                Instant::now() >= p.expires_at,
+            )
+        })
+    }) else {
+        return HttpResponse::ok_json(json!({ "status": "none" }));
+    };
+    if expired {
+        clear_pending();
+        return HttpResponse::ok_json(json!({ "status": "expired" }));
+    }
+    let client = match github_client() {
+        Ok(c) => c,
+        Err(e) => return HttpResponse::err(500, e),
+    };
+    let res = client
+        .post(GITHUB_TOKEN_URL)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form_encode(&[
+            ("client_id", GITHUB_CLIENT_ID),
+            ("device_code", code.as_str()),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ]))
+        .send();
+    let v: Value = match res {
+        Ok(r) => match r.json() {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::err(502, format!("GitHub 回了非 JSON：{e}")),
+        },
+        Err(e) => return HttpResponse::err(502, format!("连不上 GitHub：{e}")),
+    };
+    match parse_poll(&v) {
+        PollOutcome::Token(token) => {
+            clear_pending();
+            if let Err(e) = write_upload_token_at(&upload_token_path(state), &token) {
+                return HttpResponse::err(500, e);
+            }
+            match github_whoami(&token) {
+                Ok(login) => {
+                    if let Ok(mut g) = session_login().lock() {
+                        *g = Some(login.clone());
+                    }
+                    HttpResponse::ok_json(json!({ "status": "ok", "login": login }))
+                }
+                // 拿到了令牌却读不到登录名：令牌已经落盘，下一次问会话时还能救回来
+                Err(e) => HttpResponse::ok_json(json!({ "status": "ok", "login": null, "warn": e })),
+            }
+        }
+        PollOutcome::Pending => HttpResponse::ok_json(json!({ "status": "pending", "interval": interval })),
+        PollOutcome::SlowDown => {
+            let next = apply_slow_down(interval);
+            if let Ok(mut g) = pending_device().lock() {
+                if let Some(p) = g.as_mut() {
+                    p.interval = next;
+                }
+            }
+            HttpResponse::ok_json(json!({ "status": "slow_down", "interval": next }))
+        }
+        PollOutcome::Expired => {
+            clear_pending();
+            HttpResponse::ok_json(json!({ "status": "expired" }))
+        }
+        PollOutcome::Denied => {
+            clear_pending();
+            HttpResponse::ok_json(json!({ "status": "denied" }))
+        }
+        PollOutcome::Failed(msg) => {
+            clear_pending();
+            HttpResponse::ok_json(json!({ "status": "error", "message": msg }))
+        }
+    }
+}
+
+/// `POST /api/github/logout`：删掉本机的令牌文件 + 清掉会话缓存。
+fn api_github_logout(state: &PanelState) -> HttpResponse {
+    clear_pending();
+    if let Ok(mut g) = session_login().lock() {
+        *g = None;
+    }
+    match std::fs::remove_file(upload_token_path(state)) {
+        Ok(()) => HttpResponse::ok_json(json!({ "ok": true })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            HttpResponse::ok_json(json!({ "ok": true }))
+        }
+        Err(e) => HttpResponse::err(500, format!("删除令牌失败：{e}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct BlurGuardBody {
+    #[serde(default)]
+    locked: bool,
+}
+
+fn api_blur_guard(req: &HttpRequest) -> HttpResponse {
+    let body: BlurGuardBody = if req.body.is_empty() {
+        BlurGuardBody { locked: false }
+    } else {
+        match req.json() {
+            Ok(b) => b,
+            Err(e) => return HttpResponse::err(400, e),
+        }
+    };
+    BLUR_GUARD.store(body.locked, Ordering::Relaxed);
+    HttpResponse::ok_json(json!({ "ok": true, "locked": body.locked }))
+}
+
+/* ── 选插件：选文件夹 / 选 zip（读回内容给面板做本地校验与上传） ── */
+
+/// 与校验脚本同口径：单文件 >10MB 不读内容（前端按 size 报错），累计 >20MB 之后也停读。
+const PICK_MAX_FILE: u64 = 10 * 1024 * 1024;
+const PICK_MAX_TOTAL: u64 = 20 * 1024 * 1024;
+
+#[derive(Serialize, Debug)]
+struct PickedFileOut {
+    path: String,
+    size: u64,
+    /// base64；超过上限的文件留空串（前端据此报「文件太大」）
+    content: String,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct PickedDirOut {
+    dir_name: String,
+    files: Vec<PickedFileOut>,
+}
+
+fn b64_encode(data: &[u8]) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    STANDARD.encode(data)
+}
+
+/// 递归列出目录下的普通文件（跳过隐藏项 —— `.git` / `.DS_Store` 之类 registry 也不收；
+/// 符号链接一律不跟：registry 也不收，避免把盘外的东西带进包里）。
+fn walk_plugin_dir(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            walk_plugin_dir(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if rel.is_empty() {
+                continue;
+            }
+            out.push((rel, meta.len()));
+        }
+    }
+    Ok(())
+}
+
+/// 读一个插件目录成 `PickedDirOut`（排序 + 限额读内容）。
+fn read_dir_picked(dir: &Path) -> Result<PickedDirOut, String> {
+    let mut listed: Vec<(String, u64)> = Vec::new();
+    walk_plugin_dir(dir, dir, &mut listed).map_err(|e| format!("读取目录失败：{e}"))?;
+    listed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut files: Vec<PickedFileOut> = Vec::with_capacity(listed.len());
+    let mut total: u64 = 0;
+    for (rel, size) in listed {
+        let read = size <= PICK_MAX_FILE && total + size <= PICK_MAX_TOTAL;
+        let content = if read {
+            match std::fs::read(dir.join(&rel)) {
+                Ok(bytes) => {
+                    total += bytes.len() as u64;
+                    b64_encode(&bytes)
+                }
+                Err(_) => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        files.push(PickedFileOut {
+            path: rel,
+            size,
+            content,
+        });
+    }
+    let dir_name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Ok(PickedDirOut { dir_name, files })
+}
+
+/// `POST /api/pick-folders`：系统目录对话框（**可多选**）→ 每个目录读成 `PickedDirOut`。
+fn api_pick_folders() -> HttpResponse {
+    let Some(paths) = rfd::FileDialog::new().pick_folders() else {
+        // 用户取消：不是错误，前端据此什么也不做
+        return HttpResponse::ok_json(json!({ "cancelled": true, "dirs": [] }));
+    };
+    let mut dirs: Vec<PickedDirOut> = Vec::new();
+    for dir in paths {
+        match read_dir_picked(&dir) {
+            Ok(d) => dirs.push(d),
+            Err(e) => return HttpResponse::err(400, e),
+        }
+    }
+    HttpResponse::ok_json(json!({ "cancelled": false, "dirs": dirs }))
+}
+
+/// 解一个插件分发包（zip）成「一个插件目录」的形态，供 `/api/pick-packages` 用。
+///
+/// 三道线：
+/// 1. 条目路径必须过 `plugins::is_safe_rel_path`（拒 `..` / 盘符 / 反斜杠 / 绝对路径）—— zip slip；
+/// 2. 跳过 macOS 打包残留（`__MACOSX/`、`._*`）与点开头的垃圾文件；
+/// 3. 体积口径与「选目录」一致：单文件 >10MB 不读内容，累计 >20MB 之后停读。
+///
+/// `dirName` 取「剥掉的那层顶层目录名」，没有顶层目录就取 zip 文件名（去后缀）。
+fn read_zip_package(path: &Path) -> Result<PickedDirOut, String> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).map_err(|e| format!("打不开这个压缩包：{e}"))?;
+    let mut zip = zip::ZipArchive::new(file)
+        .map_err(|e| format!("这不是有效的 zip（或使用了不支持的压缩算法）：{e}"))?;
+
+    // 第一遍只收集名字与大小：读内容要可变借用 archive，不能边遍历边读
+    let mut entries: Vec<(usize, String, u64)> = Vec::new();
+    for i in 0..zip.len() {
+        let e = match zip.by_index(i) {
+            Ok(e) => e,
+            Err(err) => return Err(format!("读取压缩包条目失败：{err}")),
+        };
+        if e.is_dir() {
+            continue;
+        }
+        let name = e.name().replace('\\', "/");
+        if name.is_empty() {
+            continue;
+        }
+        // 顶层目录名本身也参与校验：恶意包常用一层 `..%2f` 之类的名字混过去（先于隐藏项跳过，
+        // 否则 `../evil` 会因为以 `.` 开头被静默跳过，而不是明确报「不安全的路径」）
+        if !plugins::is_safe_rel_path(&name) {
+            return Err(format!("压缩包里有不安全的路径：{name}"));
+        }
+        // 跳过 macOS 打包残留（`__MACOSX/`、`._*`）与点开头的隐藏项 —— 与「选目录」的
+        // `walk_plugin_dir` 同口径（`.DS_Store` / `.git/` 之类不该被当成插件文件传上去）
+        if name.starts_with("__MACOSX/") || name.split('/').any(|s| s.starts_with('.')) {
+            continue;
+        }
+        entries.push((i, name, e.size()));
+    }
+    if entries.is_empty() {
+        return Err("压缩包里没有文件".into());
+    }
+
+    // 剥顶层目录：所有条目同属一个非根目录、且根级没有 plugin.json 时才剥。
+    // 根级已经有 plugin.json 就说明用户是对的内容打包，别动它的结构。
+    let has_root_manifest = entries.iter().any(|(_, n, _)| n == "plugin.json");
+    let mut prefix: Option<String> = None;
+    if !has_root_manifest {
+        for (_, name, _) in &entries {
+            let top = name.split('/').next().unwrap_or("");
+            if !name.contains('/') || top.is_empty() {
+                prefix = None;
+                break;
+            }
+            match &prefix {
+                None => prefix = Some(top.to_string()),
+                Some(p) if p != top => {
+                    prefix = None;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let prefix = prefix.map(|p| p + "/");
+
+    let mut files: Vec<PickedFileOut> = Vec::with_capacity(entries.len());
+    let mut total: u64 = 0;
+    for (index, name, size) in entries {
+        let rel = match &prefix {
+            Some(p) if name.starts_with(p) => name[p.len()..].to_string(),
+            _ => name,
+        };
+        if rel.is_empty() {
+            continue;
+        }
+        let read = size <= PICK_MAX_FILE && total + size <= PICK_MAX_TOTAL;
+        let content = if read {
+            let mut e = zip
+                .by_index(index)
+                .map_err(|err| format!("读取 {rel} 失败：{err}"))?;
+            let mut buf = Vec::with_capacity((size as usize).min(8 * 1024 * 1024));
+            e.read_to_end(&mut buf)
+                .map_err(|err| format!("解压 {rel} 失败：{err}"))?;
+            total += buf.len() as u64;
+            b64_encode(&buf)
+        } else {
+            String::new()
+        };
+        files.push(PickedFileOut {
+            path: rel,
+            size,
+            content,
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let dir_name = prefix
+        .as_deref()
+        .map(|p| p.trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "package".into())
+        });
+    Ok(PickedDirOut { dir_name, files })
+}
+
+/// `POST /api/pick-packages`：选 zip 分发包 → 内存解压 → 与「选文件夹」同形返回。
+fn api_pick_packages() -> HttpResponse {
+    let Some(paths) = rfd::FileDialog::new().add_filter("插件包", &["zip"]).pick_files() else {
+        return HttpResponse::ok_json(json!({ "cancelled": true, "dirs": [] }));
+    };
+    let mut dirs: Vec<PickedDirOut> = Vec::new();
+    for path in paths {
+        match read_zip_package(&path) {
+            Ok(d) => dirs.push(d),
+            Err(e) => {
+                return HttpResponse::err(
+                    400,
+                    format!(
+                        "{}：{e}",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    ),
+                )
+            }
+        }
+    }
+    HttpResponse::ok_json(json!({ "cancelled": false, "dirs": dirs }))
 }
 
 /* ───────────────────────────── 连接处理（唯一碰 socket 的地方） ───────────────────────────── */
@@ -3357,13 +4116,321 @@ mod tests {
             Route::MethodNotAllowed,
             "其它方法一律 405"
         );
-        assert_eq!(
-            route_of("GET", "/api/upload-token"),
-            Route::NotFound,
-            "M4 的路由本轮一个都不建"
-        );
-        assert_eq!(route_of("POST", "/api/github/session"), Route::NotFound);
         assert_eq!(route_of("GET", "/nope"), Route::NotFound);
+    }
+
+    #[test]
+    fn route_table_m4_upload_endpoints() {
+        // AM-0048 新增 8 条（M4）：读型 GET、动作型 POST
+        assert_eq!(route_of("GET", "/api/upload-token"), Route::ApiUploadToken);
+        assert_eq!(route_of("GET", "/api/github/session"), Route::ApiGithubSession);
+        assert_eq!(route_of("POST", "/api/github/device/start"), Route::ApiGithubDeviceStart);
+        assert_eq!(route_of("POST", "/api/github/device/poll"), Route::ApiGithubDevicePoll);
+        assert_eq!(route_of("POST", "/api/github/logout"), Route::ApiGithubLogout);
+        assert_eq!(route_of("POST", "/api/blur-guard"), Route::ApiBlurGuard);
+        assert_eq!(route_of("POST", "/api/pick-folders"), Route::ApiPickFolders);
+        assert_eq!(route_of("POST", "/api/pick-packages"), Route::ApiPickPackages);
+        // 错方法 → 405
+        assert_eq!(route_of("POST", "/api/upload-token"), Route::MethodNotAllowed);
+        assert_eq!(route_of("GET", "/api/github/device/start"), Route::MethodNotAllowed);
+        assert_eq!(route_of("GET", "/api/github/device/poll"), Route::MethodNotAllowed);
+        assert_eq!(route_of("GET", "/api/github/logout"), Route::MethodNotAllowed);
+        assert_eq!(route_of("GET", "/api/blur-guard"), Route::MethodNotAllowed);
+        assert_eq!(route_of("GET", "/api/pick-folders"), Route::MethodNotAllowed);
+        assert_eq!(route_of("GET", "/api/pick-packages"), Route::MethodNotAllowed);
+        // 前缀相近的路径不能被误匹配
+        assert_eq!(route_of("GET", "/api/github/device"), Route::NotFound);
+        assert_eq!(route_of("GET", "/api/pick"), Route::NotFound);
+    }
+
+    #[test]
+    fn m4_endpoints_require_session_key() {
+        let tmp = TempDir::new("m4key");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let st = state_at(tmp.path(), &data, "k-m4");
+        for (method, path) in [
+            ("GET", "/api/upload-token"),
+            ("GET", "/api/github/session"),
+            ("POST", "/api/github/device/start"),
+            ("POST", "/api/github/device/poll"),
+            ("POST", "/api/github/logout"),
+            ("POST", "/api/blur-guard"),
+            ("POST", "/api/pick-folders"),
+            ("POST", "/api/pick-packages"),
+        ] {
+            // 无 key
+            let res = handle_request(&st, &req(method, path, None, b"{}".to_vec()));
+            assert_eq!(res.status, 401, "{method} {path} 无 key 应 401");
+            let b = body_json(&res);
+            assert_eq!(b["error"], SESSION_EXPIRED_MSG, "{method} {path}");
+            // 错 key
+            let res = handle_request(&st, &req(method, path, Some("wrong"), b"{}".to_vec()));
+            assert_eq!(res.status, 401, "{method} {path} 错 key 应 401");
+        }
+    }
+
+    #[test]
+    fn m4_blur_guard_roundtrip() {
+        let tmp = TempDir::new("m4blur");
+        let st = state_at(tmp.path(), tmp.path(), "k");
+        let res = handle_request(
+            &st,
+            &req("POST", "/api/blur-guard", Some("k"), br#"{"locked":true}"#.to_vec()),
+        );
+        assert_eq!(res.status, 200);
+        let b = body_json(&res);
+        assert_eq!(b["locked"], true);
+        assert!(BLUR_GUARD.load(Ordering::Relaxed));
+        // 空 body = 解锁
+        let res = handle_request(&st, &req("POST", "/api/blur-guard", Some("k"), Vec::new()));
+        assert_eq!(res.status, 200);
+        assert!(!BLUR_GUARD.load(Ordering::Relaxed));
+        // 非法 JSON → 400
+        let res = handle_request(
+            &st,
+            &req("POST", "/api/blur-guard", Some("k"), b"{".to_vec()),
+        );
+        assert_eq!(res.status, 400);
+    }
+
+    #[test]
+    fn m4_upload_token_roundtrip_and_logout() {
+        let tmp = TempDir::new("m4tok");
+        let st = state_at(tmp.path(), tmp.path(), "k");
+        // 初始：null
+        let res = handle_request(&st, &req("GET", "/api/upload-token", Some("k"), Vec::new()));
+        assert_eq!(res.status, 200);
+        assert!(body_json(&res)["token"].is_null(), "没有令牌文件 → null");
+        // 写入令牌（DPAPI 往返）
+        let path = upload_token_path(&st);
+        write_upload_token_at(&path, "gho_test_token_123").unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        #[cfg(windows)]
+        assert_ne!(raw, b"gho_test_token_123", "密文不能等于明文");
+        assert_eq!(read_upload_token_at(&path).as_deref(), Some("gho_test_token_123"));
+        let res = handle_request(&st, &req("GET", "/api/upload-token", Some("k"), Vec::new()));
+        assert_eq!(body_json(&res)["token"], "gho_test_token_123");
+        // logout 删文件 + 清缓存；再次 logout 仍 200
+        let res = handle_request(&st, &req("POST", "/api/github/logout", Some("k"), b"{}".to_vec()));
+        assert_eq!(res.status, 200);
+        assert!(!path.exists(), "logout 后令牌文件应被删");
+        let res = handle_request(&st, &req("POST", "/api/github/logout", Some("k"), b"{}".to_vec()));
+        assert_eq!(res.status, 200);
+        let res = handle_request(&st, &req("GET", "/api/upload-token", Some("k"), Vec::new()));
+        assert!(body_json(&res)["token"].is_null());
+        // 损坏的密文 → None（不 panic）
+        std::fs::write(&path, b"not-a-valid-dpapi-blob").unwrap();
+        assert!(read_upload_token_at(&path).is_none());
+        // 空白令牌 → None
+        write_upload_token_at(&path, "   ").unwrap();
+        assert!(read_upload_token_at(&path).is_none());
+    }
+
+    #[test]
+    fn m4_parse_poll_cases() {
+        assert_eq!(
+            parse_poll(&json!({ "access_token": "gho_abc" })),
+            PollOutcome::Token("gho_abc".into())
+        );
+        assert_eq!(
+            parse_poll(&json!({ "access_token": "  gho_trim  " })),
+            PollOutcome::Token("gho_trim".into())
+        );
+        assert_eq!(
+            parse_poll(&json!({ "error": "authorization_pending" })),
+            PollOutcome::Pending
+        );
+        assert_eq!(parse_poll(&json!({ "error": "slow_down" })), PollOutcome::SlowDown);
+        assert_eq!(parse_poll(&json!({ "error": "expired_token" })), PollOutcome::Expired);
+        assert_eq!(parse_poll(&json!({ "error": "access_denied" })), PollOutcome::Denied);
+        match parse_poll(&json!({ "error": "device_flow_disabled" })) {
+            PollOutcome::Failed(m) => assert!(m.contains("Device Flow"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match parse_poll(&json!({ "error": "unauthorized_client" })) {
+            PollOutcome::Failed(m) => assert!(m.contains("client_id"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match parse_poll(&json!({})) {
+            PollOutcome::Failed(m) => assert!(m.contains("看不懂"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        // slow_down 带不带 error_description 都按 SlowDown（面板按服务端调大后的间隔再等）
+        assert_eq!(
+            parse_poll(&json!({ "error": "slow_down", "error_description": "wait 5s" })),
+            PollOutcome::SlowDown
+        );
+        match parse_poll(&json!({ "error": "weird_thing", "error_description": "bad" })) {
+            PollOutcome::Failed(m) => assert!(m.contains("weird_thing") && m.contains("bad"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        // 空 access_token 不算令牌
+        assert_eq!(
+            parse_poll(&json!({ "access_token": "   ", "error": "authorization_pending" })),
+            PollOutcome::Pending
+        );
+    }
+
+    #[test]
+    fn m4_form_encode_escapes_colon_and_slash() {
+        // grant_type 的值带 `:` 和 `/`，必须被编码
+        let body = form_encode(&[("grant_type", "urn:ietf:params:oauth:grant-type:device_code")]);
+        assert_eq!(
+            body,
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
+        );
+        assert_eq!(form_encode(&[("a b", "x/y")]), "a%20b=x%2Fy");
+        assert_eq!(form_encode(&[("client_id", GITHUB_CLIENT_ID), ("scope", GITHUB_SCOPE)]),
+            format!("client_id={GITHUB_CLIENT_ID}&scope={GITHUB_SCOPE}"));
+        assert_eq!(pct("A-z_0.~"), "A-z_0.~");
+        assert_eq!(pct("+"), "%2B");
+    }
+
+    #[test]
+    fn m4_apply_slow_down_caps_at_60() {
+        assert_eq!(apply_slow_down(5), 10);
+        assert_eq!(apply_slow_down(55), 60);
+        assert_eq!(apply_slow_down(60), 60);
+        assert_eq!(apply_slow_down(999), 60);
+    }
+
+    #[test]
+    fn m4_github_session_not_configured_branch() {
+        // client_id 已配置（与 FontManager 同一个 App）：configured=true、无令牌 → login=null
+        assert!(!GITHUB_CLIENT_ID.is_empty());
+        assert_eq!(GITHUB_SCOPE, "public_repo");
+        let tmp = TempDir::new("m4sess");
+        let st = state_at(tmp.path(), tmp.path(), "k");
+        // 清缓存，避免别的用例污染
+        if let Ok(mut g) = session_login().lock() {
+            *g = None;
+        }
+        let res = handle_request(&st, &req("GET", "/api/github/session", Some("k"), Vec::new()));
+        assert_eq!(res.status, 200);
+        let b = body_json(&res);
+        assert_eq!(b["configured"], true);
+        assert!(b["login"].is_null());
+        // 没有 pending 时 poll 回 none（不打网络）
+        let res = handle_request(
+            &st,
+            &req("POST", "/api/github/device/poll", Some("k"), b"{}".to_vec()),
+        );
+        assert_eq!(res.status, 200);
+        assert_eq!(body_json(&res)["status"], "none");
+    }
+
+    #[test]
+    fn m4_read_zip_package_strips_top_dir() {
+        let tmp = TempDir::new("m4zip");
+        let zp = tmp.path().join("MyPlugin-1.2.3.zip");
+        std::fs::write(
+            &zp,
+            make_zip(&[
+                ("MyPlugin-1.2.3/plugin.json", br#"{"id":"AM-X-Y"}"#),
+                ("MyPlugin-1.2.3/main.py", b"print(1)"),
+                ("MyPlugin-1.2.3/sub/readme.txt", b"hi"),
+                ("__MACOSX/MyPlugin-1.2.3/._main.py", b"junk"),
+                ("MyPlugin-1.2.3/.DS_Store", b"junk"),
+            ]),
+        )
+        .unwrap();
+        let d = read_zip_package(&zp).unwrap();
+        assert_eq!(d.dir_name, "MyPlugin-1.2.3", "dirName = 剥掉的顶层目录名");
+        let paths: Vec<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["main.py", "plugin.json", "sub/readme.txt"]);
+        let mf = d.files.iter().find(|f| f.path == "plugin.json").unwrap();
+        assert_eq!(b64_decode(&mf.content), br#"{"id":"AM-X-Y"}"#);
+        assert_eq!(mf.size, 15);
+    }
+
+    #[test]
+    fn m4_read_zip_package_keeps_root_manifest_and_falls_back_to_stem() {
+        let tmp = TempDir::new("m4zip2");
+        let zp = tmp.path().join("flat-pack.zip");
+        std::fs::write(
+            &zp,
+            make_zip(&[("plugin.json", b"{}"), ("main.py", b"x"), ("lib/a.py", b"y")]),
+        )
+        .unwrap();
+        let d = read_zip_package(&zp).unwrap();
+        assert_eq!(d.dir_name, "flat-pack", "根级已有 plugin.json → 不剥，dirName 用文件名");
+        let paths: Vec<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["lib/a.py", "main.py", "plugin.json"]);
+    }
+
+    #[test]
+    fn m4_read_zip_package_rejects_unsafe_and_empty() {
+        let tmp = TempDir::new("m4zip3");
+        let bad = tmp.path().join("bad.zip");
+        std::fs::write(&bad, make_zip(&[("../evil.txt", b"x")])).unwrap();
+        let err = read_zip_package(&bad).unwrap_err();
+        assert!(err.contains("不安全") || err.contains("不合法") || err.contains("路径"), "{err}");
+
+        let bad2 = tmp.path().join("bad2.zip");
+        std::fs::write(&bad2, make_zip(&[("C:/abs/x.txt", b"x")])).unwrap();
+        assert!(read_zip_package(&bad2).is_err(), "盘符路径要拒");
+
+        let empty = tmp.path().join("empty.zip");
+        std::fs::write(&empty, make_zip(&[("__MACOSX/._a", b"x")])).unwrap();
+        assert!(read_zip_package(&empty).unwrap_err().contains("没有文件"));
+
+        let notzip = tmp.path().join("notzip.zip");
+        std::fs::write(&notzip, b"not a zip").unwrap();
+        assert!(read_zip_package(&notzip).is_err());
+    }
+
+    #[test]
+    fn m4_read_zip_package_oversize_file_content_is_empty() {
+        let tmp = TempDir::new("m4zip4");
+        let zp = tmp.path().join("big.zip");
+        // 10MB+1 的单文件：不读内容（content 空串），size 照报
+        let big = vec![b'a'; (PICK_MAX_FILE as usize) + 1];
+        std::fs::write(
+            &zp,
+            make_zip(&[("P/plugin.json", b"{}"), ("P/big.bin", &big)]),
+        )
+        .unwrap();
+        let d = read_zip_package(&zp).unwrap();
+        let bf = d.files.iter().find(|f| f.path == "big.bin").unwrap();
+        assert_eq!(bf.size, PICK_MAX_FILE + 1);
+        assert!(bf.content.is_empty(), "超上限不读内容");
+        let mf = d.files.iter().find(|f| f.path == "plugin.json").unwrap();
+        assert!(!mf.content.is_empty(), "小文件照读");
+    }
+
+    #[test]
+    fn m4_read_dir_picked_skips_hidden_and_sorts() {
+        let tmp = TempDir::new("m4dir");
+        let dir = tmp.path().join("AM-TEST-PLUG");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("plugin.json"), b"{}").unwrap();
+        std::fs::write(dir.join("main.py"), b"print(1)").unwrap();
+        std::fs::write(dir.join("sub").join("a.txt"), b"hi").unwrap();
+        std::fs::write(dir.join(".hidden"), b"x").unwrap();
+        std::fs::write(dir.join(".git").join("config"), b"x").unwrap();
+        std::fs::write(dir.join(".DS_Store"), b"x").unwrap();
+        let d = read_dir_picked(&dir).unwrap();
+        assert_eq!(d.dir_name, "AM-TEST-PLUG");
+        let paths: Vec<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["main.py", "plugin.json", "sub/a.txt"]);
+        let mp = d.files.iter().find(|f| f.path == "main.py").unwrap();
+        assert_eq!(b64_decode(&mp.content), b"print(1)");
+    }
+
+    #[test]
+    fn m4_b64_encode_roundtrip() {
+        for raw in [&b""[..], b"f", b"fo", b"foo", b"hello world \x00\xff"] {
+            let enc = b64_encode(raw);
+            assert_eq!(b64_decode(&enc), raw, "{raw:?}");
+        }
+        assert_eq!(b64_encode(b"foo"), "Zm9v");
+    }
+
+    fn b64_decode(s: &str) -> Vec<u8> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        STANDARD.decode(s).unwrap_or_default()
     }
 
     #[test]

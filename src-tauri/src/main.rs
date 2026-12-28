@@ -59,7 +59,13 @@ mod perms;
 /// `panelUpdateCheckedAt` / `pluginCenterAutoUpdate` / `workshopTourDone`）。
 mod workshop;
 
-struct AppState(Mutex<App>);
+/// AM-0045 M5：插件运行时管理（托管 Python / Node.js 的状态、下载、删除 + 远端版本提示）。
+mod runtimes;
+
+/// AM-0045 M2：本地 HTTP API（回环 127.0.0.1 + 令牌 + 权限表 + 危险二道闸 + api.json）。
+mod api;
+
+struct AppState(Arc<Mutex<App>>);
 
 /// 日志目录（默认数据目录）。setup 里设一次，panic hook 与退出回调都从这儿取。
 static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -8481,6 +8487,45 @@ fn write_ui_prefs_at(dir: &Path, prefs: &UiPrefs) -> Result<(), String> {
     std::fs::write(dir.join("ui-prefs.json"), body).map_err(|e| format!("写界面偏好失败：{e}"))
 }
 
+/// 本地 API 的 `/settings` 只暴露白名单键（AM-0045 M2）：绝不返回令牌 / 数据根 / 库路径。
+pub(crate) fn api_settings_view(p: &UiPrefs) -> serde_json::Value {
+    serde_json::json!({
+        "undoSteps": p.undo_steps,
+        "pluginCenterAutoUpdate": p.plugin_center_auto_update,
+        "closeToTray": p.close_to_tray,
+        "startMinimized": p.start_minimized,
+        "uiScale": p.ui_scale,
+        "peekSize": p.peek_size,
+        "trashRetentionDays": p.trash_retention_days,
+    })
+}
+
+pub(crate) fn api_read_settings(dir: &Path) -> serde_json::Value {
+    api_settings_view(&read_ui_prefs_at(dir))
+}
+
+/// `PUT /settings`：只收白名单键，写入仍走 `update_ui_prefs`（唯一写入口）；
+/// 一个白名单键都没带 → 400（不把「全是未知键」当成成功）。
+pub(crate) fn api_patch_settings(
+    dir: &Path,
+    patch: &serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let mut allow = serde_json::Map::new();
+    for k in ["undoSteps", "pluginCenterAutoUpdate", "closeToTray", "startMinimized"] {
+        if let Some(v) = patch.get(k) {
+            allow.insert(k.to_string(), v.clone());
+        }
+    }
+    if allow.is_empty() {
+        return Err(
+            "没有可写的设置项（允许：undoSteps / pluginCenterAutoUpdate / closeToTray / startMinimized）"
+                .into(),
+        );
+    }
+    let out = update_ui_prefs(dir, |cur| apply_ui_prefs_patch(cur, &allow))?;
+    Ok(api_settings_view(&out))
+}
+
 /// 把前端回写的「补丁」逐键套到当前偏好上：**只动请求里真的带了的键**。
 ///
 /// 为什么不是整包覆盖：前端只回写它管的那几项，而 `ui-prefs.json` 里还住着
@@ -8686,6 +8731,76 @@ async fn am_workshop_panel_autoupdate(
 #[tauri::command]
 fn am_workshop_open_panel(app: AppHandle, lang: String) -> Result<(), String> {
     workshop::open_panel(&app, &lang)
+}
+
+/* ───────────── AM-0045 · M5 插件运行时管理（对齐 FontManager RuntimeManager） ───────────── */
+
+/// 运行时状态快照（Python / Node.js）。带 60 s 缓存，不联网、不写盘。
+#[tauri::command]
+fn am_runtimes_status(app: AppHandle) -> Vec<runtimes::RuntimeStatus> {
+    runtimes::runtimes_status_in(&data_dir_of(&app))
+}
+
+/// 最新 release 里的运行时版本（只用于「提示有新版」；拿不到返回空表，不当错误）。
+#[tauri::command]
+async fn am_runtimes_remote_versions() -> HashMap<String, String> {
+    tauri::async_runtime::spawn_blocking(runtimes::runtimes_remote_versions)
+        .await
+        .unwrap_or_default()
+}
+
+/// 下载托管运行时（后台线程 + `runtime:progress` 事件）。
+#[tauri::command]
+async fn am_runtime_download(app: AppHandle, kind: String) -> Result<(), String> {
+    let data = data_dir_of(&app);
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || runtimes::runtime_download(&handle, &data, &kind))
+        .await
+        .map_err(|e| format!("运行时下载任务失败：{e}"))?
+}
+
+/// 删除托管运行时（有插件在运行使用它 → 拒绝并点名）。
+#[tauri::command]
+fn am_runtime_delete(app: AppHandle, kind: String) -> Result<(), String> {
+    runtimes::runtime_delete_in(&data_dir_of(&app), &kind)
+}
+
+/* ───────────── AM-0045 · M2 本地 API 设置（设置 → 插件与集成 → 本地 API） ───────────── */
+
+/// 当前本地 API 配置快照（含实际监听端口/是否在跑；不含任何秘密以外的隐藏字段）。
+#[tauri::command]
+fn am_api_get() -> Result<api::ApiConfig, String> {
+    api::snapshot()
+}
+
+/// 开 / 关本地 API（开 → 起回环服务；关 → 停服务并写回 api.json）。
+#[tauri::command]
+fn am_api_set_enabled(enabled: bool) -> Result<api::ApiConfig, String> {
+    api::set_enabled(enabled)
+}
+
+/// 改监听端口（0 = 自动；立即重启服务生效）。
+#[tauri::command]
+fn am_api_set_port(port: u16) -> Result<api::ApiConfig, String> {
+    api::set_port(port)
+}
+
+/// 重置访问令牌（旧令牌立即失效）。
+#[tauri::command]
+fn am_api_reset_token() -> Result<api::ApiConfig, String> {
+    api::reset_token()
+}
+
+/// 重大操作总开关。
+#[tauri::command]
+fn am_api_set_dangerous(on: bool) -> Result<api::ApiConfig, String> {
+    api::set_dangerous(on)
+}
+
+/// 「允许谁做重大操作」名单（整包写；后端清洗归一）。
+#[tauri::command]
+fn am_api_set_allowed_clients(clients: Vec<String>) -> Result<api::ApiConfig, String> {
+    api::set_allowed_clients(clients)
 }
 
 /* 界面缩放的自动档：工作区 / 设计尺寸，取不超过它的最大档。
@@ -13038,13 +13153,16 @@ fn main() {
                     eprintln!("清理旧 JPEG 缩略图：{} 个 / {:.1} MB", files, bytes as f64 / 1048576.0);
                 }
             });
-            app.manage(AppState(Mutex::new(st)));
+            let app_arc = Arc::new(Mutex::new(st));
+            app.manage(AppState(app_arc.clone()));
 
             /* ---- 插件运行时（AM-0039）----
                ① 记下 AppHandle：插件的 stdout 读线程要靠它 emit / 建面板窗；
                ② 后台恢复上次启用的插件 —— 起 Python 进程 / 探解释器都要时间，
                   放主线程会把首屏拖慢（和下面「记住截图库」同一个理由）。 */
             plugins::set_app(app.handle().clone());
+            /* AM-0045 M2：本地 API（读过 api.json；开着就起回环服务，关着不联网不监听） */
+            api::init(app.handle().clone(), default_dir.clone(), app_arc.clone());
             {
                 /* 恢复上次启用的插件：等 800ms 让主窗先画出来（起 Python 进程要几十到几百毫秒，
                    解释器探测还可能扫 PATH）；失败只进 plugin.log，不拦启动。 */
@@ -13305,6 +13423,18 @@ fn main() {
             am_workshop_panel_uninstall,
             am_workshop_panel_autoupdate,
             am_workshop_open_panel,
+            /* AM-0045 M5：运行时管理（只准主窗，见 ipc_guard MAIN_ONLY） */
+            am_runtimes_status,
+            am_runtimes_remote_versions,
+            am_runtime_download,
+            am_runtime_delete,
+            /* AM-0045 M2：本地 API 设置（只准主窗，见 ipc_guard MAIN_ONLY） */
+            am_api_get,
+            am_api_set_enabled,
+            am_api_set_port,
+            am_api_reset_token,
+            am_api_set_dangerous,
+            am_api_set_allowed_clients,
             /* 界面偏好 / 托盘 / 自启 / 缩放（0.3.30） */
             am_ui_prefs_get,
             am_ui_prefs_set,

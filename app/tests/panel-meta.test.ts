@@ -23,7 +23,8 @@ import {
  * 3. **产物含令牌**：面板是公开下载的 release 资产，`ghp_…` 进 chunk 等于公开泄漏；
  *    公开的 GitHub client_id 不在黑名单里（否则每次构建假红）。
  *
- * AM 的差异（design D-10）：`HIGHEST_PUBLISHED = "0.0.0"`，`current` 缺失时
+ * AM 的差异（design D-10）：`HIGHEST_PUBLISHED` 随已发布版本抬高（1.0.0 于 2026-12-24 发布；
+ * 1.0.1 / 1.0.2 / 1.0.3 于 2026-12-25 发布 → "1.0.3"），`current` 缺失时
  * **不 fail closed**，只用历史最高已发布版本当下限（首次发布没有基线可比）。
  */
 
@@ -93,29 +94,34 @@ test("版本号必须严格递增：等于基线也拒；格式只认 X.Y.Z", ()
   assert.equal(compareVersions("x", "1.0.0"), null);
 });
 
-test("AM 首次发布：current 缺失时只用 HIGHEST_PUBLISHED 当下限（不 fail closed）", () => {
-  assert.equal(HIGHEST_PUBLISHED, "0.0.0");
-  assert.deepEqual(effectiveFloor(null), { version: "0.0.0", side: "history" });
-  assert.deepEqual(effectiveFloor({}), { version: "0.0.0", side: "history" });
+test("current 缺失时只用 HIGHEST_PUBLISHED 当下限（不 fail closed；1.0.3 发布后常量=1.0.3）", () => {
+  assert.equal(HIGHEST_PUBLISHED, "1.0.3");
+  assert.deepEqual(effectiveFloor(null), { version: "1.0.3", side: "history" });
+  assert.deepEqual(effectiveFloor({}), { version: "1.0.3", side: "history" });
   assert.deepEqual(effectiveFloor({ version: "not-a-version" }), {
-    version: "0.0.0",
+    version: "1.0.3",
     side: "history",
   });
 
-  // 无基线时，1.0.0 可发；0.0.0 不行（严格递增，等于 HIGHEST_PUBLISHED 也拒）
-  assert.equal(buildMeta({ version: "1.0.0", zipBytes: ZIP, current: null }).ok, true);
-  assert.equal(buildMeta({ version: "1.0.0", zipBytes: ZIP }).ok, true);
+  // 已发布 1.0.3 → 下一版必须严格大于它：1.0.4 可发，1.0.3 / 1.0.2 / 1.0.1 / 1.0.0 / 0.9.9 / 0.0.0 全拒
+  assert.equal(buildMeta({ version: "1.0.4", zipBytes: ZIP, current: null }).ok, true);
+  assert.equal(buildMeta({ version: "1.0.4", zipBytes: ZIP }).ok, true);
+  assert.equal(buildMeta({ version: "1.0.3", zipBytes: ZIP, current: null }).reason, "not-increasing");
+  assert.equal(buildMeta({ version: "1.0.3", zipBytes: ZIP }).reason, "not-increasing");
+  assert.equal(buildMeta({ version: "1.0.2", zipBytes: ZIP, current: null }).reason, "not-increasing");
+  assert.equal(buildMeta({ version: "1.0.1", zipBytes: ZIP, current: null }).reason, "not-increasing");
+  assert.equal(buildMeta({ version: "1.0.0", zipBytes: ZIP, current: null }).reason, "not-increasing");
+  assert.equal(buildMeta({ version: "1.0.0", zipBytes: ZIP }).reason, "not-increasing");
+  assert.equal(buildMeta({ version: "0.9.9", zipBytes: ZIP, current: null }).reason, "not-increasing");
   assert.equal(buildMeta({ version: "0.0.0", zipBytes: ZIP, current: null }).reason, "not-increasing");
-  // 0.9.9 在无基线时大于 0.0.0，按 D-10 口径是允许的（T04 负例需带 --meta-in=1.0.0 基线才被拒）
-  assert.equal(buildMeta({ version: "0.9.9", zipBytes: ZIP, current: null }).ok, true);
   assert.equal(
-    buildMeta({ version: "0.9.9", zipBytes: ZIP, current: { version: "1.0.0" } }).reason,
+    buildMeta({ version: "1.0.3", zipBytes: ZIP, current: { version: "1.0.3" } }).reason,
     "not-increasing",
   );
 });
 
 test("有效下限 = max(基线, 历史最高)；基线更旧时历史最高仍拦着", () => {
-  // 模拟 HIGHEST_PUBLISHED = 0.0.0，而基线较新时以基线为准
+  // 基线（2.0.0）比 HIGHEST_PUBLISHED 新时以基线为准
   const ahead = { version: "2.0.0", sha256: "old", size: 1 };
   const aheadFloor = effectiveFloor(ahead);
   assert.equal(aheadFloor.version, "2.0.0");
@@ -127,7 +133,7 @@ test("有效下限 = max(基线, 历史最高)；基线更旧时历史最高仍�
   assert.match(rejected.detail ?? "", /2\.0\.0/);
   assert.match(rejected.detail ?? "", /--meta-in 基线/);
 
-  // 基线旧于历史最高（这里 HIGHEST_PUBLISHED 为 0.0.0，所以用不可解析基线验证回落）
+  // 基线旧于历史最高（这里 HIGHEST_PUBLISHED 为 1.0.3，所以用不可解析基线验证回落）
   const staleFloor = effectiveFloor({ version: "" });
   assert.equal(staleFloor.version, HIGHEST_PUBLISHED);
   assert.equal(staleFloor.side, "history");

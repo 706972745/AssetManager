@@ -28,8 +28,10 @@ import type {
   MovePolicy,
   PackageOut,
   PaletteData,
+  ApiConfig,
   PanelUpdateOutcome,
   PluginInfo,
+  RuntimeStatus,
   PruneOpts,
   PrunePreview,
   PruneStat,
@@ -460,6 +462,24 @@ export const tauriSource: Source = {
   pluginInvoke: (id, hook, payload) =>
     invoke!<void>("am_plugin_invoke", { id, hook, payload }),
   pluginOpenLog: (id) => invoke!<void>("am_plugin_open_log", { id }),
+
+  /* ---------------- 本地 API（AM-0045 · M2） ----------------
+     6 条命令都在 `ipc_guard.rs` 的 MAIN_ONLY（只准主窗）。方法名 ↔ 命令名一一对应，
+     `tools/ipc_allowlist.mjs --check` 靠这张表核对。 */
+  apiGet: () => invoke!<ApiConfig>("am_api_get"),
+  apiSetEnabled: (enabled) => invoke!<ApiConfig>("am_api_set_enabled", { enabled }),
+  apiSetPort: (port) => invoke!<ApiConfig>("am_api_set_port", { port }),
+  apiResetToken: () => invoke!<ApiConfig>("am_api_reset_token"),
+  apiSetDangerous: (on) => invoke!<ApiConfig>("am_api_set_dangerous", { on }),
+  apiSetAllowedClients: (clients) => invoke!<ApiConfig>("am_api_set_allowed_clients", { clients }),
+
+  /* ---------------- 插件运行时管理（AM-0045 · M5） ----------------
+     4 条命令都在 `ipc_guard.rs` 的 MAIN_ONLY（只准主窗）。下载进度走
+     `runtime:progress` 事件（不在这里）；方法名 ↔ 命令名一一对应。 */
+  runtimesStatus: () => invoke!<RuntimeStatus[]>("am_runtimes_status"),
+  runtimesRemoteVersions: () => invoke!<Record<string, string>>("am_runtimes_remote_versions"),
+  runtimeDownload: (kind) => invoke!<void>("am_runtime_download", { kind }),
+  runtimeDelete: (kind) => invoke!<void>("am_runtime_delete", { kind }),
 
   /* ---------------- 插件中心面板（AM-0042 · M3） ----------------
      5 条命令都在 `ipc_guard.rs` 的 MAIN_ONLY（只准主窗）。方法名 ↔ 命令名一一对应，

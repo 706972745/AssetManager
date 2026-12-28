@@ -76,6 +76,8 @@ const GROUPS: Group[] = [  {
       { keys: ["Ctrl", "Z"], label: "app.cmd.undo" },
       /* AM-0023：重做（和撤销同一套栈，板窗里也吃这两个键） */
       { keys: ["Ctrl", "Shift", "Z"], label: "app.cmd.redo" },
+      /* owner 2026-12-25：主窗 Delete = 删除选中的素材（进回收站） */
+      { keys: ["Delete"], label: "shortcuts.r.deleteAsset", hint: "shortcuts.h.deleteAsset" },
       { keys: ["T"], label: "shortcuts.r.tag", hint: "shortcuts.h.tag" },
       { keys: [{ tk: "shortcuts.kbdRightClick" }], label: "shortcuts.r.contextInfo", hint: "shortcuts.h.contextInfo" },
       { keys: ["Shift", { tk: "shortcuts.kbdRightClick" }], label: "shortcuts.r.contextMenu", hint: "shortcuts.h.contextMenu" },
