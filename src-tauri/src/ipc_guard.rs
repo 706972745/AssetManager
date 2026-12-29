@@ -137,6 +137,9 @@ const MAIN_ONLY: &[&str] = &[
     "am_plugin_open_one_dir",
     "am_plugin_invoke",
     "am_plugin_open_log",
+    /* AM-0055：宿主交互绑定（双击查看 / 缩略图 / 热键）—— 只准主窗调 */
+    "am_plugin_bindings",
+    "am_plugin_viewer_open",
     /* ---- AM-0042 插件中心面板：只准主窗 ----
        面板窗（label `plugin-workshop-panel`）本来就命中 `plugin-*` 规则 → 恒拒；
        这里再登记一遍是为了「任何附着窗（贴图 / 板窗 / 命令面板 / 托盘）也别想下载、

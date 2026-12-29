@@ -691,6 +691,7 @@ fn am_warm_start(app: AppHandle, state: State<AppState>, px: u32) -> Result<Warm
     }
     // 待办清单：只要图片（视频/文档走系统或根本没有图）
     struct Job {
+        id: i64,
         path: PathBuf,
         src_px: u64,
     }
@@ -718,13 +719,13 @@ fn am_warm_start(app: AppHandle, state: State<AppState>, px: u32) -> Result<Warm
                 })
                 .map_err(|e| e.to_string())?;
             for row in rows.flatten() {
-                let (_id, name, wd, ht, dpath) = row;
+                let (id, name, wd, ht, dpath) = row;
                 let path = if dpath.ends_with('\\') || dpath.ends_with('/') {
                     PathBuf::from(format!("{dpath}{name}"))
                 } else {
                     PathBuf::from(format!("{dpath}\\{name}"))
                 };
-                jobs.push(Job { path, src_px: wd.max(0) as u64 * ht.max(0) as u64 });
+                jobs.push(Job { id, path, src_px: wd.max(0) as u64 * ht.max(0) as u64 });
             }
         }
         (store, jobs)
@@ -754,7 +755,8 @@ fn am_warm_start(app: AppHandle, state: State<AppState>, px: u32) -> Result<Warm
                 }
                 let cost = decode_cost(&j.path, px, j.src_px).min(2);
                 let _slot = acquire_decode(cost);
-                let _ = thumb::ensure_path(&j.path, &store, px);
+                let _ = thumb::ensure_path(&j.path, &store, px)
+                    .or_else(|e| ensure_plugin_thumb(&app2, j.id, &j.path, &store, px).map_err(|_| e));
             }
             w.done.store(i as u64 + 1, Ordering::Relaxed);
             if last_emit.elapsed().as_millis() >= 400 || i + 1 == jobs.len() {
@@ -780,19 +782,26 @@ fn am_warm_start(app: AppHandle, state: State<AppState>, px: u32) -> Result<Warm
 static PREFETCH_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[tauri::command]
-fn am_prefetch_thumbs(state: State<AppState>, ids: Vec<i64>, px: u32) -> Result<(), String> {
+fn am_prefetch_thumbs(
+    app: AppHandle,
+    state: State<AppState>,
+    ids: Vec<i64>,
+    px: u32,
+) -> Result<(), String> {
     let epoch = PREFETCH_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     struct Job {
+        id: i64,
         path: PathBuf,
         src_px: u64,
     }
     let (store, jobs) = {
-        let app = lock(&state);
-        let store = thumb::ThumbStore::new(app.thumbs.root.clone());
+        let app_st = lock(&state);
+        let store = thumb::ThumbStore::new(app_st.thumbs.root.clone());
         let mut jobs = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Ok(Some(a)) = app.asset(id) {
+            if let Ok(Some(a)) = app_st.asset(id) {
                 jobs.push(Job {
+                    id: a.id,
                     path: PathBuf::from(&a.path),
                     src_px: a.width.unwrap_or(0) as u64 * a.height.unwrap_or(0) as u64,
                 });
@@ -813,7 +822,8 @@ fn am_prefetch_thumbs(state: State<AppState>, ids: Vec<i64>, px: u32) -> Result<
                 continue;
             }
             let _slot = acquire_decode(decode_cost(&j.path, px, j.src_px));
-            let _ = thumb::ensure_path(&j.path, &store, px);
+            let _ = thumb::ensure_path(&j.path, &store, px)
+                .or_else(|e| ensure_plugin_thumb(&app, j.id, &j.path, &store, px).map_err(|_| e));
         }
     });
     Ok(())
@@ -2550,6 +2560,56 @@ fn not_found() -> Response<Vec<u8>> {
         .unwrap()
 }
 
+/// AM-0055：插件缩略图链路 —— 查 `thumb` 绑定 → 命中已有缓存直接返回（不再叫插件）→
+/// 否则 `invoke("thumb")` 让兼容插件交回一张图 → `thumb::ensure_external` 编 WebP 落缓存。
+/// 任何一步失败都返回 Err，调用方按既有口径回落（标 THUMB_FAILED）。
+fn ensure_plugin_thumb(
+    app: &AppHandle,
+    asset_id: i64,
+    path: &Path,
+    store: &thumb::ThumbStore,
+    px: u32,
+) -> Result<thumb::ThumbOut, String> {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let Some(bind) = plugins::thumb_binding_for(&ext) else {
+        return Err("no-plugin-binding".into());
+    };
+    let tag = format!("plugin:{}@{}", bind.id, bind.version);
+    // 缓存命中就别再叫插件干活（插件调用要起进程通信，贵）
+    let key = thumb::ThumbStore::external_key(path, px, &tag);
+    if store.exists(&key) {
+        if let Ok(o) = store.ensure_external(path, px, &[], &tag) {
+            return Ok(o);
+        }
+    }
+    let asset_json = {
+        let state = app.state::<AppState>();
+        let a = lock(&state);
+        match a.asset(asset_id) {
+            Ok(Some(a)) => serde_json::json!({
+                "id": a.id,
+                "name": a.name,
+                "path": a.path,
+                "ext": a.ext,
+                "kind": a.kind,
+                "width": a.width.unwrap_or(0),
+                "height": a.height.unwrap_or(0),
+                "size": a.size,
+            }),
+            _ => serde_json::json!({
+                "id": asset_id,
+                "path": path.to_string_lossy(),
+                "ext": ext,
+            }),
+        }
+    };
+    let bytes = plugins::thumb_request(&bind.id, &asset_json, &ext, px)?;
+    store.ensure_external(path, px, &bytes, &tag)
+}
+
 /// 处理 `thumb://` 请求（异步协议的工作线程里跑，**绝不在 UI 线程**）。
 ///
 /// 失败：id 非法 / 资产不存在 / 文件缺失 / 解码失败 → 404（带 `Cache-Control: no-store`）。
@@ -2631,7 +2691,10 @@ fn serve_thumb(app: &AppHandle, req: &tauri::http::Request<Vec<u8>>) -> Response
     let _slot = acquire_decode(decode_cost(&path, px, db_px));
 
     // ② 不持锁：这里可能是几十到几百毫秒
-    match thumb::ensure_path(&path, &store, px) {
+    // AM-0055：内置/系统链路失败后再试插件缩略图（cdr / stp 这类兼容插件格式）
+    match thumb::ensure_path(&path, &store, px)
+        .or_else(|e| ensure_plugin_thumb(app, id, &path, &store, px).map_err(|_| e))
+    {
         Ok(o) => {
             // ③ 短锁回写：命中缓存时 known_key 早就等于 o.key，一行都不写
             if known_key.as_deref() != Some(o.key.as_str()) || need_dims {
@@ -2673,7 +2736,8 @@ fn serve_thumb(app: &AppHandle, req: &tauri::http::Request<Vec<u8>>) -> Response
                 .map(|e| e.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             let unsupported = !am_core::formats::builtin_thumbable(&ext)
-                && !am_core::formats::shell_thumbable(&ext);
+                && !am_core::formats::shell_thumbable(&ext)
+                && plugins::thumb_binding_for(&ext).is_none();
             let mut app = lock(&state);
             let _ = app.mark_thumb_state(
                 id,
@@ -5609,7 +5673,9 @@ fn am_system_fonts() -> Vec<String> {
 /// 由调用方把原因原样回给前端 —— 静默丢弃比拒绝更糟（用户会以为拖坏了）。
 /// 后续插件适配了这些格式，只需要把扩展名加进 `formats.rs` 的两张表之一。
 fn boardable_ext(ext: &str) -> bool {
-    am_core::formats::builtin_thumbable(ext) || am_core::formats::shell_thumbable(ext)
+    am_core::formats::builtin_thumbable(ext)
+        || am_core::formats::shell_thumbable(ext)
+        || plugins::thumb_binding_for(ext).is_some()
 }
 
 /// 往灵感板上**拖文件进来**（P2.8）：只收已经入库的那几张。
@@ -8681,6 +8747,20 @@ fn am_plugin_invoke(id: String, hook: String, payload: serde_json::Value) -> Res
 #[tauri::command]
 fn am_plugin_open_log(app: AppHandle, id: String) -> Result<(), String> {
     plugins::open_log(&app, &id)
+}
+
+/// AM-0055：生效的宿主交互绑定表（open / thumb / hotkeys；仅 enabled ∧ running 的插件）。
+/// 前端靠它决定「双击走插件查看窗口还是图片灯箱」「哪些扩展名算可预览」「插件热键」。
+#[tauri::command]
+fn am_plugin_bindings() -> plugins::PluginBindingsMap {
+    plugins::bindings()
+}
+
+/// AM-0055：双击查看 —— 按素材扩展名找 `open` 绑定的插件并 `invoke("open")`。
+/// 插件回 `panel` 后由后端广播 `plugin:panel`（前端按 requestId 收并加载面板）。
+#[tauri::command]
+fn am_plugin_viewer_open(asset: serde_json::Value, request_id: String) -> Result<String, String> {
+    plugins::viewer_open(&asset, &request_id)
 }
 
 /* ---------------- 插件中心面板（AM-0042 · M3） ----------------
@@ -13417,6 +13497,9 @@ fn main() {
             am_plugin_open_one_dir,
             am_plugin_invoke,
             am_plugin_open_log,
+            /* AM-0055：宿主交互绑定（双击查看 / 缩略图 / 热键），只准主窗调 */
+            am_plugin_bindings,
+            am_plugin_viewer_open,
             /* 插件中心面板 M3（AM-0042）。全部只准主窗调 —— 见 ipc_guard.rs 的 MAIN_ONLY */
             am_workshop_panel_status,
             am_workshop_panel_download,

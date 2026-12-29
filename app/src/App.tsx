@@ -19,6 +19,16 @@ import { useWindowMaxed } from "./lib/useWindowMaxed";
 /* AM-0042：插件中心面板的自动更新常驻节拍（首次 60s / 之后 1h；闸门全在后端） */
 import { useWorkshopPanelAutoUpdate } from "./lib/useWorkshopPanel";
 import { UPDATE_RECHECK_TICK_MS, dueForUpdateCheck } from "./lib/updateGate";
+/* AM-0055：插件宿主交互绑定（双击查看 / 缩略图 / 插件热键） */
+import {
+  getPluginBindings,
+  isLoopbackPanelUrl,
+  matchHotkey,
+  setPluginBindings,
+  viewerPluginFor,
+} from "./lib/pluginBindings";
+import { usePluginBindings } from "./lib/usePluginBindings";
+import { openPluginPanel } from "./lib/pluginPanel";
 import {
   applyMainBorder,
   applyShadowColor,
@@ -509,6 +519,8 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [busy, setBusy] = useState(false);
   const [lightbox, setLightbox] = useState<number | null>(null);
+  /* AM-0055：生效的插件绑定表（open/thumb/hotkeys）。plugins:changed 时重拉，见下面的 effect */
+  const bindings = usePluginBindings();
   /** 灯箱的换图入口（由 Lightbox 注册，带逐帧闸门）。全局方向键都从这里走 */
   const lightNav = useRef<((dir: number) => void) | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -781,6 +793,28 @@ export default function App() {
       }
     };
   }, [toast]);
+
+  /* AM-0055：插件宿主交互绑定表（双击查看 / 缩略图可预览 / 插件热键）。
+     启动拉一次 + 每次 `plugins:changed`（装 / 启停 / 崩溃）重拉；写进模块快照，Views / Chrome
+     的「可预览」判定与灯箱路由都读同一份。失败静默（没绑定时回落内置行为）。 */
+  useEffect(() => {
+    if (!source.desktop) return;
+    let alive = true;
+    const reload = () => {
+      void source
+        .pluginBindings()
+        .then((b) => {
+          if (alive) setPluginBindings(b);
+        })
+        .catch(() => {});
+    };
+    reload();
+    const off = onAppEvent<null>("plugins:changed", reload);
+    return () => {
+      alive = false;
+      off();
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -5547,6 +5581,23 @@ export default function App() {
         if (e.repeat) return;
         if (e.shiftKey) onRedo();
         else onUndo();
+      } else {
+        /* AM-0055：插件热键 —— 只在内置按键都没命中时兜底匹配（不抢内置键、输入框已早退）；
+           必须带 Ctrl/Alt/Meta（matchHotkey 内闸门），命中后 invoke("hotkey") 交给插件。 */
+        const hk = matchHotkey(getPluginBindings().hotkeys, e);
+        if (hk) {
+          e.preventDefault();
+          if (e.repeat) return;
+          const ids = selectedIds.size ? [...selectedIds] : selected ? [selected.id] : [];
+          void source
+            .pluginInvoke(hk.pluginId, "hotkey", {
+              action: hk.action,
+              source: "hotkey",
+              asset: selected ? pluginAssetPayload(selected) : null,
+              selectedIds: ids,
+            })
+            .catch((err) => toast(t("app.toast.plugin_hotkey_err", { msg: String(err) }), true));
+        }
       }
     };
     window.addEventListener("keydown", h);
@@ -6981,6 +7032,7 @@ export default function App() {
           index={lightbox ?? 0}
           total={items.length}
           thumbSrc={thumbSrc}
+          viewerPluginId={viewerPluginFor(current.ext, bindings)}
           navRef={lightNav}
           onClose={() => setLightbox(null)}
           onPrev={() => setLightbox((i) => (i !== null && i > 0 ? i - 1 : i))}
@@ -7166,6 +7218,23 @@ function ProgressStrip({
   );
 }
 
+/** 插件协议里的素材 payload（右键菜单 / 查看窗口 / 插件热键共用同一形状，docs/plugins.md §6.2） */
+function pluginAssetPayload(a: Asset) {
+  return {
+    id: a.id,
+    name: a.name,
+    path: a.path,
+    ext: a.ext,
+    kind: a.kind,
+    width: a.width ?? 0,
+    height: a.height ?? 0,
+    size: a.size,
+    rating: a.rating,
+    note: a.note,
+    sourceUrl: a.sourceUrl,
+  };
+}
+
 /* ---------------------------------------------------------------- 大图预览 */
 
 /**
@@ -7180,6 +7249,7 @@ function Lightbox({
   index,
   total,
   thumbSrc,
+  viewerPluginId,
   navRef,
   onClose,
   onPrev,
@@ -7189,6 +7259,8 @@ function Lightbox({
   index: number;
   total: number;
   thumbSrc: (a: Asset, px: number) => string;
+  /** AM-0055：这个素材的 ext 命中了插件 `open` 绑定 → 内容区承载插件面板（iframe） */
+  viewerPluginId?: string;
   /** 注册换图入口：App 的方向键走这里，带逐帧闸门（T37） */
   navRef?: React.MutableRefObject<((dir: number) => void) | null>;
   onClose: () => void;
@@ -7202,6 +7274,52 @@ function Lightbox({
   const stageRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const t = useT();
+  /* AM-0055：插件查看窗口 —— 双击/空格打开命中 `open` 绑定的素材时，内容区换成插件回环面板
+     （与图片灯箱同一个 `.lightbox-panel` 窗口：标题栏/翻页/关闭都保留）。
+     流程：requestId 发 `am_plugin_viewer_open` → 等 `plugin:panel` 事件（12 秒超时）→ iframe。 */
+  const viewer = !!viewerPluginId;
+  const [panel, setPanel] = useState<{ status: "loading" | "ok" | "error"; url?: string }>({
+    status: "loading",
+  });
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (!viewer || !viewerPluginId) return;
+    let alive = true;
+    const reqId = `view-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    setPanel({ status: "loading" });
+    /* 事件桥先挂好再发请求（见 lib/pluginPanel.ts：插件秒回也不会丢事件）；超时 12 秒兜底 */
+    void openPluginPanel(pluginAssetPayload(asset), reqId).then((ev) => {
+      if (!alive) return;
+      if (ev.error || !ev.url || !isLoopbackPanelUrl(ev.url)) {
+        setPanel({ status: "error" });
+        return;
+      }
+      setPanel({ status: "ok", url: ev.url });
+      setFrameReady(true);
+    });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewer, viewerPluginId, asset.id, attempt]);
+
+  /* AM-0055：插件面板内按 Esc 时焦点在 iframe 里，宿主主窗的 keydown 收不到；
+     面板可 `parent.postMessage({type:"am-viewer-close"}, "*")` 请求关闭（只认回环来源）。 */
+  useEffect(() => {
+    if (!viewer) return;
+    const onMsg = (e: MessageEvent) => {
+      try {
+        const u = new URL(e.origin);
+        if (u.protocol !== "http:" || (u.hostname !== "127.0.0.1" && u.hostname !== "localhost")) return;
+      } catch {
+        return;
+      }
+      const d = e.data as { type?: string } | null;
+      if (d && d.type === "am-viewer-close") onClose();
+    };
+    window.addEventListener("message", onMsg);
+    return () => window.removeEventListener("message", onMsg);
+  }, [viewer, onClose]);
 
   /* 超长图（长截图 / 详情页）：contain 缩完只剩一条几十像素宽的细线，等于看不见。
      这类图改「宽度锁成舞台宽 + 纵向滚动」——看清内容比一屏装下更重要（owner 2026-11-19）。
@@ -7255,13 +7373,18 @@ function Lightbox({
   }, [navRef, pump]);
 
   useEffect(() => {
+    if (viewer) {
+      /* 插件面板没有"图片出帧"可言：面板就绪即放行翻页 */
+      setFrameReady(true);
+      return;
+    }
     const known = painted.current.has(asset.id);
     setFrameReady(known);
     if (known) return;
     /* 兜底：坏图 / 极慢的图 500ms 后也放行，否则闸门等于把键盘锁死 */
     const t = window.setTimeout(() => setFrameReady(true), 500);
     return () => window.clearTimeout(t);
-  }, [asset.id]);
+  }, [asset.id, viewer]);
 
   useEffect(() => {
     pump();
@@ -7410,8 +7533,8 @@ function Lightbox({
           <Icon name="image" size={13} />
           <span className="lightbox-name">{asset.name}</span>
           <span className="mono lightbox-meta">
-            {asset.width && asset.height ? `${asset.width} × ${asset.height}` : ""}
-            {zoom > 1 && <> · {zoom.toFixed(1)}×</>}
+            {!viewer && asset.width && asset.height ? `${asset.width} × ${asset.height}` : ""}
+            {!viewer && zoom > 1 && <> · {zoom.toFixed(1)}×</>}
             {" · "}
             {index + 1}/{total}
           </span>
@@ -7435,6 +7558,31 @@ function Lightbox({
             <Icon name="close" size={13} />
           </button>
         </div>
+        {viewer ? (
+          <div className="lightbox-plugin">
+            {panel.status === "loading" && (
+              <div className="lb-plugin-msg">{t("app.lightbox.plugin_loading")}</div>
+            )}
+            {panel.status === "error" && (
+              <div className="lb-plugin-msg">
+                <span>{t("app.lightbox.plugin_error")}</span>
+                <button className="lb-plugin-retry" onClick={() => setAttempt((n) => n + 1)}>
+                  {t("app.lightbox.plugin_retry")}
+                </button>
+              </div>
+            )}
+            {panel.status === "ok" && panel.url && (
+              <iframe
+                key={panel.url}
+                className="lightbox-plugin-frame"
+                src={panel.url}
+                title={asset.name}
+                sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-downloads"
+              />
+            )}
+          </div>
+        ) : (
+          <>
         <div
           className={`lightbox-stage ${zoom > 1 ? "zoomed" : ""} ${tall ? "tall" : ""}`}
           ref={stageRef}
@@ -7506,6 +7654,8 @@ function Lightbox({
               }}
             />
           </div>
+        )}
+          </>
         )}
       </div>
     </div>

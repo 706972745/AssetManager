@@ -14,11 +14,11 @@
 //!   `main.rs::cdp_win` 等价的 CDP 参数 —— `AM_CDP=1` 时不带会把建窗打回 `0x8007139F`。
 //! - 坏 manifest / 坏 zip / 非法 stdout 行一律「跳过 + 记日志」，绝不 panic。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -129,7 +129,170 @@ fn resolve_cache() -> &'static Mutex<HashMap<String, Option<PathBuf>>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 挂起中的「查看窗口」请求：`requestId → (插件 id, 过期时刻 ms)`。
+/// 只认有挂起请求的 `panel` 消息（防插件乱发面板顶掉窗口）；新建时顺手清过期项。
+fn pending_panels() -> &'static Mutex<HashMap<String, (String, u64)>> {
+    static P: OnceLock<Mutex<HashMap<String, (String, u64)>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 挂起中的缩略图请求：`requestId → (插件 id, 回信通道)`。
+/// stdout 读线程收到 `{"type":"thumb","requestId",...}` 时按它回信（不持锁等）。
+fn thumb_waiters() -> &'static Mutex<HashMap<String, (String, mpsc::Sender<Result<(), String>>)>> {
+    static T: OnceLock<Mutex<HashMap<String, (String, mpsc::Sender<Result<(), String>>)>>> =
+        OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 插件挂起请求的 id：只允许 `[A-Za-z0-9_-]{8,64}`（会进日志/Payload，别让控制字符混进来）。
+pub fn validate_request_id(id: &str) -> Result<(), String> {
+    if id.len() < 8 || id.len() > 64 {
+        return Err("requestId 长度必须在 8..64".into());
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("requestId 只允许字母数字与 - _".into());
+    }
+    Ok(())
+}
+
+/// 插件进程没了：把挂在这个插件上的缩略图等待者全部叫醒（否则每个都要等到超时）。
+fn fail_waiters_for(plugin_id: &str, msg: &str) {
+    let mut map = thumb_waiters().lock().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<String> = map
+        .iter()
+        .filter(|(_, (pid, _))| pid == plugin_id)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in keys {
+        if let Some((_, tx)) = map.remove(&k) {
+            let _ = tx.send(Err(msg.to_string()));
+        }
+    }
+}
+
 /* ───────────────────────────── manifest ───────────────────────────── */
+
+/// 插件绑定宿主交互（AM-0055）。全部可选；老插件不写就是空表。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginBindings {
+    /// 双击素材时由本插件在查看窗口打开：扩展名列表（不带点、小写）
+    #[serde(default)]
+    pub open: Vec<String>,
+    /// 缩略图兼容插件：**只取第 1 个扩展名**（owner：一个后缀一个插件）
+    #[serde(default)]
+    pub thumb: Vec<String>,
+    /// 主窗插件热键（不抢内置键）
+    #[serde(default)]
+    pub hotkeys: Vec<PluginHotkey>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginHotkey {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// 归一化扩展名：小写、去前导点、只允许字母数字、长度 ≤16。
+pub fn normalize_binding_ext(raw: &str) -> Option<String> {
+    let e = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    if e.is_empty() || e.len() > 16 || !e.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(e)
+}
+
+/// 归一化 `bindings`：扩展名去重；`thumb` 只留第 1 个；热键去空、action 兜底 `default`。
+pub fn normalize_bindings(b: &PluginBindings) -> PluginBindings {
+    let mut open: Vec<String> = Vec::new();
+    for raw in &b.open {
+        if let Some(e) = normalize_binding_ext(raw) {
+            if !open.contains(&e) {
+                open.push(e);
+            }
+        }
+    }
+    let mut thumb: Vec<String> = Vec::new();
+    for raw in &b.thumb {
+        if let Some(e) = normalize_binding_ext(raw) {
+            if !thumb.contains(&e) {
+                thumb.push(e);
+            }
+            break; // 一个后缀一个插件：多的直接忽略
+        }
+    }
+    let mut hotkeys: Vec<PluginHotkey> = Vec::new();
+    for h in &b.hotkeys {
+        let key = h.key.trim().to_string();
+        if key.is_empty() || key.chars().count() > 64 {
+            continue;
+        }
+        let raw_action = h.action.trim();
+        let action = if raw_action.is_empty() {
+            "default".to_string()
+        } else if raw_action.len() <= 32
+            && raw_action
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        {
+            raw_action.to_string()
+        } else {
+            "default".to_string()
+        };
+        let label = h
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(40).collect::<String>());
+        hotkeys.push(PluginHotkey { key, action, label });
+    }
+    PluginBindings {
+        open,
+        thumb,
+        hotkeys,
+    }
+}
+
+/// 生效绑定表（给前端 `am_plugin_bindings`）：`open` / `thumb` 是 `扩展名 → 插件 id`。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginBindingsMap {
+    pub open: BTreeMap<String, String>,
+    pub thumb: BTreeMap<String, String>,
+    pub hotkeys: Vec<HotkeyBinding>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeyBinding {
+    pub plugin_id: String,
+    pub key: String,
+    pub action: String,
+    pub label: Option<String>,
+}
+
+/// 缩略图绑定的查询结果（带上插件版本，供缓存 key 的 tag 使用）。
+#[derive(Debug, Clone)]
+pub struct PluginThumbBinding {
+    pub id: String,
+    pub version: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -163,6 +326,9 @@ pub struct PluginManifest {
     pub description: Option<String>,
     #[serde(default)]
     pub requirements: Option<PluginRequirements>,
+    /// AM-0055：绑定宿主交互（双击查看 / 缩略图 / 热键）
+    #[serde(default)]
+    pub bindings: PluginBindings,
 }
 
 fn default_api_level() -> u32 {
@@ -234,6 +400,8 @@ pub struct PluginInfo {
     pub hooks: Vec<String>,
     pub menus: Vec<PluginMenu>,
     pub settings: Option<PluginSettings>,
+    /// AM-0055：归一化后的绑定声明（open / thumb / hotkeys）
+    pub bindings: PluginBindings,
     pub dir: String,
     pub enabled: bool,
     pub running: bool,
@@ -360,6 +528,10 @@ pub fn parse_manifest_bytes(bytes: &[u8]) -> Result<PluginManifest, String> {
         ));
     }
     validate_entry(&m.entry)?;
+    let m = PluginManifest {
+        bindings: normalize_bindings(&m.bindings),
+        ..m
+    };
     Ok(m)
 }
 
@@ -1043,6 +1215,7 @@ fn info_for(
         hooks: m.hooks.clone(),
         menus: m.menus.clone(),
         settings: m.settings.clone(),
+        bindings: m.bindings.clone(),
         dir: dir.to_string_lossy().to_string(),
         enabled,
         running,
@@ -1108,6 +1281,298 @@ pub fn list() -> Vec<PluginInfo> {
         }
         None => Vec::new(),
     }
+}
+
+/* ───────────────────────────── 宿主交互绑定（AM-0055） ───────────────────────────── */
+
+/// 当前可以接活（已启用 + 运行中 + 级别受支持）的插件，按 id 字典序 ——
+/// 生效绑定表的唯一来源（不经过 `info_for`：不探解释器、不写日志，缩略图热路径也能用）。
+fn active_plugins_in(data: &Path) -> Vec<(String, PluginManifest)> {
+    let base = plugins_dir_for(data);
+    let prefs = crate::read_ui_prefs_at(data);
+    let Ok(rd) = std::fs::read_dir(&base) else {
+        return Vec::new();
+    };
+    let running: HashSet<String> = runtimes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    let mut out: Vec<(String, PluginManifest)> = Vec::new();
+    for e in rd.flatten() {
+        let dir = e.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let dirname = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if dirname.starts_with('.') {
+            continue;
+        }
+        let Ok(m) = read_manifest(&dir) else {
+            continue;
+        };
+        if m.api_level > API_LEVEL {
+            continue;
+        }
+        if !prefs.plugins_enabled.iter().any(|x| x == &m.id) {
+            continue;
+        }
+        if !running.contains(&m.id) {
+            continue;
+        }
+        out.push((m.id.clone(), m));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// 生效绑定表：同一扩展名被多个插件声明 → **插件 id 字典序靠前**的生效（先到先得）。
+pub fn effective_bindings_in(data: &Path) -> PluginBindingsMap {
+    let active: Vec<(String, PluginBindings)> = active_plugins_in(data)
+        .into_iter()
+        .map(|(id, m)| (id, m.bindings))
+        .collect();
+    compose_bindings(&active)
+}
+
+/// 纯函数：由「已按 id 排序的 (插件 id, 归一化 bindings)」合成生效表。
+/// 拆出来是为了单测能直接钉「先到先得 / 热键动作兜底」，不依赖真实进程。
+pub fn compose_bindings(active: &[(String, PluginBindings)]) -> PluginBindingsMap {
+    let mut map = PluginBindingsMap::default();
+    for (id, b) in active {
+        for ext in &b.open {
+            map.open.entry(ext.clone()).or_insert_with(|| id.clone());
+        }
+        for ext in &b.thumb {
+            map.thumb.entry(ext.clone()).or_insert_with(|| id.clone());
+        }
+        for h in &b.hotkeys {
+            map.hotkeys.push(HotkeyBinding {
+                plugin_id: id.clone(),
+                key: h.key.clone(),
+                action: h.action.clone(),
+                label: h.label.clone(),
+            });
+        }
+    }
+    map
+}
+
+/// 生效绑定表（主窗 `am_plugin_bindings` 的返回值）。
+pub fn bindings() -> PluginBindingsMap {
+    data_dir()
+        .map(|d| effective_bindings_in(&d))
+        .unwrap_or_default()
+}
+
+fn asset_ext(asset: &Value) -> String {
+    if let Some(e) = asset.get("ext").and_then(Value::as_str) {
+        if let Some(n) = normalize_binding_ext(e) {
+            return n;
+        }
+    }
+    let name = asset
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| asset.get("path").and_then(Value::as_str))
+        .and_then(|p| p.rsplit(['\\', '/']).next())
+        .unwrap_or("");
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    normalize_binding_ext(ext).unwrap_or_default()
+}
+
+/// 缩略图绑定的查询：命中返回插件 id + 版本（版本进缓存 key 的 tag）。
+pub fn thumb_binding_for(ext: &str) -> Option<PluginThumbBinding> {
+    let data = data_dir()?;
+    thumb_binding_in(&data, ext)
+}
+
+fn thumb_binding_in(data: &Path, ext: &str) -> Option<PluginThumbBinding> {
+    let ext = normalize_binding_ext(ext)?;
+    for (id, m) in active_plugins_in(data) {
+        if m.bindings.thumb.iter().any(|e| e == &ext) {
+            return Some(PluginThumbBinding {
+                id,
+                version: m.version.clone(),
+            });
+        }
+    }
+    None
+}
+
+/// 双击查看：按扩展名找 `open` 绑定的插件 → 挂起请求 → `invoke("open", {asset, requestId})`。
+/// 成功返回插件 id；插件回 `panel` 后前端会收到 `plugin:panel` 事件（见 `handle_stdout_line`）。
+pub fn viewer_open(asset: &Value, request_id: &str) -> Result<String, String> {
+    validate_request_id(request_id)?;
+    let data = data_dir().ok_or_else(|| "应用还没准备好（拿不到数据目录）".to_string())?;
+    let ext = asset_ext(asset);
+    if ext.is_empty() {
+        return Err("这个素材没有扩展名，找不到绑定查看窗口的插件".into());
+    }
+    let active = active_plugins_in(&data);
+    let Some((pid, name)) = active
+        .iter()
+        .find(|(_, m)| m.bindings.open.iter().any(|e| e == &ext))
+        .map(|(id, m)| (id.clone(), m.name.clone()))
+    else {
+        return Err(format!("没有插件绑定 .{ext} 的查看窗口（到 设置 → 插件 里安装并启用它）"));
+    };
+    let mut payload = json!({
+        "menu": name,
+        "source": "viewer",
+        "asset": asset,
+        "requestId": request_id,
+    });
+    if let Some(id) = asset.get("id") {
+        payload["selectedIds"] = json!([id]);
+    }
+    let now = now_ms();
+    {
+        let mut p = pending_panels().lock().unwrap_or_else(|e| e.into_inner());
+        p.retain(|_, (_, exp)| *exp >= now);
+        p.insert(request_id.to_string(), (pid.clone(), now + 30_000));
+    }
+    if let Err(e) = invoke(&pid, "open", payload) {
+        pending_panels()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id);
+        return Err(e);
+    }
+    Ok(pid)
+}
+
+/// 处理插件发来的 `panel` 消息（查看窗口内嵌面板）：只认挂起请求 + 同插件 + 回环 http。
+fn panel_request(data: &Path, id: &str, v: &Value) {
+    let req = str_of(v, "requestId");
+    let url = str_of(v, "url");
+    let title = v
+        .get("title")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pending = {
+        let mut p = pending_panels().lock().unwrap_or_else(|e| e.into_inner());
+        p.remove(&req)
+    };
+    let Some((want_pid, _)) = pending else {
+        log_line(
+            data,
+            id,
+            &format!(
+                "忽略 panel 消息：requestId 不对应任何挂起的查看请求（{}）",
+                clamp_chars(&req, 64)
+            ),
+        );
+        return;
+    };
+    if want_pid != id {
+        log_line(data, id, "忽略 panel 消息：与挂起请求的插件不匹配");
+        emit(
+            "plugin:panel",
+            json!({ "pluginId": id, "requestId": req, "error": "mismatch" }),
+        );
+        return;
+    }
+    // 插件自己报错（例如「不是文本文件」）：直接回给查看窗口立刻显示失败，不用等超时
+    let plugin_err = str_of(v, "error");
+    if !plugin_err.is_empty() {
+        log_line(
+            data,
+            id,
+            &format!("查看窗口面板失败：{}", clamp_chars(&plugin_err, MAX_ERROR_CHARS)),
+        );
+        emit(
+            "plugin:panel",
+            json!({ "pluginId": id, "requestId": req, "error": "plugin" }),
+        );
+        return;
+    }
+    match classify_open_url(&url) {
+        UrlTarget::App => {
+            log_line(data, id, &format!("查看窗口面板已就绪 {}", mask_query(&url)));
+            emit(
+                "plugin:panel",
+                json!({ "pluginId": id, "requestId": req, "url": url, "title": title }),
+            );
+        }
+        _ => {
+            log_line(
+                data,
+                id,
+                &format!(
+                    "拒绝查看窗口面板链接（只接受回环 http）：{}",
+                    clamp_chars(&url, 160)
+                ),
+            );
+            emit(
+                "plugin:panel",
+                json!({ "pluginId": id, "requestId": req, "error": "bad-url" }),
+            );
+        }
+    }
+}
+
+static THUMB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 缩略图插件请求：给插件一个临时 `out` 路径 → `invoke("thumb")` → 等 stdout
+/// `{"type":"thumb","requestId","ok"}` 回信（12 秒超时）。返回读到的图片字节。
+pub fn thumb_request(
+    plugin_id: &str,
+    asset: &Value,
+    ext: &str,
+    px: u32,
+) -> Result<Vec<u8>, String> {
+    let data = data_dir().ok_or_else(|| "应用还没准备好（拿不到数据目录）".to_string())?;
+    let tmp_dir = data.join("plugin-thumbs-tmp");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("建缩略图临时目录失败：{e}"))?;
+    let seq = THUMB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let req = format!("t-{}-{}", now_ms(), seq);
+    let out = tmp_dir.join(format!("{req}.png"));
+    let (tx, rx) = mpsc::channel::<Result<(), String>>();
+    thumb_waiters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(req.clone(), (plugin_id.to_string(), tx));
+    let payload = json!({
+        "source": "thumb",
+        "asset": asset,
+        "ext": ext,
+        "px": px,
+        "out": out.to_string_lossy(),
+        "requestId": req,
+    });
+    if let Err(e) = invoke(plugin_id, "thumb", payload) {
+        thumb_waiters()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&req);
+        return Err(e);
+    }
+    let reply = match rx.recv_timeout(Duration::from_secs(12)) {
+        Ok(r) => r,
+        Err(_) => Err("插件生成缩略图超时（12 秒）".to_string()),
+    };
+    thumb_waiters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&req);
+    let res = match reply {
+        Ok(()) => match std::fs::metadata(&out) {
+            Ok(m) if m.len() > 0 && m.len() <= 32 * 1024 * 1024 => {
+                std::fs::read(&out).map_err(|e| format!("读插件缩略图失败：{e}"))
+            }
+            Ok(m) => Err(format!("插件缩略图文件大小不合法：{} 字节", m.len())),
+            Err(_) => Err("插件没有写出缩略图文件".to_string()),
+        },
+        Err(e) => Err(e),
+    };
+    let _ = std::fs::remove_file(&out);
+    res
 }
 
 /* ───────────────────────────── 进程 ───────────────────────────── */
@@ -1281,6 +1746,41 @@ fn handle_stdout_line(data: &Path, id: &str, line: &str) {
                 .filter(|s| !s.is_empty());
             open_url_request(data, id, &url, title);
         }
+        /* AM-0055：查看窗口的内嵌面板（只认有挂起请求的插件回话） */
+        "panel" => panel_request(data, id, &v),
+        /* AM-0055：缩略图兼容插件的回信（按 requestId 叫醒等待者） */
+        "thumb" => {
+            let req = str_of(&v, "requestId");
+            let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let msg = str_of(&v, "message");
+            let waiter = thumb_waiters()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&req)
+                .cloned();
+            match waiter {
+                Some((want_pid, tx)) if want_pid == id => {
+                    if ok {
+                        let _ = tx.send(Ok(()));
+                    } else {
+                        let _ = tx.send(Err(if msg.is_empty() {
+                            "插件没能生成缩略图".to_string()
+                        } else {
+                            msg
+                        }));
+                    }
+                }
+                Some(_) => log_line(data, id, "忽略 thumb 消息：requestId 属于另一个插件"),
+                None => log_line(
+                    data,
+                    id,
+                    &format!(
+                        "忽略 thumb 消息：没有对应的挂起请求（{}）",
+                        clamp_chars(&req, 64)
+                    ),
+                ),
+            }
+        }
         other => log_line(
             data,
             id,
@@ -1338,6 +1838,7 @@ fn retire_if_present(data: &Path, id: &str, reason: &str) {
     }
     let Some(mut rt) = taken else { return };
     let _ = rt.child.wait();
+    fail_waiters_for(id, "插件进程已退出");
     if let Some(t) = rt.token.as_deref() {
         crate::api::revoke_token(t);
     }
@@ -1495,6 +1996,7 @@ fn disable_in(data: &Path, id: &str) -> Result<(), String> {
         .unwrap_or_else(|e| e.into_inner())
         .remove(id);
     let Some(rt) = rt else { return Ok(()) }; // 没在跑：关开关本身不算错
+    fail_waiters_for(id, "插件已停用");
     let clean = stop_one(rt, STOP_GRACE_MS);
     log_line(
         data,
@@ -1523,6 +2025,7 @@ pub fn stop_all() {
         m.drain().collect()
     };
     for (id, rt) in all {
+        fail_waiters_for(&id, "软件正在退出");
         let _ = stop_one(rt, QUIT_GRACE_MS);
         if let Some(d) = data.as_deref() {
             log_line(d, &id, "软件退出：已停用插件");
@@ -2027,6 +2530,7 @@ mod tests {
             summary: None,
             description: None,
             requirements: None,
+            bindings: PluginBindings::default(),
         };
         assert_eq!(interpreter_kind(&m("main.py")), "python");
         assert_eq!(interpreter_kind(&m("a.js")), "node");
@@ -2613,5 +3117,84 @@ mod tests {
         std::fs::write(managed.join("python.exe"), b"m").unwrap();
         let prefs = crate::UiPrefs::default();
         assert!(runtime_available_in(&data, &prefs, "python"));
+    }
+
+    /* ---------------- AM-0055：宿主交互绑定 ---------------- */
+
+    #[test]
+    fn bindings_manifest_parse_and_normalize() {
+        let raw = r#"{
+            "id":"AM-BIND-TEST","name":"绑定测试","entry":"main.py",
+            "hooks":["init","open","thumb","hotkey"],
+            "bindings":{
+                "open":["TXT",".MD","md","bad ext",""],
+                "thumb":["CDR","STP"],
+                "hotkeys":[
+                    {"key":" Ctrl+Alt+E "},
+                    {"key":"","action":"x"},
+                    {"key":"Ctrl+Shift+1","action":"bad action!","label":"  打开文本  "}
+                ]
+            }
+        }"#;
+        let m = parse_manifest_bytes(raw.as_bytes()).expect("清单应解析通过");
+        assert_eq!(m.bindings.open, vec!["txt", "md"], "小写/去点/去重/坏值丢弃");
+        assert_eq!(m.bindings.thumb, vec!["cdr"], "一个后缀一个插件：只保留第 1 个");
+        assert_eq!(m.bindings.hotkeys.len(), 2, "空 key 丢弃");
+        assert_eq!(m.bindings.hotkeys[0].key, "Ctrl+Alt+E");
+        assert_eq!(m.bindings.hotkeys[0].action, "default", "action 缺省兜底");
+        assert_eq!(m.bindings.hotkeys[1].action, "default", "非法 action 兜底");
+        assert_eq!(m.bindings.hotkeys[1].label.as_deref(), Some("打开文本"));
+    }
+
+    #[test]
+    fn bindings_ext_rules_and_request_id() {
+        assert_eq!(normalize_binding_ext(" .CDR ").as_deref(), Some("cdr"));
+        assert_eq!(normalize_binding_ext("txt"), Some("txt".into()));
+        assert_eq!(normalize_binding_ext("c dr"), None);
+        assert_eq!(normalize_binding_ext(""), None);
+        assert_eq!(normalize_binding_ext(".hidden").as_deref(), Some("hidden"));
+        assert_eq!(normalize_binding_ext(&"a".repeat(17)), None);
+        assert!(validate_request_id("view-12345678").is_ok());
+        assert!(validate_request_id("short").is_err());
+        assert!(validate_request_id("has space 123").is_err());
+        assert!(validate_request_id("路径不该允许123").is_err());
+    }
+
+    #[test]
+    fn bindings_compose_first_wins_by_id() {
+        let active = vec![
+            (
+                "AM-A-FIRST".to_string(),
+                PluginBindings {
+                    open: vec!["txt".into()],
+                    thumb: vec!["cdr".into()],
+                    hotkeys: vec![PluginHotkey {
+                        key: "Ctrl+Alt+E".into(),
+                        action: "open".into(),
+                        label: None,
+                    }],
+                },
+            ),
+            (
+                "AM-B-SECOND".to_string(),
+                PluginBindings {
+                    open: vec!["txt".into(), "md".into()],
+                    thumb: vec!["cdr".into(), "stp".into()],
+                    hotkeys: vec![PluginHotkey {
+                        key: "Ctrl+Alt+T".into(),
+                        action: "default".into(),
+                        label: Some("T".into()),
+                    }],
+                },
+            ),
+        ];
+        let map = compose_bindings(&active);
+        assert_eq!(map.open.get("txt").map(String::as_str), Some("AM-A-FIRST"));
+        assert_eq!(map.open.get("md").map(String::as_str), Some("AM-B-SECOND"));
+        assert_eq!(map.thumb.get("cdr").map(String::as_str), Some("AM-A-FIRST"));
+        assert_eq!(map.thumb.get("stp").map(String::as_str), Some("AM-B-SECOND"));
+        assert_eq!(map.hotkeys.len(), 2);
+        assert_eq!(map.hotkeys[0].plugin_id, "AM-A-FIRST");
+        assert_eq!(map.hotkeys[1].action, "default");
     }
 }

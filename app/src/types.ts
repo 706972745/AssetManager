@@ -1438,6 +1438,10 @@ export interface Source {
   pluginInvoke(id: string, hook: string, payload: Record<string, unknown>): Promise<void>;
   /** 用系统默认程序打开插件日志（还没有日志会 reject） */
   pluginOpenLog(id: string): Promise<void>;
+  /** AM-0055：当前生效的宿主交互绑定表（open / thumb / hotkeys） */
+  pluginBindings(): Promise<PluginBindingsMap>;
+  /** AM-0055：双击查看 —— 让 `open` 绑定的插件准备面板；返回插件 id，面板就绪走 `plugin:panel` 事件 */
+  pluginViewerOpen(asset: Record<string, unknown>, requestId: string): Promise<string>;
 
   /* ---- 本地 API（AM-0045 · M2）---- */
   apiGet(): Promise<ApiConfig>;
@@ -1491,6 +1495,45 @@ export interface PluginSettings {
   hook: string;
 }
 
+/** AM-0055：插件热键声明（`key` 如 `Ctrl+Alt+E`；`action` 缺省 `default`） */
+export interface PluginHotkey {
+  key: string;
+  action: string;
+  label?: string | null;
+}
+
+/** AM-0055：插件清单里的宿主交互绑定（全部可选；老插件为空表） */
+export interface PluginBindings {
+  /** 双击素材时由本插件在查看窗口打开：扩展名（小写、无点） */
+  open: string[];
+  /** 缩略图兼容插件：每插件只保留 1 个扩展名（一个后缀一个插件） */
+  thumb: string[];
+  hotkeys: PluginHotkey[];
+}
+
+/** 生效绑定表（`am_plugin_bindings`）：扩展名 → 插件 id；只含 enabled ∧ running 的插件 */
+export interface PluginBindingsMap {
+  open: Record<string, string>;
+  thumb: Record<string, string>;
+  hotkeys: PluginHotkeyBinding[];
+}
+
+export interface PluginHotkeyBinding {
+  pluginId: string;
+  key: string;
+  action: string;
+  label?: string | null;
+}
+
+/** `plugin:panel` 事件：查看窗口里要内嵌的插件面板（或错误码） */
+export interface PluginPanelEvent {
+  pluginId: string;
+  requestId: string;
+  url?: string;
+  title?: string | null;
+  error?: string;
+}
+
 /** 与后端 `plugins::PluginInfo`（serde camelCase）一一对应 */
 export interface PluginInfo {
   id: string;
@@ -1503,6 +1546,8 @@ export interface PluginInfo {
   hooks: string[];
   menus: PluginMenu[];
   settings: PluginSettings | null;
+  /** AM-0055：归一化后的绑定声明 */
+  bindings: PluginBindings;
   dir: string;
   enabled: boolean;
   running: boolean;

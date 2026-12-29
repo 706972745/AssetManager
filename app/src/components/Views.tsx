@@ -8,7 +8,6 @@ import { memo, useCallback, useLayoutEffect, useEffect, useMemo, useRef, useStat
 import {
   badge,
   KIND_ICON,
-  PREVIEWABLE_KINDS,
   THUMB_FAILED,
   type Asset,
   type ShelfItem,
@@ -26,6 +25,8 @@ import {
 } from "../lib/layout";
 import { Icon } from "./ui";
 import { useT } from "../lib/i18n";
+import { isPreviewable } from "../lib/thumbs";
+import { usePluginBindings } from "../lib/usePluginBindings";
 
 export type ViewMode = "grid" | "waterfall";
 
@@ -107,6 +108,7 @@ export function AssetView({
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
+  usePluginBindings(); // AM-0055：预取过滤认插件缩略图绑定
   const [scrollTop, setScrollTop] = useState(0);
   const [vh, setVh] = useState(720);
   const [ww, setWw] = useState(900);
@@ -403,7 +405,7 @@ export function AssetView({
     const px = THUMB_PX[sizeIndex] ?? 384;
     const t = window.setTimeout(() => {
       const ids = visibleRects(layout.rects, yIndex, top, bottom)
-        .filter((r) => !(r.a as ViewAsset).ph && PREVIEWABLE_KINDS.has(r.a.kind))
+        .filter((r) => !(r.a as ViewAsset).ph && isPreviewable(r.a))
         .map((r) => r.a.id);
       if (!ids.length) return;
       const sig = `${px}|${ids.length}|${ids[0]}|${ids[ids.length - 1]}`;
@@ -696,9 +698,10 @@ const Tile = memo(function Tile({
   }, [failed, rawTried]);
   const curSrc = rawTried && !rawDead ? rawSrc : src;
   const a = rect.a;
+  usePluginBindings(); // AM-0055：插件缩略图绑定变化时重渲染（可预览判定跟着变）
   const ready = loadedSrc === curSrc;
   /* 这类文件没有缩略图可出（json / pdf / 音频 / 模型…），直接画"代替缩略图"的卡片 */
-  const noPreview = !PREVIEWABLE_KINDS.has(a.kind);
+  const noPreview = !isPreviewable(a);
 
   /* ---- 瀑布流里"超高图就地滚动"（owner 2026-11-19）-------------------------
      布局把单格高度封顶在 `waterfallTileH`（2.4×列宽 与 720px 取小的那个），

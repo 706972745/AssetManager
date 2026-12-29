@@ -1570,6 +1570,49 @@
   background: var(--canvas);
   cursor: zoom-in;
 }
+/* AM-0055：插件查看窗口 —— 内容区是插件回环面板（iframe）。与图片舞台同一格，
+   标题栏 / 翻页 / 关闭沿用灯箱那一条；iframe 自己滚自己的，面板不跟着滚。 */
+.lightbox-plugin {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--canvas);
+  display: grid;
+  place-items: stretch;
+}
+.lightbox-plugin-frame {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  border: 0;
+  display: block;
+  background: var(--ui-bg);
+}
+.lb-plugin-msg {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  text-align: center;
+}
+.lb-plugin-retry {
+  border: 1px solid var(--ui-line);
+  border-radius: var(--r-4);
+  background: var(--ui-bg);
+  color: var(--text-1);
+  font-size: var(--fs-12);
+  padding: 5px 12px;
+  cursor: pointer;
+}
+.lb-plugin-retry:hover {
+  background: var(--e3);
+}
 .lightbox-stage.zoomed {
   cursor: grab;
 }

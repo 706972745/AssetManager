@@ -30,6 +30,7 @@ import type {
   PaletteData,
   ApiConfig,
   PanelUpdateOutcome,
+  PluginBindingsMap,
   PluginInfo,
   RuntimeStatus,
   PruneOpts,
@@ -462,6 +463,10 @@ export const tauriSource: Source = {
   pluginInvoke: (id, hook, payload) =>
     invoke!<void>("am_plugin_invoke", { id, hook, payload }),
   pluginOpenLog: (id) => invoke!<void>("am_plugin_open_log", { id }),
+  /* AM-0055：宿主交互绑定（全部只准主窗，已登记 ipc_guard MAIN_ONLY） */
+  pluginBindings: () => invoke!<PluginBindingsMap>("am_plugin_bindings"),
+  pluginViewerOpen: (asset, requestId) =>
+    invoke!<string>("am_plugin_viewer_open", { asset, requestId }),
 
   /* ---------------- 本地 API（AM-0045 · M2） ----------------
      6 条命令都在 `ipc_guard.rs` 的 MAIN_ONLY（只准主窗）。方法名 ↔ 命令名一一对应，

@@ -1215,6 +1215,12 @@ export const mockSource: Source = {
   async pluginOpenOneDir() {},
   async pluginInvoke() {},
   async pluginOpenLog() {},
+  async pluginBindings() {
+    return { open: {}, thumb: {}, hotkeys: [] };
+  },
+  async pluginViewerOpen() {
+    throw new Error("浏览器预览里没有插件运行时");
+  },
 
   /* ---------------- 本地 API（AM-0045 · M2） ----------------
      浏览器预览里没有本地 API 后端：状态恒「未开启」，改配置抛一句人话。 */

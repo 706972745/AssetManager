@@ -15,7 +15,6 @@ import {
   fmtSize,
   fmtTime,
   KIND_LABEL,
-  PREVIEWABLE_KINDS,
   type Asset,
   type AutoTag,
   type ExifInfo,
@@ -26,6 +25,8 @@ import { BrandMark, BlinkCaretInput, Icon, Menu, type MenuItem } from "./ui";
 import { PluginCenterButton } from "./PluginCenterButton";
 import { COLOR_LABEL, autoTagLabel, colorClass, isAutoTag } from "../lib/tags";
 import { useT, type TKey } from "../lib/i18n";
+import { isPreviewable } from "../lib/thumbs";
+import { usePluginBindings } from "../lib/usePluginBindings";
 import type { ViewMode } from "./Views";
 import type { DirNode, RefItem, TagCount } from "../types";
 
@@ -1174,6 +1175,7 @@ export function Detail({
   onClosePop?: () => void;
 }) {
   const t = useT();
+  usePluginBindings(); // AM-0055：插件缩略图绑定变化时重渲染
   const [width, setWidth] = useState(() => {
     /* 宽度记在本地（照 FontManager：它把 panelWidth 存进 prefs）。
        默认 348、范围 300–560 与 FontManager 完全相同。 */
@@ -1592,7 +1594,7 @@ export function Detail({
 
                 {refsOpen && (
                   <div className="detail-fold-body">
-                    {!PREVIEWABLE_KINDS.has(asset.kind) ? (
+                    {!isPreviewable(asset) ? (
                       <dl className="detail-meta">
                         <dt>{t("chrome.thumb")}</dt>
                         <dd className="wrap">{t("chrome.thumb_none")}</dd>
@@ -1658,7 +1660,7 @@ export function Detail({
                         </ul>
                       </>
                     )}
-                    {refsIn.length === 0 && refsOut.length === 0 && PREVIEWABLE_KINDS.has(asset.kind) && (
+                    {refsIn.length === 0 && refsOut.length === 0 && isPreviewable(asset) && (
                       <p className="detail-note">{t("chrome.refs_none")}</p>
                     )}
                   </div>

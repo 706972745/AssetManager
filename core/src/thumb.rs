@@ -266,6 +266,111 @@ impl ThumbStore {
             upscaled,
         })
     }
+
+    /// 用**外部给的图片字节**出缩略图（AM-0055：插件缩略图兼容插件）。
+    ///
+    /// 为什么单独一条路：cdr / stp 这些格式内置解码和系统提供者都出不了图，由插件把
+    /// 预览图交回来（PNG / JPEG / WebP 都行，`image` 认即可）。口径与 `ensure` 一致：
+    /// 不放大、普通图长边 = px / 极端比例按短边、WebP q80、原子写、顺手算主色板与 aHash。
+    ///
+    /// `tag` 进缓存 key（`plugin:<id>@<version>`）：插件升级或换插件后自动失效，
+    /// 不会拿旧插件出的老图顶替；同时与内置链路的 key 区分开。质量一律 `Low`（插件出图，
+    /// 清晰度不可控；详情面板如实写「插件预览」由前端按 quality=2 处理）。
+    /// 插件缩略图的缓存 key：`tag`（`plugin:<id>@<version>`）一起进哈希。
+    /// 单独暴露是为了「命中缓存就别再叫插件干活」（缩略图热路径）。
+    pub fn external_key(path: &Path, px: u32, tag: &str) -> String {
+        let base = Self::key_for(path, px);
+        hex(&xxh3_128(format!("{base}:{tag}").as_bytes()).to_be_bytes())
+    }
+
+    pub fn ensure_external(
+        &self,
+        path: &Path,
+        px: u32,
+        bytes: &[u8],
+        tag: &str,
+    ) -> Result<ThumbOut, String> {
+        let key = Self::external_key(path, px, tag);
+        let out = self.file_for(&key);
+        if out.is_file() {
+            let (w, h) = image::ImageReader::open(&out)
+                .ok()
+                .and_then(|r| r.into_dimensions().ok())
+                .unwrap_or((px, px));
+            let bytes_len = std::fs::metadata(&out).map(|m| m.len() as i64).unwrap_or(0);
+            return Ok(ThumbOut {
+                key,
+                path: out,
+                width: w,
+                height: h,
+                bytes: bytes_len,
+                palette: String::new(),
+                color: String::new(),
+                phash: 0,
+                quality: Quality::Low as i32,
+                upscaled: false,
+            });
+        }
+
+        // 插件交回来的字节是外部输入：先限大小，再限像素（防解压炸弹）
+        if bytes.is_empty() {
+            return Err("插件缩略图为空".into());
+        }
+        if bytes.len() > 32 * 1024 * 1024 {
+            return Err("插件缩略图过大（>32 MB）".into());
+        }
+        let img = image::load_from_memory(bytes).map_err(|e| format!("插件缩略图无法解码：{e}"))?;
+        let (ow, oh) = (img.width(), img.height());
+        if ow == 0 || oh == 0 {
+            return Err("插件缩略图尺寸为 0".into());
+        }
+        if ow as u64 * oh as u64 > MAX_PIXELS {
+            return Err(format!("插件缩略图过大（{ow}×{oh}）"));
+        }
+        let rgb = img.to_rgb8();
+        let fit_short = extreme_aspect(ow, oh);
+        let upscaled = if fit_short {
+            ow.min(oh).max(1) < px * 3 / 4
+        } else {
+            ow.max(oh).max(1) < px * 3 / 4
+        };
+        let (nw, nh) = fit_dims(ow, oh, px, fit_short);
+        let thumb: image::RgbImage = if nw >= ow && nh >= oh {
+            rgb
+        } else {
+            image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Triangle)
+        };
+
+        if let Some(dir) = out.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let mem = webp_encode(thumb.as_raw(), thumb.width(), thumb.height(), WEBP_QUALITY)?;
+        let tmp = out.with_extension(format!("{}.tmp", THUMB_EXT));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(&mem).map_err(|e| e.to_string())?;
+            f.flush().map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
+
+        let bytes_len = std::fs::metadata(&out).map(|m| m.len() as i64).unwrap_or(0);
+        let (tw, th) = (thumb.width(), thumb.height());
+        let pal = crate::palette::compute(thumb.as_raw(), tw, th);
+        let phash = crate::dupes::ahash64(thumb.as_raw(), tw, th);
+        Ok(ThumbOut {
+            key,
+            path: out,
+            width: tw,
+            height: th,
+            bytes: bytes_len,
+            palette: pal.joined(),
+            color: pal.bucket,
+            phash,
+            quality: Quality::Low as i32,
+            upscaled,
+        })
+    }
 }
 
 /// 长短边比 ≥ 3 视为「极端比例」（长截图 / 全景图）。前端灯箱的 `tall` 用的是同一个门槛。
@@ -723,5 +828,61 @@ mod tests {
         let over = webp_encode(&tall, WEBP_MAX_SIDE + 1, 1, 80.0);
         assert!(over.is_err(), "16384 宽必须报错，不能 panic");
         assert!(format!("{}", over.unwrap_err()).contains("越界"));
+    }
+
+    fn png_of(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 90])
+        });
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    /// AM-0055：外部字节（插件缩略图）出图 —— 落 WebP、按档位缩放（不放大）、
+    /// tag 进 key（插件升级失效）、缓存命中同 key、坏字节报错不 panic。
+    #[test]
+    fn external_thumb_tags_key_and_downscales() {
+        let root = std::env::temp_dir().join(format!("am-ext-thumb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = ThumbStore::new(root.join("cache"));
+        let src = root.join("draft.cdr");
+        std::fs::write(&src, b"not-a-real-cdr").unwrap();
+
+        let png = png_of(1024, 512);
+        let tag = "plugin:AM-CDR-VIEW@1.0.0";
+        let a = store.ensure_external(&src, 256, &png, tag).expect("插件缩略图应出图");
+        assert!(a.path.is_file());
+        assert_eq!(a.width, 256, "长边按档位缩到 256");
+        assert_eq!(a.height, 128);
+        assert_eq!(a.quality, Quality::Low as i32);
+        assert_eq!(a.key.len(), 32);
+        assert!(ThumbStore::key_ok(&a.key));
+        assert_ne!(a.key, ThumbStore::key_for(&src, 256), "插件图 key 必须与内置链路区分");
+        assert!(!a.palette.is_empty(), "顺手算主色板");
+
+        // 同 tag 再调：命中缓存（palette 为空 = 没重新解码）
+        let hit = store.ensure_external(&src, 256, &png, tag).expect("命中");
+        assert_eq!(hit.key, a.key);
+        assert!(hit.palette.is_empty());
+        assert_eq!((hit.width, hit.height), (256, 128));
+
+        // 换 tag（插件升级）→ 新 key，不复用旧图
+        let b = store.ensure_external(&src, 256, &png, "plugin:AM-CDR-VIEW@1.0.1").expect("新 tag");
+        assert_ne!(b.key, a.key);
+
+        // 小图不放大
+        let small = store.ensure_external(&src, 256, &png_of(64, 64), "plugin:AM-X-Y@1.0.0").unwrap();
+        assert_eq!((small.width, small.height), (64, 64));
+        assert!(small.upscaled);
+
+        // 垃圾字节 / 空字节：报错不 panic（换一个没命中缓存的 tag）
+        assert!(store.ensure_external(&src, 256, b"garbage", "plugin:AM-BAD-ONE@1.0.0").is_err());
+        assert!(store.ensure_external(&src, 256, &[], "plugin:AM-BAD-TWO@1.0.0").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

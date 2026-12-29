@@ -14,6 +14,9 @@
  * 后两张表任一命中 = 能出图 = 能上灵感板。
  */
 
+import { PREVIEWABLE_KINDS } from "../types";
+import { isPluginThumbExt } from "./pluginBindings";
+
 /** 内置管线（`formats.rs::builtin_thumbable`） */
 const BUILTIN = new Set([
   "png", "apng", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "ico", "cur",
@@ -44,5 +47,10 @@ export function extOf(name: string): string {
 /** 能不能出图（= 能不能上灵感板、主界面能不能显示成图） */
 export function canThumb(extOrName: string): boolean {
   const e = extOrName.includes(".") ? extOf(extOrName) : extOrName.toLowerCase();
-  return BUILTIN.has(e) || SHELL.has(e);
+  return BUILTIN.has(e) || SHELL.has(e) || isPluginThumbExt(e);
+}
+
+/** 素材是否**可预览**：内置类型（图片/视频）或插件缩略图绑定（AM-0055） */
+export function isPreviewable(a: { kind: number; ext?: string }): boolean {
+  return PREVIEWABLE_KINDS.has(a.kind) || !!a.ext && canThumb(a.ext);
 }

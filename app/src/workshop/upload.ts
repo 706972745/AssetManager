@@ -946,6 +946,50 @@ export function runtimeManifestFields(files: PickedFile[]): Record<string, unkno
     if (hooks.length) out.hooks = hooks;
   }
 
+  /* AM-0055：宿主交互绑定（open / thumb / hotkeys）连同运行时字段一起进市场清单。
+     归一化规则与 Rust `plugins::normalize_bindings` 同口径：扩展名小写去点去重；
+     `thumb` 每插件只留第 1 个（一个后缀一个插件）；热键 key 非空、action 缺省 default。 */
+  if (raw.bindings && typeof raw.bindings === "object" && !Array.isArray(raw.bindings)) {
+    const b = raw.bindings as Record<string, unknown>;
+    const ext = (v: unknown): string => {
+      const e = str(v).replace(/^\.+/, "").toLowerCase();
+      return /^[a-z0-9]{1,16}$/.test(e) ? e : "";
+    };
+    const exts = (v: unknown): string[] => {
+      const seen: string[] = [];
+      if (Array.isArray(v)) {
+        for (const x of v) {
+          const e = ext(x);
+          if (e && !seen.includes(e)) seen.push(e);
+        }
+      }
+      return seen;
+    };
+    const open = exts(b.open);
+    const thumb = exts(b.thumb).slice(0, 1);
+    const hotkeys: { key: string; action: string; label?: string }[] = [];
+    if (Array.isArray(b.hotkeys)) {
+      for (const item of b.hotkeys) {
+        if (!item || typeof item !== "object") continue;
+        const h = item as Record<string, unknown>;
+        const key = str(h.key);
+        if (!key || key.length > 64) continue;
+        const rawAction = str(h.action);
+        const action =
+          rawAction && /^[A-Za-z0-9_-]{1,32}$/.test(rawAction) ? rawAction : "default";
+        const label = str(h.label).slice(0, 40);
+        hotkeys.push(label ? { key, action, label } : { key, action });
+      }
+    }
+    if (open.length || thumb.length || hotkeys.length) {
+      const bindings: Record<string, unknown> = {};
+      if (open.length) bindings.open = open;
+      if (thumb.length) bindings.thumb = thumb;
+      if (hotkeys.length) bindings.hotkeys = hotkeys;
+      out.bindings = bindings;
+    }
+  }
+
   if (Array.isArray(raw.menus)) {
     const menus: { title: string; on: string }[] = [];
     for (const item of raw.menus) {
